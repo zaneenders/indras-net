@@ -2,6 +2,7 @@ import Crypto
 import Foundation
 import OrderedCollections
 import RaftCore
+import TCPActorSystem
 import _NIOFileSystem
 
 
@@ -9,6 +10,7 @@ enum RaftRequest: Codable, Sendable {
   case get(key: String)
   case put(key: String, value: RaftValue, requestID: UUID)
   case delete(key: String, requestID: UUID)
+  case replaceVoter(retired: UUID, replacement: UUID)
   case status
 }
 
@@ -42,9 +44,21 @@ struct RaftWriteResult: Codable, Sendable, Equatable {
 enum RaftReply: Codable, Sendable, Equatable {
   case value(RaftValue?)
   case applied(RaftWriteResult)
+  case voterReplaced
   case status(RaftStatus)
   case client(String)
   case notLeader(String?)
+}
+
+enum VoterReplacementError: String, CodableRPCError, CustomStringConvertible {
+  case sameVoter = "Specify two distinct voter UUIDs"
+  case retiredIsNotVoter = "The retired UUID must identify a current Raft voter"
+  case replacementIsNotReader = "The replacement must first join the Raft group as a reader"
+  case readerNotCaughtUp = "The replacement has yet to catch up with the Raft log"
+  case changeInProgress = "Another Raft membership change is in progress"
+  case invalidConfiguration = "The Raft voter replacement exceeds the supported membership limits"
+
+  var description: String { rawValue }
 }
 
 enum RaftStartMode: Sendable {
@@ -149,7 +163,7 @@ actor RaftHost {
           guard empty, group != node else { throw RaftServiceError.wrongReplica }
           origin = group
         }
-        initial = ClusterMembership(voters: OrderedSet([origin]), oldVoters: nil, readers: [])
+        initial = ClusterMembership(voters: OrderedSet([origin]), oldVoters: nil, readers: [], retiredVoters: [])
       }
       for index in (applied + 1)..<(state.commitIndex + 1) {
         _ = try await storage.apply(state.log[Int(index - state.logBaseIndex)], at: index, beforeCommit: nil)
@@ -190,6 +204,8 @@ actor RaftHost {
     case .complete(let reply): return reply
     case .write(let id, let command, let term): return try await waitForWrite(id: id, command: command, term: term)
     case .read(let key, let index, let term): return try await waitForRead(key: key, index: index, term: term)
+    case .replaceVoter(let retired, let replacement):
+      return try await replaceVoter(retired: retired, replacement: replacement)
     }
   }
 
@@ -197,6 +213,7 @@ actor RaftHost {
     case complete(RaftReply)
     case write(UUID, Data, Term)
     case read(String, LogIndex, Term)
+    case replaceVoter(PeerId, PeerId)
   }
 
   private func prepare(_ request: RaftRequest) async throws -> Plan {
@@ -229,6 +246,8 @@ actor RaftHost {
       return try await submit(.put(key: key, value: value), id: id)
     case .delete(let key, let id):
       return try await submit(.delete(key: key), id: id)
+    case .replaceVoter(let retired, let replacement):
+      return .replaceVoter(retired.uuidString, replacement.uuidString)
     case .status:
       throw RaftServiceError.invalidState
     }
@@ -341,12 +360,72 @@ actor RaftHost {
     return .value(try await storage.value(for: key))
   }
 
+  private enum ReplacementProgress {
+    case waitingForReader
+    case pending
+    case reply(RaftReply)
+  }
+
+  private func replaceVoter(retired: PeerId, replacement: PeerId) async throws -> RaftReply {
+    guard retired != replacement else { throw VoterReplacementError.sameVoter }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+    var progress: ReplacementProgress
+    repeat {
+      progress = try await replacementProgress(retired: retired, replacement: replacement)
+      if case .reply(let reply) = progress { return reply }
+      try await Task.sleep(for: .milliseconds(20))
+    } while ContinuousClock.now < deadline
+    if case .waitingForReader = progress { throw VoterReplacementError.readerNotCaughtUp }
+    return .notLeader(nil)
+  }
+
+  private func replacementProgress(retired: PeerId, replacement: PeerId) async throws -> ReplacementProgress {
+    await acquireTransition()
+    defer { releaseTransition() }
+    try Task.checkCancellation()
+    try requireRunning()
+
+    let committed = instance.committedMembership
+    if !committed.isJoint, committed.retiredVoters.contains(retired), committed.voters.contains(replacement) {
+      return .reply(.voterReplaced)
+    }
+    guard instance.role == .leader else { return .reply(.notLeader(instance.leaderId)) }
+
+    let current = instance.membership
+    if let previousVoters = current.oldVoters ?? committed.oldVoters {
+      guard previousVoters.subtracting(current.voters) == [retired],
+        current.voters.subtracting(previousVoters) == [replacement]
+      else { throw VoterReplacementError.changeInProgress }
+      return .pending
+    }
+    guard committed.voters.contains(retired) else { throw VoterReplacementError.retiredIsNotVoter }
+    guard committed.readers.contains(replacement) else { throw VoterReplacementError.replacementIsNotReader }
+
+    var proposed = instance
+    let effects: [TimerDirective]
+    do {
+      effects = try proposed.changeMembership(to: committed.voters.subtracting([retired]).union([replacement]))
+    } catch MembershipChangeError.readerNotCaughtUp {
+      return .waitingForReader
+    } catch MembershipChangeError.changeInProgress {
+      throw VoterReplacementError.changeInProgress
+    } catch MembershipChangeError.invalidConfiguration {
+      throw VoterReplacementError.invalidConfiguration
+    }
+    guard let entry = proposed.log.last else { throw RaftServiceError.invalidState }
+    try RaftStorage.validateLog(entry, index: proposed.lastLogIndex)
+    instance = proposed
+    try await process(effects)
+    return .pending
+  }
+
   func admit(_ peer: PeerId) async throws -> Bool {
     await acquireTransition()
     defer { releaseTransition() }
     try requireRunning()
-    guard instance.role == .leader else { return false }
-    if instance.membership.members.contains(peer) { return true }
+    let configuration = instance.membership
+    guard instance.role == .leader, !configuration.retiredVoters.contains(peer) else { return false }
+    if configuration.members.contains(peer) { return true }
     var proposed = instance
     let effects: [TimerDirective]
     do {
@@ -580,7 +659,11 @@ actor RaftHost {
   }
 
   private func tryJoin() {
-    guard joining == nil, !instance.membership.members.contains(instance.id), let transport else { return }
+    guard joining == nil, let transport else { return }
+    let configuration = instance.membership
+    guard !configuration.members.contains(instance.id), !configuration.retiredVoters.contains(instance.id) else {
+      return
+    }
     let id = instance.id
     let group = self.group
     joining = Task { [weak self] in

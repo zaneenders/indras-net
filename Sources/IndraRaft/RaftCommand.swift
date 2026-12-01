@@ -32,7 +32,7 @@ package struct RaftOptions: ParsableArguments {
 package struct RaftCommand: AsyncParsableCommand {
   package static let configuration = CommandConfiguration(
     commandName: "raft", abstract: "Read and write a Raft replica.",
-    subcommands: [Status.self, Get.self, Put.self, Delete.self])
+    subcommands: [Status.self, Get.self, Put.self, Delete.self, ReplaceVoter.self])
 
   package init() {}
 }
@@ -132,5 +132,23 @@ private struct Delete: AsyncParsableCommand {
 
   func run() async throws {
     try await options.submit(.delete(key: key, requestID: options.id()))
+  }
+}
+
+private struct ReplaceVoter: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    commandName: "replace-voter", abstract: "Replace a Raft voter with a caught-up reader and retire its UUID.")
+  @OptionGroup var control: Control
+  @Argument(help: "UUID of the voter to retire.") var retired: String
+  @Argument(help: "UUID of the reader to promote.") var replacement: String
+
+  func run() async throws {
+    guard let retired = UUID(uuidString: retired), let replacement = UUID(uuidString: replacement) else {
+      throw ValidationError("Specify the UUID of the retired voter and the replacement reader")
+    }
+    guard retired != replacement else { throw ValidationError(VoterReplacementError.sameVoter.description) }
+    let reply = try await control.request(.replaceVoter(retired: retired, replacement: replacement))
+    guard reply == .voterReplaced else { throw IndraError("Unexpected daemon response") }
+    print("retired=\(retired.uuidString) voter=\(replacement.uuidString)")
   }
 }

@@ -54,6 +54,8 @@ swift run indra raft delete example --request-id 88F94111-19FB-4EC8-B69C-B9A1B21
 # Discover and join the existing Raft group on each eligible peer.
 mkdir -m 700 /absolute/raft
 swift run indra daemon --raft-directory /absolute/raft --raft-join auto
+# Replace a failed voter with a caught-up reader.
+swift run indra raft replace-voter OLD_VOTER_UUID REPLACEMENT_UUID
 # Submit a write to the current leader from any daemon.
 swift run indra raft put example value
 # Click Raft or press Shift+L to compare replicas in the monitor.

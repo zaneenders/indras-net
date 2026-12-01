@@ -22,7 +22,8 @@ struct ConsensusTests {
   }
 
   @Test func electsWithDistinctCurrentTermVotesFromVoters() {
-    let membership = ClusterMembership(voters: ["a", "b", "c", "d", "e"], oldVoters: nil, readers: ["reader"])
+    let membership = ClusterMembership(
+      voters: ["a", "b", "c", "d", "e"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
     var candidate = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
     let vote = RequestVote.Args(term: 1, candidateId: "a", lastLogIndex: 0, lastLogTerm: 0)
     #expect(

@@ -15,7 +15,7 @@ struct PaperSafetyTests {
       "e": [1, 1, 1, 4, 4, 4, 4],
       "f": [1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3]
     ]
-    let membership = ClusterMembership(voters: OrderedSet(histories.keys), oldVoters: nil, readers: [])
+    let membership = ClusterMembership(voters: OrderedSet(histories.keys), oldVoters: nil, readers: [], retiredVoters: [])
     let states = histories.mapValues { terms in
       let entries = terms.enumerated().map { index, term in
         LogEntry(term: term, command: Data([UInt8(term), UInt8(index + 1)]), request: nil, isNoOp: false)
@@ -80,9 +80,9 @@ struct PaperSafetyTests {
 
   @Test(arguments: [false, true])
   func figure11SuccessorCompletesJointConsensusAfterTheReconfiguringLeaderCrashes(knowsJointWasCommitted: Bool) throws {
-    let old = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"])
-    let joint = ClusterMembership(voters: ["b", "d", "e"], oldVoters: old.voters, readers: [])
-    let final = ClusterMembership(voters: joint.voters, oldVoters: nil, readers: [])
+    let old = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])
+    let joint = ClusterMembership(voters: ["b", "d", "e"], oldVoters: old.voters, readers: [], retiredVoters: [])
+    let final = ClusterMembership(voters: joint.voters, oldVoters: nil, readers: [], retiredVoters: ["a", "c"])
     let entry = LogEntry(term: 1, command: Data([1]), request: nil, isNoOp: false)
     let jointEntry = LogEntry(term: 2, membership: joint)
     let base = Log.sentinel + [entry]

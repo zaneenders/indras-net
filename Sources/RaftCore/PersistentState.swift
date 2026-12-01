@@ -87,14 +87,15 @@ extension PersistentState {
         else { throw StateValidationError.invalidState }
         if let oldVoters = membership.oldVoters {
           guard !previous.isJoint, oldVoters == previous.voters,
-            membership.voters.subtracting(previous.voters).isSubset(of: previous.readers)
+            membership.voters.subtracting(previous.voters).isSubset(of: previous.readers),
+            membership.retiredVoters == previous.retiredVoters
           else { throw StateValidationError.invalidState }
-        } else if previous.isJoint {
-          guard membership.voters == previous.voters, membership.readers == previous.readers,
-            configurationIndex <= commitIndex
-          else { throw StateValidationError.invalidState }
+        } else if let finalized = previous.finalized {
+          guard membership == finalized, configurationIndex <= commitIndex else { throw StateValidationError.invalidState }
         } else {
-          guard membership.voters == previous.voters else { throw StateValidationError.invalidState }
+          guard membership.voters == previous.voters, membership.retiredVoters == previous.retiredVoters else {
+            throw StateValidationError.invalidState
+          }
         }
         configuration = membership
         configurationIndex = logBaseIndex + LogIndex(offset)

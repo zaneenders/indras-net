@@ -3,7 +3,7 @@ import RaftCore
 import Testing
 
 enum RaftFixture {
-  static let threeVoters = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [])
+  static let threeVoters = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [], retiredVoters: [])
 
   static func follower(
     membership: ClusterMembership, term: Term, entries: [LogEntry], commitIndex: LogIndex

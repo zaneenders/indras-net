@@ -51,7 +51,8 @@ public struct Instance: Sendable {
   ) {
     self.id = id
     self.initialMembership =
-      initialMembership ?? ClusterMembership(voters: OrderedSet([id]).union(peers), oldVoters: nil, readers: [])
+      initialMembership ?? ClusterMembership(
+        voters: OrderedSet([id]).union(peers), oldVoters: nil, readers: [], retiredVoters: [])
     self.role = role
     self.currentTerm = currentTerm
     self.votedFor = votedFor
@@ -103,43 +104,56 @@ public struct Instance: Sendable {
   /// every node; a new node must not bootstrap itself into the voter set.
   public mutating func addReader(_ peer: PeerId) throws -> [TimerDirective] {
     try requireStableMembership()
-    guard !membership.members.contains(peer) else { throw MembershipChangeError.invalidConfiguration }
+    let configuration = membership
+    guard !configuration.members.contains(peer), !configuration.retiredVoters.contains(peer) else {
+      throw MembershipChangeError.invalidConfiguration
+    }
     return try appendMembership(
-      ClusterMembership(voters: membership.voters, oldVoters: nil, readers: membership.readers.union([peer])))
+      ClusterMembership(
+        voters: configuration.voters, oldVoters: nil, readers: configuration.readers.union([peer]),
+        retiredVoters: configuration.retiredVoters))
   }
 
   /// Removes a reader without changing the voting quorum.
   public mutating func removeReader(_ peer: PeerId) throws -> [TimerDirective] {
     try requireStableMembership()
-    guard membership.readers.contains(peer) else { throw MembershipChangeError.invalidConfiguration }
+    let configuration = membership
+    guard configuration.readers.contains(peer) else { throw MembershipChangeError.invalidConfiguration }
     return try appendMembership(
-      ClusterMembership(voters: membership.voters, oldVoters: nil, readers: membership.readers.subtracting([peer])))
+      ClusterMembership(
+        voters: configuration.voters, oldVoters: nil, readers: configuration.readers.subtracting([peer]),
+        retiredVoters: configuration.retiredVoters))
   }
 
   /// Promotes/removes voters through joint consensus. Every new voter
   /// must first be a reader acknowledged through the pre-change log tail.
   public mutating func changeMembership(to voters: OrderedSet<PeerId>) throws -> [TimerDirective] {
     try requireStableMembership()
-    guard Set(voters) != Set(membership.voters) else { throw MembershipChangeError.invalidConfiguration }
+    let configuration = membership
+    guard Set(voters) != Set(configuration.voters) else { throw MembershipChangeError.invalidConfiguration }
     let next = ClusterMembership(
-      voters: voters, oldVoters: membership.voters,
-      readers: membership.readers.subtracting(voters))
-    for peer in voters.subtracting(membership.voters) {
-      guard membership.readers.contains(peer), let matched = matchIndex[peer], matched >= lastLogIndex else {
+      voters: voters, oldVoters: configuration.voters,
+      readers: configuration.readers.subtracting(voters), retiredVoters: configuration.retiredVoters)
+    for peer in voters.subtracting(configuration.voters) {
+      guard configuration.readers.contains(peer), let matched = matchIndex[peer], matched >= lastLogIndex else {
         throw MembershipChangeError.readerNotCaughtUp(peer)
       }
     }
     return try appendMembership(next)
   }
 
-  /// Start with three voters. Once formed, the group can promote each learner
-  /// as it catches up, including when only one learner is ready.
+  /// Bootstrap three voters, then grow once the current voters have replicated
+  /// the reader admission. A group missing a voter can replace it explicitly.
   public mutating func promoteCaughtUpReaders() -> [TimerDirective] {
-    guard role == .leader, !membership.isJoint, membershipIndex <= commitIndex else { return [] }
-    let count = membership.voters.count == 1 ? 2 : 1
-    let ready = membership.readers.filter { matchIndex[$0].map { $0 >= lastLogIndex } ?? false }
+    let configuration = membership
+    let index = membershipIndex
+    guard role == .leader, !configuration.isJoint, index <= commitIndex,
+      configuration.voters.allSatisfy({ $0 == id || matchIndex[$0].map { $0 >= index } == true })
+    else { return [] }
+    let count = configuration.voters.count == 1 ? 2 : 1
+    let ready = configuration.readers.filter { matchIndex[$0].map { $0 >= lastLogIndex } ?? false }
     guard ready.count >= count else { return [] }
-    return (try? changeMembership(to: membership.voters.union(ready.prefix(count)))) ?? []
+    return (try? changeMembership(to: configuration.voters.union(ready.prefix(count)))) ?? []
   }
 
   private func requireStableMembership() throws {
@@ -215,7 +229,7 @@ public struct Instance: Sendable {
   @discardableResult
   public mutating func installSnapshot(_ snapshot: RaftSnapshot) -> Bool {
     guard let configuration = snapshot.membership, snapshot.lastIncludedIndex > commitIndex,
-      snapshot.lastIncludedTerm <= currentTerm
+      snapshot.lastIncludedTerm <= currentTerm, committedMembership.retiredVoters.isSubset(of: configuration.retiredVoters)
     else { return false }
     do { try snapshot.validate() } catch { return false }
     let suffix: [LogEntry]
@@ -233,7 +247,7 @@ public struct Instance: Sendable {
   }
 
   public mutating func receiveInstallSnapshot(_ args: InstallSnapshot.Args) -> Bool {
-    guard args.term >= currentTerm else { return false }
+    guard args.term >= currentTerm, !committedMembership.retiredVoters.contains(args.leaderId) else { return false }
     if args.term > currentTerm {
       currentTerm = args.term
       votedFor = nil
@@ -385,7 +399,7 @@ public struct Instance: Sendable {
 
     // A recently contacted follower ignores disruptive elections from removed
     // servers before inspecting their term (§6). The host advances monotonic time.
-    if leaderContactRemaining > .zero || role == .leader {
+    if leaderContactRemaining > .zero || role == .leader || committedMembership.retiredVoters.contains(args.candidateId) {
       return [.sendRequestVoteReply(to: peer, term: currentTerm, voteGranted: false)]
     }
     if args.term > currentTerm {
@@ -464,7 +478,7 @@ public struct Instance: Sendable {
     var actions: [AppendEntries.Args.Action] = []
     var needsPersistence = false
 
-    if args.term < currentTerm {
+    if args.term < currentTerm || committedMembership.retiredVoters.contains(args.leaderId) {
       actions.append(.sendAppendEntriesReply(to: peer, term: currentTerm, success: false, compactedPrefix: nil))
       return actions
     }
@@ -648,12 +662,8 @@ public struct Instance: Sendable {
   }
 
   private mutating func appendFinalMembershipIfCommitted() {
-    guard membership.isJoint, membershipIndex <= commitIndex else { return }
-    log.append(
-      LogEntry(
-        term: currentTerm,
-        membership: ClusterMembership(
-          voters: membership.voters, oldVoters: nil, readers: membership.readers)))
+    guard membershipIndex <= commitIndex, let finalized = membership.finalized else { return }
+    log.append(LogEntry(term: currentTerm, membership: finalized))
   }
 
   private mutating func advanceCommitIndex() -> [(LogIndex, LogEntry)] {

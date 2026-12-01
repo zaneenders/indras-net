@@ -6,8 +6,8 @@ import Testing
 struct MembershipTests {
   @Test(arguments: ["b", "d"])
   func jointElectionRequiresVotesFromBothConfigurations(firstVote: PeerId) throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"])
-    let joint = ClusterMembership(voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [])
+    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])
+    let joint = ClusterMembership(voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [])
     let state = PersistentState(
       currentTerm: 1, votedFor: nil, log: .sentinel + [LogEntry(term: 1, membership: joint)], commitIndex: 0,
       logBaseIndex: 0, snapshot: nil, initialMembership: initial)
@@ -30,8 +30,8 @@ struct MembershipTests {
   }
 
   @Test func overwritingAnUncommittedConfigurationRestoresThePriorVoters() throws {
-    let stable = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"])
-    let joint = ClusterMembership(voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [])
+    let stable = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
+    let joint = ClusterMembership(voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [])
     var follower = RaftFixture.follower(
       membership: stable, term: 1, entries: [LogEntry(term: 1, membership: joint)], commitIndex: 0)
     try #require(follower.membership == joint)
@@ -54,7 +54,7 @@ struct MembershipTests {
   }
 
   @Test func readerDoesNotCampaignWhenItsElectionTimerExpires() {
-    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"])
+    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
     let initial = PersistentState(
       currentTerm: 1, votedFor: nil, log: .sentinel, commitIndex: 0, logBaseIndex: 0, snapshot: nil,
       initialMembership: membership)
@@ -66,7 +66,7 @@ struct MembershipTests {
   }
 
   @Test func singletonWaitsForTwoCaughtUpReadersBeforePromotingThem() throws {
-    let initial = ClusterMembership(voters: ["a"], oldVoters: nil, readers: ["b", "c", "d"])
+    let initial = ClusterMembership(voters: ["a"], oldVoters: nil, readers: ["b", "c", "d"], retiredVoters: [])
     var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
     _ = leader.onTimerTick()
     try #require(leader.role == .leader)
@@ -82,13 +82,43 @@ struct MembershipTests {
     _ = RaftFixture.acknowledge(second, from: "c", on: &leader)
     let promotion = leader.promoteCaughtUpReaders()
     #expect(promotion.first == .persist)
-    #expect(leader.membership == ClusterMembership(voters: ["a", "b", "c"], oldVoters: ["a"], readers: ["d"]))
+    #expect(leader.membership == ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: ["a"], readers: ["d"], retiredVoters: []))
     #expect(leader.committedMembership == initial)
+  }
+
+  @Test func caughtUpReaderReplacesAnUnavailableVoterWithoutGrowingTheVoterSet() throws {
+    let initial = RaftFixture.threeVoters
+    var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    _ = try leader.addReader("d")
+
+    let admission = try RaftFixture.replicationProbe(to: "b", from: &leader)
+    _ = RaftFixture.acknowledge(admission, from: "b", on: &leader)
+    let catchUp = try RaftFixture.replicationProbe(to: "d", from: &leader)
+    _ = RaftFixture.acknowledge(catchUp, from: "d", on: &leader)
+    #expect(leader.committedMembership.readers == ["d"])
+
+    let automaticPromotion = leader.promoteCaughtUpReaders()
+    #expect(automaticPromotion.isEmpty)
+    #expect(leader.membership.voters == initial.voters)
+
+    _ = try leader.changeMembership(to: ["a", "b", "d"])
+    #expect(leader.membership.oldVoters == initial.voters)
+    #expect(leader.membership.voters == ["a", "b", "d"])
+    let joint = try RaftFixture.replicationProbe(to: "b", from: &leader)
+    _ = RaftFixture.acknowledge(joint, from: "b", on: &leader)
+    let final = try RaftFixture.replicationProbe(to: "d", from: &leader)
+    _ = RaftFixture.acknowledge(final, from: "d", on: &leader)
+
+    #expect(leader.committedMembership == ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: ["c"]))
+    #expect(leader.peers == ["b", "d"])
   }
 
   @Test(arguments: [false, true])
   func jointChangeRequiresBothMajoritiesAndRemovedLeaderStepsDownAfterFinalCommit(oldMajorityFirst: Bool) throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"])
+    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])
     var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
     let barrier = leader.proposeReadBarrier()
@@ -108,7 +138,8 @@ struct MembershipTests {
 
     let change = try leader.changeMembership(to: ["c", "d", "e"])
     #expect(change.first == .persist)
-    #expect(leader.membership == ClusterMembership(voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: []))
+    #expect(leader.membership == ClusterMembership(
+      voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: []))
     #expect(leader.committedMembership == initial)
     #expect(throws: MembershipChangeError.changeInProgress) { try leader.addReader("f") }
     let oldMajorityAcknowledgements = ["b"]
@@ -127,7 +158,7 @@ struct MembershipTests {
     #expect(leader.commitIndex == 2)
     #expect(leader.committedMembership.isJoint)
     #expect(leader.lastLogIndex == 3)
-    let final = ClusterMembership(voters: ["c", "d", "e"], oldVoters: nil, readers: [])
+    let final = ClusterMembership(voters: ["c", "d", "e"], oldVoters: nil, readers: [], retiredVoters: ["a", "b"])
     #expect(leader.membership == final)
     #expect(leader.role == .leader)
 

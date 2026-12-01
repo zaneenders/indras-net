@@ -62,7 +62,7 @@ struct ClientSubmissionTests {
 
   @Test func payloadLimitIncludesTheRequestIdentityAndLongestMemberID() throws {
     let reader = "longer-reader-id"
-    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [reader])
+    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [reader], retiredVoters: [])
     var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
     let identity = RequestIdentity(client: "longer-client-id", requestId: 1)
