@@ -78,7 +78,8 @@ distributed actor RaftService {
     directory: FilePath, mode: RaftStartMode, context: ServiceContext, transport: RaftTransport
   ) async throws {
     let node = context.nodeID.uuidString
-    let host = try await RaftHost.open(in: directory, node: node, cluster: context.cluster, mode: mode)
+    let host = try await RaftHost.open(
+      in: directory, node: node, cluster: context.cluster, mode: mode, beforeSnapshotCommit: nil)
     let service = RaftService(actorSystem: context.actorSystem, host: host, transport: transport)
     do {
       try await context.onShutdown { await host.stop() }
@@ -138,7 +139,7 @@ distributed actor RaftService {
     _ request: InstallSnapshot.Args, group: String, cluster: String
   ) async throws -> InstallSnapshot.Reply {
     try validateGroup(group, cluster: cluster)
-    return try await host.install(request, now: { .now }, beforePublish: nil)
+    return try await host.install(request, now: { .now })
   }
 
   distributed func admit(peer: PeerId, group: String, cluster: String) async throws -> Bool {

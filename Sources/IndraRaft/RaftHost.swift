@@ -101,17 +101,21 @@ actor RaftHost {
 
   static let snapshotInterval: LogIndex = 256
   static let inspectionPageSize = 8
+  static let snapshotRetryDelay: Duration = .seconds(5)
   private static let snapshotIdleTimeout: Duration = .seconds(60)
   private static let timing = NodeTiming(
     heartbeatIntervalMs: 100, electionTimeoutMinMs: 750, electionTimeoutMaxMs: 1_500)
 
   let group: String
   private let storage: RaftStorage
+  private let beforeSnapshotCommit: (@Sendable () async throws -> Void)?
   private var instance: Instance
   private var persisted: PersistentState
   private var snapshot: RaftSnapshotFile?
   private var compaction: Task<RaftSnapshotFile, any Error>?
   private var incoming: IncomingSnapshot?
+  private var retryCompactionAfter: ContinuousClock.Instant?
+  private var retryInstallAfter: ContinuousClock.Instant?
   private var nextSnapshotAt: LogIndex
   private var lifecycle = Lifecycle.running
   private var inTransition = false
@@ -125,9 +129,11 @@ actor RaftHost {
   private var joining: Task<Void, Never>?
 
   private init(
-    storage: RaftStorage, instance: Instance, persisted: PersistentState, snapshot: RaftSnapshotFile?, group: String
+    storage: RaftStorage, instance: Instance, persisted: PersistentState, snapshot: RaftSnapshotFile?, group: String,
+    beforeSnapshotCommit: (@Sendable () async throws -> Void)?
   ) {
     self.storage = storage
+    self.beforeSnapshotCommit = beforeSnapshotCommit
     self.instance = instance
     self.persisted = persisted
     self.group = group
@@ -135,7 +141,10 @@ actor RaftHost {
     self.nextSnapshotAt = Self.snapshotDeadline(after: instance.logBaseIndex)
   }
 
-  static func open(in directory: FilePath, node: String, cluster: String, mode: RaftStartMode) async throws -> Self {
+  static func open(
+    in directory: FilePath, node: String, cluster: String, mode: RaftStartMode,
+    beforeSnapshotCommit: (@Sendable () async throws -> Void)?
+  ) async throws -> Self {
     let storage = try await RaftStorage.open(in: directory, node: node, cluster: cluster)
     do {
       let (state, applied, snapshot) = try await storage.load()
@@ -168,7 +177,9 @@ actor RaftHost {
         votes: [:], commitIndex: state.commitIndex, lastApplied: state.commitIndex, log: state.log,
         logBaseIndex: state.logBaseIndex, snapshot: state.snapshot, initialMembership: initial,
         timing: timing, rng: SystemRandomNumberGenerator())
-      let host = Self(storage: storage, instance: instance, persisted: state, snapshot: snapshot, group: initial.voters[0])
+      let host = Self(
+        storage: storage, instance: instance, persisted: state, snapshot: snapshot, group: initial.voters[0],
+        beforeSnapshotCommit: beforeSnapshotCommit)
       try await host.initialize()
       return host
     } catch {
@@ -489,8 +500,7 @@ actor RaftHost {
   }
 
   func install(
-    _ args: InstallSnapshot.Args, now: @Sendable () -> ContinuousClock.Instant,
-    beforePublish: (@Sendable () async -> Void)?
+    _ args: InstallSnapshot.Args, now: @Sendable () -> ContinuousClock.Instant
   ) async throws -> InstallSnapshot.Reply {
     await acquireTransition()
     defer { releaseTransition() }
@@ -512,7 +522,20 @@ actor RaftHost {
         || instance.term(at: args.lastIncludedIndex) == args.lastIncludedTerm
       return snapshotReply(args, next: covered ? args.totalLength : 0, installed: covered)
     }
+    if let retryInstallAfter, now() < retryInstallAfter { throw RaftServiceError.insufficientSnapshotSpace }
+    retryInstallAfter = nil
+    do {
+      return try await receiveSnapshotChunk(args, now: now)
+    } catch where RaftStorage.isSnapshotSpaceError(error) {
+      retryInstallAfter = now() + Self.snapshotRetryDelay
+      reschedule(after: instance.getNextDelay())
+      throw RaftServiceError.insufficientSnapshotSpace
+    }
+  }
 
+  private func receiveSnapshotChunk(
+    _ args: InstallSnapshot.Args, now: @Sendable () -> ContinuousClock.Instant
+  ) async throws -> InstallSnapshot.Reply {
     if incoming?.matches(args) != true {
       guard args.offset == 0 else { return snapshotReply(args, next: 0, installed: false) }
       await discardIncomingSnapshot()
@@ -536,13 +559,11 @@ actor RaftHost {
       incoming = staged
       return snapshotReply(args, next: count, installed: false)
     }
-    return try await withTaskCancellationShield {
-      try await installSnapshot(staged.draft, request: args, beforePublish: beforePublish)
-    }
+    return try await withTaskCancellationShield { try await installSnapshot(staged.draft, request: args) }
   }
 
   private func installSnapshot(
-    _ draft: RaftSnapshotFile.Draft, request: InstallSnapshot.Args, beforePublish: (@Sendable () async -> Void)?
+    _ draft: RaftSnapshotFile.Draft, request: InstallSnapshot.Args
   ) async throws -> InstallSnapshot.Reply {
     let image = draft.image()
     let received: RaftSnapshotFile
@@ -562,11 +583,12 @@ actor RaftHost {
       return snapshotReply(request, next: 0, installed: false)
     }
     do {
-      await beforePublish?()
       try await publishSnapshot(.install(received), instance: proposed)
     } catch RaftServiceError.invalidState {
       await storage.discardSnapshot(image.id)
       throw RaftServiceError.invalidState
+    } catch RaftServiceError.insufficientSnapshotSpace {
+      throw RaftServiceError.insufficientSnapshotSpace
     } catch {
       fail()
       throw error
@@ -630,7 +652,7 @@ actor RaftHost {
           switch effect {
           case .persist:
             let state = instance.persistentState
-            try await storage.persist(state, replacing: persisted, snapshot: nil)
+            try await storage.persist(state, replacing: persisted, snapshot: nil, beforeCommit: nil)
             persisted = state
           case .apply(let entry, let index):
             _ = try await storage.apply(entry, at: index, beforeCommit: nil)
@@ -666,9 +688,10 @@ actor RaftHost {
 
   private func beginCompaction() async throws {
     guard compaction == nil else { return }
+    if let retryCompactionAfter, ContinuousClock.now < retryCompactionAfter { return }
+    retryCompactionAfter = nil
     let index = instance.lastApplied
     guard let term = instance.term(at: index) else { throw RaftServiceError.invalidState }
-    nextSnapshotAt = Self.snapshotDeadline(after: index)
     let boundary = RaftSnapshotFile.Boundary(index: index, term: term, membership: instance.membership(at: index))
     let (pinned, pin) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let work = Task { [storage] in
@@ -706,6 +729,8 @@ actor RaftHost {
       if instance.lastApplied >= nextSnapshotAt {
         try await beginCompaction()
       }
+    } catch where RaftStorage.isSnapshotSpaceError(error) {
+      retryCompactionAfter = ContinuousClock.now + Self.snapshotRetryDelay
     } catch {
       fail()
     }
@@ -713,7 +738,12 @@ actor RaftHost {
 
   private func publishSnapshot(_ update: RaftStorage.SnapshotUpdate, instance proposed: Instance) async throws {
     let state = proposed.persistentState
-    try await storage.persist(state, replacing: persisted, snapshot: update)
+    do {
+      try await storage.persist(state, replacing: persisted, snapshot: update, beforeCommit: beforeSnapshotCommit)
+    } catch where RaftStorage.isSnapshotSpaceError(error) {
+      await storage.discardSnapshot(update.file.image.id)
+      throw RaftServiceError.insufficientSnapshotSpace
+    }
     let previous = snapshot
     instance = proposed
     persisted = state

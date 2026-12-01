@@ -3,6 +3,7 @@ import Crypto
 import Foundation
 import RaftCore
 import _NIOFileSystem
+import struct SystemPackage.Errno
 import struct SystemPackage.StatFS
 
 #if canImport(Darwin)
@@ -35,7 +36,7 @@ enum RaftServiceError: Error, CustomStringConvertible, Equatable {
     case .discoveringGroup: "Waiting for Raft group discovery"
     case .noLeader: "No Raft leader with a quorum responded"
     case .snapshotChanged: "The replica has a newer snapshot. Press R to reload."
-    case .insufficientSnapshotSpace: "Insufficient disk space to stage the Raft snapshot"
+    case .insufficientSnapshotSpace: "Insufficient disk space for the Raft snapshot"
     case .commandTooLarge: "The Raft command exceeds the supported size"
     }
   }
@@ -237,7 +238,7 @@ struct RaftStorage: Sendable {
     let snapshot: RaftSnapshotFile?
     if let legacy {
       let migrated = try await migrateSnapshot(legacy)
-      try await persist(state, replacing: state, snapshot: .compact(migrated))
+      try await persist(state, replacing: state, snapshot: .compact(migrated), beforeCommit: nil)
       snapshot = migrated
     } else {
       snapshot = file
@@ -246,7 +247,10 @@ struct RaftStorage: Sendable {
     return (state, applied, snapshot)
   }
 
-  func persist(_ state: PersistentState, replacing previous: PersistentState, snapshot: SnapshotUpdate?) async throws {
+  func persist(
+    _ state: PersistentState, replacing previous: PersistentState, snapshot: SnapshotUpdate?,
+    beforeCommit: (@Sendable () async throws -> Void)?
+  ) async throws {
     try state.validate(node: node, previouslyValidatedSnapshot: previous.snapshot)
     let base = state.logBaseIndex
     let priorBase = previous.logBaseIndex
@@ -309,6 +313,7 @@ struct RaftStorage: Sendable {
         snapshotBytes: snapshot == nil ? prior?.snapshotBytes : nil,
         snapshotImage: snapshot?.file.image ?? prior?.snapshotImage)
       try await transaction.updateValue(.header(header), for: "meta", sortKey: "raft")
+      try await beforeCommit?()
     }
   }
 
@@ -440,6 +445,24 @@ struct RaftStorage: Sendable {
     guard available >= reserve, length <= available - reserve else {
       throw RaftServiceError.insufficientSnapshotSpace
     }
+  }
+
+  static func isSnapshotSpaceError(_ error: any Error) -> Bool {
+    let errno: Errno
+    switch error {
+    case RaftServiceError.insufficientSnapshotSpace:
+      return true
+    case let cause as Errno:
+      errno = cause
+    case DiskBTreeError.io(cause: .posix(let code)):
+      errno = Errno(rawValue: code)
+    case let error as FileSystemError:
+      guard let cause = error.cause as? FileSystemError.SystemCallError else { return false }
+      errno = cause.errno
+    default:
+      return false
+    }
+    return errno == .noSpace || errno == .diskQuotaExceeded
   }
 
   func createSnapshotDraft() async throws -> RaftSnapshotFile.Draft {

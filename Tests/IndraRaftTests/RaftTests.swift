@@ -43,7 +43,8 @@ struct RaftTests {
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
       await #expect(throws: RaftServiceError.discoveringGroup) {
-        let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .discover)
+        let host = try await RaftHost.open(
+          in: path, node: Self.node, cluster: Self.cluster, mode: .discover, beforeSnapshotCommit: nil)
         await host.stop()
       }
       let storage = try await RaftStorage.open(in: path, node: Self.node, cluster: Self.cluster)
@@ -65,19 +66,19 @@ struct RaftTests {
       let old = PersistentState(
         currentTerm: 1, votedFor: Self.node, log: .sentinel + [committed, committed, committed],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(old, replacing: empty, snapshot: nil)
+      try await storage.persist(old, replacing: empty, snapshot: nil, beforeCommit: nil)
       _ = try await storage.apply(committed, at: 1, beforeCommit: nil)
 
       let replacement = LogEntry(term: 2, command: Data(), request: nil, isNoOp: true)
       let repaired = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [committed, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(repaired, replacing: old, snapshot: nil)
+      try await storage.persist(repaired, replacing: old, snapshot: nil, beforeCommit: nil)
       let conflicting = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [replacement, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await storage.persist(conflicting, replacing: repaired, snapshot: nil)
+        try await storage.persist(conflicting, replacing: repaired, snapshot: nil, beforeCommit: nil)
       }
       let loaded = try await storage.load()
       #expect(loaded.state == repaired)
@@ -92,7 +93,8 @@ struct RaftTests {
     ) { _, path in
       let put = RaftRequest.put(key: "key", value: .string("first"), requestID: UUID())
       let deletion = RaftRequest.delete(key: "key", requestID: UUID())
-      let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let host = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       let first = try await host.execute(put)
       #expect(try await host.execute(.get(key: "key")) == .value(.string("first")))
@@ -106,7 +108,8 @@ struct RaftTests {
       _ = try await host.execute(.put(key: "key", value: .string("second"), requestID: UUID()))
       await host.stop()
 
-      let reopened = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .discover)
+      let reopened = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .discover, beforeSnapshotCommit: nil)
       defer { await reopened.stop() }
       #expect(try await reopened.execute(put) == first)
       #expect(try await reopened.execute(deletion) == deleted)
@@ -127,7 +130,8 @@ struct RaftTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
-      let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let host = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       _ = try await host.execute(.put(key: "key", value: .string("value"), requestID: UUID()))
       await host.stop()
@@ -144,10 +148,10 @@ struct RaftTests {
           snapshot: nil, initialMembership: nil, timing: .default, rng: SystemRandomNumberGenerator())
         _ = instance.onTimerTick()
         let elected = instance.persistentState
-        try await storage.persist(elected, replacing: state, snapshot: nil)
+        try await storage.persist(elected, replacing: state, snapshot: nil, beforeCommit: nil)
         let command = try RaftMutation.delete(key: "key").encode()
         _ = instance.receiveClientSubmit(request.uuidString, .init(requestId: 0, command: command, traceHeaders: [:]))
-        try await storage.persist(instance.persistentState, replacing: elected, snapshot: nil)
+        try await storage.persist(instance.persistentState, replacing: elected, snapshot: nil, beforeCommit: nil)
         if !duringApply { _exit(42) }
         let entry = try #require(instance.entry(at: instance.commitIndex))
         _ = try await storage.apply(entry, at: instance.commitIndex, beforeCommit: { _exit(42) })
@@ -163,7 +167,8 @@ struct RaftTests {
       }
       try await beforeReplay.close()
 
-      let reopened = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let reopened = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await reopened.stop() }
       #expect(try await reopened.execute(.get(key: "key")) == .value(nil))
       let status = try await Self.status(of: reopened)
@@ -179,7 +184,8 @@ struct RaftTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
-      let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let host = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       let count: UInt64 = 16
       let indexes = try await withThrowingTaskGroup(of: UInt64.self, returning: Set<UInt64>.self) { tasks in
@@ -209,7 +215,8 @@ struct RaftTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
-      let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let host = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       let id = UUID()
       await #expect(throws: DiskBTreeError.self) {
@@ -228,20 +235,24 @@ struct RaftTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
-      let host = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let host = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       await #expect(throws: RaftServiceError.storeInUse) {
-        let second = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+        let second = try await RaftHost.open(
+          in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
         await second.stop()
       }
       await host.stop()
       for (node, cluster) in [("other", Self.cluster), (Self.node, "other")] {
         await #expect(throws: RaftServiceError.wrongReplica) {
-          let second = try await RaftHost.open(in: path, node: node, cluster: cluster, mode: .bootstrap)
+          let second = try await RaftHost.open(
+            in: path, node: node, cluster: cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
           await second.stop()
         }
       }
-      let reopened = try await RaftHost.open(in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap)
+      let reopened = try await RaftHost.open(
+        in: path, node: Self.node, cluster: Self.cluster, mode: .bootstrap, beforeSnapshotCommit: nil)
       await reopened.stop()
     }
   }

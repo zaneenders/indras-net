@@ -31,7 +31,7 @@ struct RaftSnapshotCrashTests {
         defer { try? await storage.close() }
         let previous = try await storage.load().state
         let (state, file) = try await Self.sealSnapshot(in: storage, at: 1, request: oldRequest, value: "old")
-        try await storage.persist(state, replacing: previous, snapshot: .install(file))
+        try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
         oldFile = file
       }
 
@@ -42,12 +42,12 @@ struct RaftSnapshotCrashTests {
         let previous = try await storage.load().state
         let (state, file) = try await Self.sealSnapshot(in: storage, at: 2, request: newRequest, value: "new")
         if afterCommit {
-          try await storage.persist(state, replacing: previous, snapshot: .install(file))
+          try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
         }
         _exit(42)
       }
 
-      let filesBeforeRecovery = try await Self.snapshotNames(in: directory)
+      let filesBeforeRecovery = try await snapshotNames(in: directory)
       #expect(filesBeforeRecovery.count == 2)
       #expect(filesBeforeRecovery.contains(oldFile.image.name))
       let reopened = try await RaftStorage.open(in: directory, node: Self.node, cluster: Self.cluster)
@@ -62,7 +62,7 @@ struct RaftSnapshotCrashTests {
       #expect(loaded.state.commitIndex == index)
       #expect(loaded.applied == index)
       #expect(snapshot.boundary.index == index)
-      #expect(try await Self.snapshotNames(in: directory) == [snapshot.image.name])
+      #expect(try await snapshotNames(in: directory) == [snapshot.image.name])
       #expect(try await reopened.value(for: "key") == value)
       #expect(try await reopened.receipt(for: removedRequest) == nil)
       let receipt = try #require(try await reopened.receipt(for: retainedRequest))
@@ -95,17 +95,17 @@ struct RaftSnapshotCrashTests {
       commitIndex: index, logBaseIndex: index, snapshot: boundary.consensusSnapshot, initialMembership: membership)
     return (state, file)
   }
+}
 
-  private static func snapshotNames(in directory: FilePath) async throws -> Set<String> {
-    try await FileSystem.shared.withDirectoryHandle(
-      atPath: directory, options: .init(followSymbolicLinks: false, closeOnExec: true)
-    ) { handle in
-      var names: Set<String> = []
-      for try await entry in handle.listContents(recursive: false) {
-        let name = entry.name.string
-        if name.hasPrefix(RaftSnapshotFile.namePrefix) { names.insert(name) }
-      }
-      return names
+func snapshotNames(in directory: FilePath) async throws -> Set<String> {
+  try await FileSystem.shared.withDirectoryHandle(
+    atPath: directory, options: .init(followSymbolicLinks: false, closeOnExec: true)
+  ) { handle in
+    var names: Set<String> = []
+    for try await entry in handle.listContents(recursive: false) {
+      let name = entry.name.string
+      if name.hasPrefix(RaftSnapshotFile.namePrefix) { names.insert(name) }
     }
+    return names
   }
 }

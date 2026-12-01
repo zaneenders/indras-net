@@ -45,16 +45,17 @@ struct RaftSnapshotTests {
       let identity = NodeIdentity(id: UUID(), name: "follower", endpoint: system.endpoint, build: nil)
       let receptionist = Receptionist(system: system, cluster: "test", node: identity)
       defer { await receptionist.shutdown() }
-      let follower = try await RaftHost.open(in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"))
+      let follower = try await RaftHost.open(
+        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: {
+          // Hold the transition past the maximum election timeout of 1.5 seconds.
+          try await Task.sleep(for: .seconds(2))
+        })
       defer { await follower.stop() }
       await follower.start(transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test"))
       let request = InstallSnapshot.Args(
         term: boundary.term, rpcId: 1, leaderId: "leader", lastIncludedIndex: boundary.index,
         lastIncludedTerm: boundary.term, offset: 0, totalLength: UInt64(image.length), checksum: image.checksum, data: data)
-      let installed = try await follower.install(request, now: { .now }, beforePublish: {
-        // Hold the transition past the maximum election timeout of 1.5 seconds.
-        try? await Task.sleep(for: .seconds(2))
-      })
+      let installed = try await follower.install(request, now: { .now })
       try #require(installed.installed)
       guard case .status(let installedStatus) = try await follower.execute(.status) else {
         Issue.record("Expected follower status after snapshot installation")
@@ -92,7 +93,8 @@ struct RaftSnapshotTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, directory in
-      let follower = try await RaftHost.open(in: directory, node: "follower", cluster: "test", mode: .join("leader"))
+      let follower = try await RaftHost.open(
+        in: directory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: nil)
       defer { await follower.stop() }
 
       func chunk(offset: UInt64, length: UInt64) -> InstallSnapshot.Args {
@@ -100,18 +102,22 @@ struct RaftSnapshotTests {
           term: 2, rpcId: 1, leaderId: "leader", lastIncludedIndex: 20, lastIncludedTerm: 2,
           offset: offset, totalLength: length, checksum: Data(repeating: 0, count: 32), data: Data([1]))
       }
-      let start = ContinuousClock.now
+      let rejectedAt = ContinuousClock.now
       await #expect(throws: RaftServiceError.insufficientSnapshotSpace) {
-        try await follower.install(chunk(offset: 0, length: UInt64(Int64.max)), now: { start }, beforePublish: nil)
+        try await follower.install(chunk(offset: 0, length: UInt64(Int64.max)), now: { rejectedAt })
       }
       let first = chunk(offset: 0, length: 3)
-      #expect(try await follower.install(first, now: { start }, beforePublish: nil).nextOffset == 1)
+      await #expect(throws: RaftServiceError.insufficientSnapshotSpace) {
+        try await follower.install(first, now: { rejectedAt })
+      }
+      let start = rejectedAt + RaftHost.snapshotRetryDelay
+      #expect(try await follower.install(first, now: { start }).nextOffset == 1)
       #expect(try await follower.install(
-        chunk(offset: 1, length: 3), now: { start + .seconds(30) }, beforePublish: nil).nextOffset == 2)
-      #expect(try await follower.install(first, now: { start + .seconds(70) }, beforePublish: nil).nextOffset == 2)
+        chunk(offset: 1, length: 3), now: { start + .seconds(30) }).nextOffset == 2)
+      #expect(try await follower.install(first, now: { start + .seconds(70) }).nextOffset == 2)
       #expect(try await follower.install(
-        chunk(offset: 2, length: 3), now: { start + .seconds(90) }, beforePublish: nil).nextOffset == 0)
-      #expect(try await follower.install(first, now: { start + .seconds(90) }, beforePublish: nil).nextOffset == 1)
+        chunk(offset: 2, length: 3), now: { start + .seconds(90) }).nextOffset == 0)
+      #expect(try await follower.install(first, now: { start + .seconds(90) }).nextOffset == 1)
     }
   }
 
@@ -128,7 +134,7 @@ struct RaftSnapshotTests {
       let storage = try await RaftStorage.open(in: sourceDirectory, node: "leader", cluster: "test")
       defer { try? await storage.close() }
       let follower = try await RaftHost.open(
-        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"))
+        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: nil)
       defer { await follower.stop() }
 
       let membership = ClusterMembership(voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [])
@@ -156,7 +162,7 @@ struct RaftSnapshotTests {
         term: 2, rpcId: 1, leaderId: "leader", lastIncludedIndex: boundary.index, lastIncludedTerm: boundary.term,
         offset: 0, totalLength: 1, checksum: Data(repeating: 0, count: 32), data: Data([1]))
       await #expect(throws: RaftServiceError.invalidState) {
-        try await follower.install(corrupt, now: { .now }, beforePublish: nil)
+        try await follower.install(corrupt, now: { .now })
       }
       #expect(try await follower.inspectSnapshot(cursor: nil) == nil)
 
@@ -169,9 +175,9 @@ struct RaftSnapshotTests {
             term: 2, rpcId: 2, leaderId: "leader", lastIncludedIndex: boundary.index, lastIncludedTerm: boundary.term,
             offset: UInt64(offset), totalLength: UInt64(image.length), checksum: image.checksum,
             data: Data(chunk.readableBytesView))
-          let reply = try await follower.install(request, now: { .now }, beforePublish: nil)
+          let reply = try await follower.install(request, now: { .now })
           try #require(reply.nextOffset == UInt64(offset + size))
-          if offset == 0 { try #require(try await follower.install(request, now: { .now }, beforePublish: nil) == reply) }
+          if offset == 0 { try #require(try await follower.install(request, now: { .now }) == reply) }
           offset += size
           try #require(reply.installed == (offset == image.length))
         }
