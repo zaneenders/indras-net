@@ -3,11 +3,11 @@ import IndraNode
 import RaftCore
 
 package struct RaftInspection: Codable, Sendable, Equatable {
-  package static let commandName = "indra.raft.inspect.v1"
+  package static let commandName = "indra.raft.inspect.v2"
 
   package enum Query: Codable, Sendable, Equatable {
     case log(before: UInt64?)
-    case snapshot(offset: Int, at: UInt64?)
+    case snapshot(cursor: RaftSnapshotCursor?)
   }
 
   package let peer: String
@@ -48,15 +48,23 @@ package struct RaftLogRecord: Codable, Sendable, Equatable {
   package let operation: Operation
 }
 
+package struct RaftSnapshotCursor: Codable, Sendable, Equatable {
+  let index: UInt64
+  let byteOffset: Int64
+  let recordOffset: Int
+}
+
 package struct RaftSnapshotPage: Codable, Sendable, Equatable {
-  package let index: UInt64
+  package let cursor: RaftSnapshotCursor
   package let term: UInt64
   package let configuration: RaftConfigurationStatus?
   package let receiptCount: Int
   package let valueCount: Int
-  package let offset: Int
   package let values: [RaftSnapshotValue]
-  package let nextOffset: Int?
+  package let nextCursor: RaftSnapshotCursor?
+
+  package var index: UInt64 { cursor.index }
+  package var offset: Int { cursor.recordOffset }
 }
 
 package struct RaftSnapshotValue: Codable, Sendable, Equatable {
@@ -90,19 +98,5 @@ extension RaftConfigurationStatus {
     self.init(
       voters: Array(membership.voters), previousVoters: membership.oldVoters.map(Array.init),
       readers: Array(membership.readers))
-  }
-}
-
-extension RaftSnapshotPage {
-  @concurrent static func read(_ snapshot: RaftSnapshot, offset: Int) async throws -> Self {
-    let records = try JSONDecoder().decode([RaftSnapshotValue].self, from: snapshot.applicationState)
-    try Task.checkCancellation()
-    let start = min(offset, records.count)
-    let end = start + min(RaftHost.inspectionPageSize, records.count - start)
-    return Self(
-      index: snapshot.lastIncludedIndex, term: snapshot.lastIncludedTerm,
-      configuration: snapshot.membership.map(RaftConfigurationStatus.init(membership:)),
-      receiptCount: snapshot.requests.count, valueCount: records.count, offset: start, values: Array(records[start..<end]),
-      nextOffset: end < records.count ? end : nil)
   }
 }

@@ -114,14 +114,17 @@ let package = Package(
         .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "OrderedCollections", package: "swift-collections"),
+        .product(name: "SystemPackage", package: "swift-system"),
         .product(name: "_NIOFileSystem", package: "swift-nio")
       ],
+      exclude: ["AGENTS.md"],
       swiftSettings: sharedSwiftSettings
     ),
     .testTarget(
       name: "IndraRaftTests",
       dependencies: [
         "BTree", "IndraNode", "IndraRaft", "RaftCore", "TCPActorSystem",
+        .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "OrderedCollections", package: "swift-collections"),
         .product(name: "_NIOFileSystem", package: "swift-nio")
       ],

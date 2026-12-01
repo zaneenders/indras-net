@@ -117,12 +117,8 @@ distributed actor RaftService {
     switch query {
     case .log(let before):
       return .log(try await host.inspectLog(before: before))
-    case .snapshot(let offset, let index):
-      guard offset >= 0 else { throw IndraError("Specify a nonnegative snapshot offset") }
-      let snapshot = try await host.inspectionSnapshot()
-      if let index, snapshot?.lastIncludedIndex != index { throw RaftServiceError.snapshotChanged }
-      guard let snapshot else { return .snapshot(nil) }
-      return .snapshot(try await RaftSnapshotPage.read(snapshot, offset: offset))
+    case .snapshot(let cursor):
+      return .snapshot(try await host.inspectSnapshot(cursor: cursor))
     }
   }
 
@@ -142,7 +138,7 @@ distributed actor RaftService {
     _ request: InstallSnapshot.Args, group: String, cluster: String
   ) async throws -> InstallSnapshot.Reply {
     try validateGroup(group, cluster: cluster)
-    return try await host.install(request)
+    return try await host.install(request, now: { .now }, beforePublish: nil)
   }
 
   distributed func admit(peer: PeerId, group: String, cluster: String) async throws -> Bool {

@@ -1,5 +1,5 @@
-import Crypto
 import Foundation
+import NIOCore
 import OrderedCollections
 import RaftCore
 import TCPActorSystem
@@ -72,13 +72,6 @@ actor RaftHost {
     case running, failed, closed
   }
 
-  private struct SnapshotTransfer: Sendable {
-    let index: LogIndex
-    let term: Term
-    let bytes: Data
-    let checksum: Data
-  }
-
   private struct IncomingSnapshot {
     let leader: PeerId
     let term: Term
@@ -86,15 +79,18 @@ actor RaftHost {
     let indexTerm: Term
     let size: UInt64
     let checksum: Data
-    var bytes = Data()
+    var draft: RaftSnapshotFile.Draft
+    var lastProgress: ContinuousClock.Instant
 
-    init(_ request: InstallSnapshot.Args) {
+    init(_ request: InstallSnapshot.Args, draft: RaftSnapshotFile.Draft, now: ContinuousClock.Instant) {
       leader = request.leaderId
       term = request.term
       index = request.lastIncludedIndex
       indexTerm = request.lastIncludedTerm
       size = request.totalLength
       checksum = request.checksum
+      self.draft = draft
+      self.lastProgress = now
     }
 
     func matches(_ request: InstallSnapshot.Args) -> Bool {
@@ -105,6 +101,7 @@ actor RaftHost {
 
   static let snapshotInterval: LogIndex = 256
   static let inspectionPageSize = 8
+  private static let snapshotIdleTimeout: Duration = .seconds(60)
   private static let timing = NodeTiming(
     heartbeatIntervalMs: 100, electionTimeoutMinMs: 750, electionTimeoutMaxMs: 1_500)
 
@@ -112,7 +109,8 @@ actor RaftHost {
   private let storage: RaftStorage
   private var instance: Instance
   private var persisted: PersistentState
-  private var snapshot: SnapshotTransfer?
+  private var snapshot: RaftSnapshotFile?
+  private var compaction: Task<RaftSnapshotFile, any Error>?
   private var incoming: IncomingSnapshot?
   private var nextSnapshotAt: LogIndex
   private var lifecycle = Lifecycle.running
@@ -126,24 +124,21 @@ actor RaftHost {
   private var replication: [PeerId: Task<Void, Never>] = [:]
   private var joining: Task<Void, Never>?
 
-  private init(storage: RaftStorage, instance: Instance, persisted: PersistentState, group: String) throws {
+  private init(
+    storage: RaftStorage, instance: Instance, persisted: PersistentState, snapshot: RaftSnapshotFile?, group: String
+  ) {
     self.storage = storage
     self.instance = instance
     self.persisted = persisted
     self.group = group
+    self.snapshot = snapshot
     self.nextSnapshotAt = Self.snapshotDeadline(after: instance.logBaseIndex)
-    if let saved = persisted.snapshot {
-      let bytes = try RaftStorage.encodeSnapshot(saved)
-      snapshot = SnapshotTransfer(
-        index: saved.lastIncludedIndex, term: saved.lastIncludedTerm, bytes: bytes,
-        checksum: Data(SHA256.hash(data: bytes)))
-    }
   }
 
   static func open(in directory: FilePath, node: String, cluster: String, mode: RaftStartMode) async throws -> Self {
     let storage = try await RaftStorage.open(in: directory, node: node, cluster: cluster)
     do {
-      let (state, applied) = try await storage.load()
+      let (state, applied, snapshot) = try await storage.load()
       guard state.currentTerm < Term.max else { throw RaftServiceError.invalidState }
       let initial: ClusterMembership
       if let saved = state.initialMembership {
@@ -173,7 +168,7 @@ actor RaftHost {
         votes: [:], commitIndex: state.commitIndex, lastApplied: state.commitIndex, log: state.log,
         logBaseIndex: state.logBaseIndex, snapshot: state.snapshot, initialMembership: initial,
         timing: timing, rng: SystemRandomNumberGenerator())
-      let host = try Self(storage: storage, instance: instance, persisted: state, group: initial.voters[0])
+      let host = Self(storage: storage, instance: instance, persisted: state, snapshot: snapshot, group: initial.voters[0])
       try await host.initialize()
       return host
     } catch {
@@ -282,12 +277,20 @@ actor RaftHost {
       olderBefore: start == 0 ? nil : entries.first?.index)
   }
 
-  func inspectionSnapshot() async throws -> RaftSnapshot? {
+  func inspectSnapshot(cursor: RaftSnapshotCursor?) async throws -> RaftSnapshotPage? {
+    guard let (snapshot, file) = try await openInspectionSnapshot(at: cursor?.index) else { return nil }
+    defer { try? await withTaskCancellationShield { try await file.close() } }
+    return try await snapshot.page(from: file, cursor: cursor, limit: Self.inspectionPageSize)
+  }
+
+  private func openInspectionSnapshot(at index: LogIndex?) async throws -> (RaftSnapshotFile, ReadFileHandle)? {
     await acquireTransition()
     defer { releaseTransition() }
     try Task.checkCancellation()
     try requireRunning()
-    return persisted.snapshot
+    if let index, snapshot?.boundary.index != index { throw RaftServiceError.snapshotChanged }
+    guard let snapshot else { return nil }
+    return (snapshot, try await storage.openSnapshotHandle(snapshot.image))
   }
 
   private func submit(_ mutation: RaftMutation, id: UUID) async throws -> Plan {
@@ -485,16 +488,20 @@ actor RaftHost {
     return reply
   }
 
-  func install(_ args: InstallSnapshot.Args) async throws -> InstallSnapshot.Reply {
+  func install(
+    _ args: InstallSnapshot.Args, now: @Sendable () -> ContinuousClock.Instant,
+    beforePublish: (@Sendable () async -> Void)?
+  ) async throws -> InstallSnapshot.Reply {
     await acquireTransition()
     defer { releaseTransition() }
     try requireRunning()
     guard args.term < Term.max, args.lastIncludedIndex < LogIndex.max - 1,
-      args.totalLength > 0, args.totalLength <= UInt64(RaftStorage.snapshotLimit),
+      args.totalLength > 0, args.totalLength <= UInt64(Int64.max),
       !args.data.isEmpty, args.data.count <= RaftTransport.snapshotChunkBytes,
       args.offset <= args.totalLength, UInt64(args.data.count) <= args.totalLength - args.offset,
       args.checksum.count == InstallSnapshot.Args.checksumLength
     else { throw RaftServiceError.invalidState }
+    await discardExpiredIncomingSnapshot(at: now())
     advanceClock()
     guard instance.receiveInstallSnapshot(args) else { return snapshotReply(args, next: 0, installed: false) }
     let delay = instance.getNextDelay()
@@ -508,39 +515,78 @@ actor RaftHost {
 
     if incoming?.matches(args) != true {
       guard args.offset == 0 else { return snapshotReply(args, next: 0, installed: false) }
-      incoming = IncomingSnapshot(args)
+      await discardIncomingSnapshot()
+      try await storage.requireSnapshotSpace(for: args.totalLength)
+      let draft = try await storage.createSnapshotDraft()
+      incoming = IncomingSnapshot(args, draft: draft, now: now())
     }
     guard var staged = incoming else { throw RaftServiceError.invalidState }
     incoming = nil
-    if args.offset == UInt64(staged.bytes.count) { staged.bytes.append(args.data) }
-    let count = UInt64(staged.bytes.count)
+    do {
+      if args.offset == UInt64(staged.draft.length) {
+        try await staged.draft.append(ByteBuffer(bytes: args.data))
+        staged.lastProgress = now()
+      }
+    } catch {
+      await storage.discardSnapshotDraft(staged.draft)
+      throw error
+    }
+    let count = UInt64(staged.draft.length)
     guard count == args.totalLength else {
       incoming = staged
       return snapshotReply(args, next: count, installed: false)
     }
-    guard Data(SHA256.hash(data: staged.bytes)) == args.checksum else { throw RaftServiceError.invalidState }
-    let received = try JSONDecoder().decode(RaftSnapshot.self, from: staged.bytes)
-    guard received.lastIncludedIndex == args.lastIncludedIndex, received.lastIncludedTerm == args.lastIncludedTerm else {
-      throw RaftServiceError.invalidState
+    return try await withTaskCancellationShield {
+      try await installSnapshot(staged.draft, request: args, beforePublish: beforePublish)
     }
-    let contents = try RaftStorage.contents(of: received)
-    var proposed = instance
-    guard proposed.installSnapshot(received) else { return snapshotReply(args, next: 0, installed: false) }
+  }
+
+  private func installSnapshot(
+    _ draft: RaftSnapshotFile.Draft, request: InstallSnapshot.Args, beforePublish: (@Sendable () async -> Void)?
+  ) async throws -> InstallSnapshot.Reply {
+    let image = draft.image()
+    let received: RaftSnapshotFile
     do {
-      try await withTaskCancellationShield {
-        let state = proposed.persistentState
-        try await storage.persist(state, replacing: persisted, install: contents)
-        instance = proposed
-        persisted = state
-        snapshot = SnapshotTransfer(
-          index: args.lastIncludedIndex, term: args.lastIncludedTerm, bytes: staged.bytes, checksum: args.checksum)
-        nextSnapshotAt = Self.snapshotDeadline(after: args.lastIncludedIndex)
-      }
+      guard image.checksum == request.checksum else { throw RaftServiceError.invalidState }
+      try await storage.sealSnapshotDraft(draft)
+      received = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+      guard received.boundary.index == request.lastIncludedIndex, received.boundary.term == request.lastIncludedTerm
+      else { throw RaftServiceError.invalidState }
+    } catch {
+      await storage.discardSnapshotDraft(draft)
+      throw error
+    }
+    var proposed = instance
+    guard proposed.installSnapshot(received.boundary.consensusSnapshot) else {
+      await storage.discardSnapshot(image.id)
+      return snapshotReply(request, next: 0, installed: false)
+    }
+    do {
+      await beforePublish?()
+      try await publishSnapshot(.install(received), instance: proposed)
+    } catch RaftServiceError.invalidState {
+      await storage.discardSnapshot(image.id)
+      throw RaftServiceError.invalidState
     } catch {
       fail()
       throw error
     }
-    return snapshotReply(args, next: count, installed: true)
+    // Invalidate any election timer that expired while the final install held the transition.
+    reschedule(after: instance.getNextDelay())
+    return snapshotReply(request, next: UInt64(image.length), installed: true)
+  }
+
+  private func discardIncomingSnapshot() async {
+    if let incoming {
+      self.incoming = nil
+      await storage.discardSnapshotDraft(incoming.draft)
+    }
+  }
+
+  private func discardExpiredIncomingSnapshot(at now: ContinuousClock.Instant) async {
+    if let incoming, incoming.lastProgress.duration(to: now) >= Self.snapshotIdleTimeout {
+      await discardIncomingSnapshot()
+    }
   }
 
   private func snapshotReply(_ args: InstallSnapshot.Args, next: UInt64, installed: Bool) -> InstallSnapshot.Reply {
@@ -558,6 +604,12 @@ actor RaftHost {
     joining?.cancel()
     replication.values.forEach { $0.cancel() }
     transport = nil
+    if let compaction {
+      compaction.cancel()
+      if case .success(let file) = await compaction.result { await storage.discardSnapshot(file.image.id) }
+      self.compaction = nil
+    }
+    await discardIncomingSnapshot()
     try? await storage.close()
   }
 
@@ -578,7 +630,7 @@ actor RaftHost {
           switch effect {
           case .persist:
             let state = instance.persistentState
-            try await storage.persist(state, replacing: persisted, install: nil)
+            try await storage.persist(state, replacing: persisted, snapshot: nil)
             persisted = state
           case .apply(let entry, let index):
             _ = try await storage.apply(entry, at: index, beforeCommit: nil)
@@ -587,8 +639,11 @@ actor RaftHost {
           case .sendAppendEntry(let peer, let request): replicate(to: peer, request: request)
           }
         }
+        if let incoming, incoming.term < instance.currentTerm || incoming.index <= instance.commitIndex {
+          await discardIncomingSnapshot()
+        }
         if instance.lastApplied >= nextSnapshotAt {
-          try await compact()
+          try await beginCompaction()
         }
       }
     } catch {
@@ -602,31 +657,69 @@ actor RaftHost {
     timer?.cancel()
     joining?.cancel()
     replication.values.forEach { $0.cancel() }
+    compaction?.cancel()
   }
 
   private static func snapshotDeadline(after index: LogIndex) -> LogIndex {
     index + min(snapshotInterval, LogIndex.max - index)
   }
 
-  private func compact() async throws {
+  private func beginCompaction() async throws {
+    guard compaction == nil else { return }
     let index = instance.lastApplied
-    nextSnapshotAt = Self.snapshotDeadline(after: index)
     guard let term = instance.term(at: index) else { throw RaftServiceError.invalidState }
-    do {
-      let saved = try await storage.makeSnapshot(index: index, term: term, membership: instance.membership(at: index))
-      let bytes = try RaftStorage.encodeSnapshot(saved)
-      guard bytes.count <= RaftStorage.snapshotLimit else { return }
-      var proposed = instance
-      proposed.recordSnapshot(saved)
-      proposed.compactLog()
-      let state = proposed.persistentState
-      try await storage.persist(state, replacing: persisted, install: nil)
-      instance = proposed
-      persisted = state
-      snapshot = SnapshotTransfer(index: index, term: term, bytes: bytes, checksum: Data(SHA256.hash(data: bytes)))
-    } catch RaftServiceError.snapshotTooLarge {
+    nextSnapshotAt = Self.snapshotDeadline(after: index)
+    let boundary = RaftSnapshotFile.Boundary(index: index, term: term, membership: instance.membership(at: index))
+    let (pinned, pin) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let work = Task { [storage] in
+      defer { pin.finish() }
+      return try await storage.makeSnapshot(boundary: boundary, onPinned: { pin.finish() })
+    }
+    compaction = work
+    Task { [weak self] in
+      await self?.finishCompaction(await work.result)
+    }
+    // Hold transitions until the tree has pinned the applied state at this boundary.
+    var iterator = pinned.makeAsyncIterator()
+    _ = await iterator.next()
+  }
+
+  private func finishCompaction(_ result: Result<RaftSnapshotFile, any Error>) async {
+    await acquireTransition()
+    defer { releaseTransition() }
+    guard compaction != nil else { return }
+    compaction = nil
+    guard lifecycle == .running else {
+      if case .success(let file) = result { await storage.discardSnapshot(file.image.id) }
       return
     }
+    do {
+      let file = try result.get()
+      guard file.boundary.index > instance.logBaseIndex else {
+        await storage.discardSnapshot(file.image.id)
+        return
+      }
+      var proposed = instance
+      proposed.recordSnapshot(file.boundary.consensusSnapshot)
+      proposed.compactLog()
+      try await publishSnapshot(.compact(file), instance: proposed)
+      if instance.lastApplied >= nextSnapshotAt {
+        try await beginCompaction()
+      }
+    } catch {
+      fail()
+    }
+  }
+
+  private func publishSnapshot(_ update: RaftStorage.SnapshotUpdate, instance proposed: Instance) async throws {
+    let state = proposed.persistentState
+    try await storage.persist(state, replacing: persisted, snapshot: update)
+    let previous = snapshot
+    instance = proposed
+    persisted = state
+    snapshot = update.file
+    nextSnapshotAt = Self.snapshotDeadline(after: update.file.boundary.index)
+    if let previous { await storage.discardSnapshot(previous.image.id) }
   }
 
   private func reschedule(after delay: Duration) {
@@ -645,6 +738,7 @@ actor RaftHost {
     await acquireTransition()
     defer { releaseTransition() }
     guard lifecycle == .running, timerID == id, !Task.isCancelled else { return }
+    await discardExpiredIncomingSnapshot(at: .now)
     guard instance.currentTerm < Term.max else {
       fail()
       return
@@ -706,11 +800,13 @@ actor RaftHost {
     let group = self.group
     if instance.needsSnapshot(for: peer), let snapshot {
       let args = InstallSnapshot.Args(
-        term: request.term, rpcId: nextRPC, leaderId: request.leaderId, lastIncludedIndex: snapshot.index,
-        lastIncludedTerm: snapshot.term, offset: 0, totalLength: UInt64(snapshot.bytes.count),
-        checksum: snapshot.checksum, data: Data())
-      replication[peer] = Task { [weak self] in
-        let reply = try? await transport.install(peer: peer, group: group, image: snapshot.bytes, request: args)
+        term: request.term, rpcId: nextRPC, leaderId: request.leaderId, lastIncludedIndex: snapshot.boundary.index,
+        lastIncludedTerm: snapshot.boundary.term, offset: 0, totalLength: UInt64(snapshot.image.length),
+        checksum: snapshot.image.checksum, data: Data())
+      replication[peer] = Task { [weak self, storage] in
+        let reply = try? await storage.withSnapshotHandle(snapshot.image) {
+          try await transport.install(peer: peer, group: group, image: $0, request: args)
+        }
         await self?.snapshotFinished(peer: peer, request: args, reply: reply)
       }
     } else {

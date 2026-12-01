@@ -65,19 +65,19 @@ struct RaftTests {
       let old = PersistentState(
         currentTerm: 1, votedFor: Self.node, log: .sentinel + [committed, committed, committed],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(old, replacing: empty, install: nil)
+      try await storage.persist(old, replacing: empty, snapshot: nil)
       _ = try await storage.apply(committed, at: 1, beforeCommit: nil)
 
       let replacement = LogEntry(term: 2, command: Data(), request: nil, isNoOp: true)
       let repaired = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [committed, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(repaired, replacing: old, install: nil)
+      try await storage.persist(repaired, replacing: old, snapshot: nil)
       let conflicting = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [replacement, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await storage.persist(conflicting, replacing: repaired, install: nil)
+        try await storage.persist(conflicting, replacing: repaired, snapshot: nil)
       }
       let loaded = try await storage.load()
       #expect(loaded.state == repaired)
@@ -137,17 +137,17 @@ struct RaftTests {
       try await #require(processExitsWith: .exitCode(42)) {
         [storePath = storePath as String, request = request as UUID, duringApply = duringApply as Bool] in
         let storage = try await RaftStorage.open(in: FilePath(storePath), node: Self.node, cluster: Self.cluster)
-        let (state, applied) = try await storage.load()
+        let (state, applied, _) = try await storage.load()
         var instance = Instance(
           id: Self.node, peers: [], role: .follower, currentTerm: state.currentTerm, votedFor: state.votedFor,
           votes: [:], commitIndex: state.commitIndex, lastApplied: applied, log: state.log, logBaseIndex: 0,
           snapshot: nil, initialMembership: nil, timing: .default, rng: SystemRandomNumberGenerator())
         _ = instance.onTimerTick()
         let elected = instance.persistentState
-        try await storage.persist(elected, replacing: state, install: nil)
+        try await storage.persist(elected, replacing: state, snapshot: nil)
         let command = try RaftMutation.delete(key: "key").encode()
         _ = instance.receiveClientSubmit(request.uuidString, .init(requestId: 0, command: command, traceHeaders: [:]))
-        try await storage.persist(instance.persistentState, replacing: elected, install: nil)
+        try await storage.persist(instance.persistentState, replacing: elected, snapshot: nil)
         if !duringApply { _exit(42) }
         let entry = try #require(instance.entry(at: instance.commitIndex))
         _ = try await storage.apply(entry, at: instance.commitIndex, beforeCommit: { _exit(42) })
@@ -155,7 +155,7 @@ struct RaftTests {
 
       let beforeReplay = try await RaftStorage.open(in: path, node: Self.node, cluster: Self.cluster)
       do {
-        let (state, applied) = try await beforeReplay.load()
+        let (state, applied, _) = try await beforeReplay.load()
         #expect(state.commitIndex == 2)
         #expect(applied == 1)
         #expect(try await beforeReplay.value(for: "key") == .string("value"))

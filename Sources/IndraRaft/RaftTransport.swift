@@ -3,6 +3,7 @@ import IndraNode
 import NIOCore
 import RaftCore
 import TCPActorSystem
+import _NIOFileSystem
 
 struct RaftTransport: Sendable {
   static let snapshotChunkBytes = 16 * 1_024
@@ -114,27 +115,36 @@ struct RaftTransport: Sendable {
   }
 
   func install(
-    peer: PeerId, group: String, image: Data, request: InstallSnapshot.Args
+    peer: PeerId, group: String, image: ReadFileHandle, request: InstallSnapshot.Args
   ) async throws -> InstallSnapshot.Reply {
+    guard request.totalLength <= UInt64(Int64.max) else { throw RPCError.invalidMessage }
     let target = try await target(peer)
-    var offset = 0
-    while offset < image.count {
-      let chunk = image.subdata(in: offset..<min(offset + Self.snapshotChunkBytes, image.count))
+    var offset: UInt64 = 0
+    while offset < request.totalLength {
+      try Task.checkCancellation()
+      let size = min(UInt64(Self.snapshotChunkBytes), request.totalLength - offset)
+      let chunk = try await image.readChunk(fromAbsoluteOffset: Int64(offset), length: .bytes(Int64(size)))
+      guard chunk.readableBytes == size else { throw RPCError.invalidMessage }
       let args = InstallSnapshot.Args(
         term: request.term, rpcId: request.rpcId, leaderId: request.leaderId,
         lastIncludedIndex: request.lastIncludedIndex, lastIncludedTerm: request.lastIncludedTerm,
-        offset: UInt64(offset), totalLength: request.totalLength, checksum: request.checksum, data: chunk)
+        offset: offset, totalLength: request.totalLength, checksum: request.checksum, data: Data(chunk.readableBytesView))
       let reply = try await Self.timed(.seconds(10)) {
         try await target.service.install(args, group: group, cluster: cluster)
       }
       guard reply.rpcId == args.rpcId, reply.lastIncludedIndex == args.lastIncludedIndex else {
         throw RPCError.invalidMessage
       }
-      if reply.term > args.term || reply.installed { return reply }
-      guard reply.term == args.term, reply.nextOffset > UInt64(offset), reply.nextOffset < UInt64(image.count) else {
+      if reply.term > args.term { return reply }
+      guard reply.term == args.term else { throw RPCError.invalidMessage }
+      if reply.installed {
+        guard reply.nextOffset == request.totalLength else { throw RPCError.invalidMessage }
+        return reply
+      }
+      guard reply.nextOffset > offset, reply.nextOffset < request.totalLength else {
         throw RPCError.invalidMessage
       }
-      offset = Int(reply.nextOffset)
+      offset = reply.nextOffset
     }
     throw RPCError.invalidMessage
   }

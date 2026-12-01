@@ -24,7 +24,13 @@ struct RaftForwardingTests {
       for index in 1..<RaftHost.snapshotInterval {
         _ = try await tower.forward(.put(key: "key-\(index)", value: .string("value"), requestID: UUID()), to: nil)
       }
-      #expect(try await tower.raftStatus().snapshotIndex == RaftHost.snapshotInterval)
+      _ = try await tower.waitForStatus { $0.snapshotIndex == RaftHost.snapshotInterval }
+      let snapshotIndex = 2 * RaftHost.snapshotInterval
+      for index in RaftHost.snapshotInterval..<snapshotIndex {
+        _ = try await tower.forward(
+          .put(key: "key-1", value: .string("rewrite-\(index)"), requestID: UUID()), to: nil)
+      }
+      _ = try await tower.waitForStatus { $0.snapshotIndex == snapshotIndex }
       for index in 0...RaftHost.inspectionPageSize {
         _ = try await tower.forward(
           .put(key: "new-\(index)", value: .string("after snapshot"), requestID: UUID()), to: nil)
@@ -40,7 +46,7 @@ struct RaftForwardingTests {
       defer { await beta.stop() }
       for replica in [tower, alpha, beta] {
         let status = try await replica.waitForStatus { $0.voters == 3 }
-        #expect(status.snapshotIndex >= RaftHost.snapshotInterval)
+        #expect(status.snapshotIndex >= snapshotIndex)
       }
       let gamma = try await Daemon.start(
         name: "gamma", root: root, seeds: [beta.address], directory: root.appending("gamma-store").string, mode: .discover)
@@ -53,7 +59,7 @@ struct RaftForwardingTests {
       let recent = try await RaftClient.inspect(
         RaftInspection(peer: peer, group: group, query: .log(before: nil)), socket: alpha.socket)
       guard case .log(let page) = recent else { Issue.record("Expected beta’s log"); return }
-      #expect(page.compactedThrough == RaftHost.snapshotInterval)
+      #expect(page.compactedThrough == snapshotIndex)
       #expect(page.entries.count == RaftHost.inspectionPageSize)
       let cursor = try #require(page.olderBefore)
       let older = try await RaftClient.inspect(
@@ -64,23 +70,33 @@ struct RaftForwardingTests {
         $0.operation == .put(key: "new-\(RaftHost.inspectionPageSize)", value: .string("after snapshot"))
       })
       let saved = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .snapshot(offset: 0, at: nil)), socket: alpha.socket)
+        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: nil)), socket: alpha.socket)
       guard case .snapshot(let snapshot?) = saved else { Issue.record("Expected beta’s snapshot"); return }
-      #expect(snapshot.index == RaftHost.snapshotInterval)
+      #expect(snapshot.index == snapshotIndex)
       #expect(snapshot.valueCount == Int(RaftHost.snapshotInterval))
+      #expect(snapshot.receiptCount == Int(snapshotIndex))
       #expect(snapshot.values.contains { $0.key == "initial" && $0.value == document })
-      let offset = try #require(snapshot.nextOffset)
+      #expect(snapshot.values.contains { $0.key == "key-1" && $0.value == .string("rewrite-\(snapshotIndex - 1)") })
+      let nextCursor = try #require(snapshot.nextCursor)
       let later = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .snapshot(offset: offset, at: snapshot.index)), socket: alpha.socket)
-      guard case .snapshot(let more?) = later else { Issue.record("Expected more snapshot values"); return }
-      #expect(more.offset == offset)
+        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: nextCursor)), socket: alpha.socket)
+      guard case .snapshot(let more?) = later else {
+        Issue.record("Expected more snapshot values")
+        return
+      }
+      #expect(more.cursor == nextCursor)
+      #expect(more.offset == snapshot.values.count)
+      let firstAgain = try await RaftClient.inspect(
+        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: snapshot.cursor)), socket: alpha.socket)
+      #expect(firstAgain == saved)
       #expect(Set(snapshot.values.map(\.key)).isDisjoint(with: more.values.map(\.key)))
       await tower.stop()
       _ = try await alpha.waitForStatus { $0.leader != nil && $0.leader != tower.node.id.uuidString }
 
       #expect(try await beta.forward(.get(key: "initial"), to: nil) == .value(document))
-      #expect(try await beta.forward(original, to: nil) == receipt)
+      #expect(try await beta.forward(.get(key: "key-1"), to: nil) == .value(.string("rewrite-\(snapshotIndex - 1)")))
       _ = try await beta.forward(.put(key: "initial", value: .string("after failover"), requestID: UUID()), to: nil)
+      #expect(try await beta.forward(original, to: nil) == receipt)
       #expect(try await alpha.forward(.get(key: "initial"), to: nil) == .value(.string("after failover")))
     }
   }
@@ -107,7 +123,7 @@ struct RaftForwardingTests {
       #expect(try await client.forward(put, to: host.node.id.uuidString.lowercased()) == committed)
       #expect(try await client.forward(.get(key: "example"), to: "host") == .value(.string("first")))
       #expect(try await RaftClient.inspect(
-        RaftInspection(peer: host.node.id.uuidString, group: host.node.id.uuidString, query: .snapshot(offset: 0, at: nil)),
+        RaftInspection(peer: host.node.id.uuidString, group: host.node.id.uuidString, query: .snapshot(cursor: nil)),
         socket: client.socket) == .snapshot(nil))
       #expect(try await NodeControl.command(
         RaftStatus.serviceName, input: RaftRequest.status, returning: RaftReply.self, socket: client.socket,

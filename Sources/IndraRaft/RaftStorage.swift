@@ -3,6 +3,7 @@ import Crypto
 import Foundation
 import RaftCore
 import _NIOFileSystem
+import struct SystemPackage.StatFS
 
 #if canImport(Darwin)
 import Darwin
@@ -20,8 +21,8 @@ enum RaftServiceError: Error, CustomStringConvertible, Equatable {
   case requestConflict
   case discoveringGroup
   case noLeader
-  case snapshotTooLarge
   case snapshotChanged
+  case insufficientSnapshotSpace
   case commandTooLarge
 
   var description: String {
@@ -33,8 +34,8 @@ enum RaftServiceError: Error, CustomStringConvertible, Equatable {
     case .requestConflict: "The request ID was already used for a different write"
     case .discoveringGroup: "Waiting for Raft group discovery"
     case .noLeader: "No Raft leader with a quorum responded"
-    case .snapshotTooLarge: "The Raft snapshot exceeds the supported size"
     case .snapshotChanged: "The replica has a newer snapshot. Press R to reload."
+    case .insufficientSnapshotSpace: "Insufficient disk space to stage the Raft snapshot"
     case .commandTooLarge: "The Raft command exceeds the supported size"
     }
   }
@@ -60,12 +61,21 @@ struct RaftReceipt: Codable, Sendable {
 }
 
 struct RaftStorage: Sendable {
-  static let snapshotLimit = 32 * 1024 * 1024
-  private static let recordBytes = 1_024
+  private static let legacySnapshotLimit = 32 * 1024 * 1024
+  private static let legacyChunkBytes = 1_024
+  private static let snapshotDiskReserve: UInt64 = 64 * 1_024 * 1_024
+  private static let directoryOptions = OpenOptions.Directory(followSymbolicLinks: false, closeOnExec: true)
+  private static let readOptions = OpenOptions.Read(followSymbolicLinks: false, closeOnExec: true)
 
-  struct SnapshotContents: Sendable {
-    fileprivate let records: [RaftSnapshotValue]
-    fileprivate let receipts: [String: RaftReceipt]
+  enum SnapshotUpdate: Sendable {
+    case compact(RaftSnapshotFile)
+    case install(RaftSnapshotFile)
+
+    var file: RaftSnapshotFile {
+      switch self {
+      case .compact(let file), .install(let file): file
+      }
+    }
   }
 
   private struct Header: Codable, Sendable {
@@ -78,6 +88,7 @@ struct RaftStorage: Sendable {
     let baseIndex: LogIndex?
     let initialMembership: ClusterMembership?
     let snapshotBytes: Int?
+    let snapshotImage: RaftSnapshotFile.Image?
   }
 
   private enum Record: DiskBTreeValue {
@@ -108,6 +119,7 @@ struct RaftStorage: Sendable {
 
   private typealias Tree = DiskBTree<String, String, Record>
   private let tree: Tree
+  private let directory: FilePath
   private let lock: ReadWriteFileHandle
   let node: String
   private let cluster: String
@@ -134,7 +146,7 @@ struct RaftStorage: Sendable {
       } catch .storeNotFound {
         tree = try await Tree.create(in: directory)
       }
-      return Self(tree: tree, lock: lock, node: node, cluster: cluster)
+      return Self(tree: tree, directory: directory, lock: lock, node: node, cluster: cluster)
     } catch {
       try? await withTaskCancellationShield { try await lock.close() }
       throw error
@@ -145,8 +157,8 @@ struct RaftStorage: Sendable {
     try await withTaskCancellationShield { try await lock.close() }
   }
 
-  func load() async throws -> (state: PersistentState, applied: LogIndex) {
-    try await tree.withReadSnapshot { view in
+  func load() async throws -> (state: PersistentState, applied: LogIndex, snapshot: RaftSnapshotFile?) {
+    let (state, applied, file, legacy) = try await tree.withReadSnapshot { view in
       let applied = try Self.readApplied(try await view.value(for: "meta", sortKey: "applied"))
       let header: Header
       switch try await view.value(for: "meta", sortKey: "raft") {
@@ -155,7 +167,7 @@ struct RaftStorage: Sendable {
         guard applied == 0, first.entries.isEmpty else { throw RaftServiceError.invalidState }
         header = Header(
           node: node, cluster: cluster, term: 0, votedFor: nil, commitIndex: 0, lastIndex: 0,
-          baseIndex: nil, initialMembership: nil, snapshotBytes: nil)
+          baseIndex: nil, initialMembership: nil, snapshotBytes: nil, snapshotImage: nil)
       case .header(let stored):
         guard stored.node == node, stored.cluster == cluster else { throw RaftServiceError.wrongReplica }
         header = stored
@@ -167,25 +179,41 @@ struct RaftStorage: Sendable {
       guard base <= applied, applied <= header.commitIndex, header.commitIndex <= header.lastIndex,
         header.lastIndex < LogIndex.max
       else { throw RaftServiceError.invalidState }
-      var snapshot: RaftSnapshot?
+      var file: RaftSnapshotFile?
+      var legacy: RaftSnapshot?
       var log: [LogEntry] = .sentinel
-      if let count = header.snapshotBytes {
-        guard base > 0, (1...Self.snapshotLimit).contains(count) else { throw RaftServiceError.invalidState }
+      if let image = header.snapshotImage {
+        guard base > 0, header.snapshotBytes == nil else { throw RaftServiceError.invalidState }
+        file = try await withSnapshotHandle(image) { handle in
+          let file = try await RaftSnapshotFile.read(image, from: handle)
+          try await RaftSnapshotFile.verifyChecksum(image, from: handle)
+          return file
+        }
+      } else if let count = header.snapshotBytes {
+        guard base > 0, (1...Self.legacySnapshotLimit).contains(count) else { throw RaftServiceError.invalidState }
         var data = Data()
         data.reserveCapacity(count)
-        for offset in stride(from: 0, to: count, by: Self.recordBytes) {
+        for offset in stride(from: 0, to: count, by: Self.legacyChunkBytes) {
           guard case .snapshotChunk(let chunk) = try await view.value(
             for: "snapshot", sortKey: Self.logKey(LogIndex(offset))),
-            chunk.count == min(Self.recordBytes, count - offset)
+            chunk.count == min(Self.legacyChunkBytes, count - offset)
           else { throw RaftServiceError.invalidState }
           data.append(chunk)
         }
         let restored = try JSONDecoder().decode(RaftSnapshot.self, from: data)
-        guard restored.lastIncludedIndex == base, let membership = restored.membership else {
+        try restored.validate()
+        legacy = restored
+      }
+      var snapshot = file?.boundary.consensusSnapshot
+      if let legacy, let membership = legacy.membership {
+        snapshot = RaftSnapshotFile.Boundary(
+          index: legacy.lastIncludedIndex, term: legacy.lastIncludedTerm, membership: membership).consensusSnapshot
+      }
+      if base > 0 {
+        guard let snapshot, snapshot.lastIncludedIndex == base, let membership = snapshot.membership else {
           throw RaftServiceError.invalidState
         }
-        snapshot = restored
-        log = [LogEntry(term: restored.lastIncludedTerm, membership: membership)]
+        log = [LogEntry(term: snapshot.lastIncludedTerm, membership: membership)]
       }
       var after: String?
       repeat {
@@ -204,11 +232,21 @@ struct RaftStorage: Sendable {
         currentTerm: header.term, votedFor: header.votedFor, log: log, commitIndex: header.commitIndex,
         logBaseIndex: base, snapshot: snapshot, initialMembership: header.initialMembership)
       try state.validate(node: node, previouslyValidatedSnapshot: nil)
-      return (state, applied)
+      return (state, applied, file, legacy)
     }
+    let snapshot: RaftSnapshotFile?
+    if let legacy {
+      let migrated = try await migrateSnapshot(legacy)
+      try await persist(state, replacing: state, snapshot: .compact(migrated))
+      snapshot = migrated
+    } else {
+      snapshot = file
+    }
+    try await removeOrphanSnapshots(keeping: snapshot?.image)
+    return (state, applied, snapshot)
   }
 
-  func persist(_ state: PersistentState, replacing previous: PersistentState, install: SnapshotContents?) async throws {
+  func persist(_ state: PersistentState, replacing previous: PersistentState, snapshot: SnapshotUpdate?) async throws {
     try state.validate(node: node, previouslyValidatedSnapshot: previous.snapshot)
     let base = state.logBaseIndex
     let priorBase = previous.logBaseIndex
@@ -216,45 +254,42 @@ struct RaftStorage: Sendable {
     let priorLast = priorBase + LogIndex(previous.log.count - 1)
     guard base >= priorBase, state.commitIndex >= previous.commitIndex,
       state.currentTerm >= previous.currentTerm,
-      state.snapshot?.lastIncludedIndex == (base == 0 ? nil : base)
+      state.snapshot?.lastIncludedIndex == (base == 0 ? nil : base),
+      base == priorBase || snapshot != nil
     else { throw RaftServiceError.invalidState }
+    if let file = snapshot?.file, file.boundary.consensusSnapshot != state.snapshot {
+      throw RaftServiceError.invalidState
+    }
     let overlap = max(base, priorBase) + 1
     for index in overlap..<max(overlap, previous.commitIndex + 1) {
       guard index <= last,
         state.log[Int(index - base)] == previous.log[Int(index - priorBase)]
       else { throw RaftServiceError.invalidState }
     }
-    let data = try (base == priorBase ? nil : state.snapshot.map(Self.encodeSnapshot))
-    if let data, data.count > Self.snapshotLimit { throw RaftServiceError.snapshotTooLarge }
     try await tree.withWriteTransaction { transaction in
       let old = try await transaction.value(for: "meta", sortKey: "raft")
-      let priorBytes: Int?
+      let prior: Header?
       switch old {
       case nil:
         guard priorLast == 0, previous.currentTerm == 0 else { throw RaftServiceError.invalidState }
-        priorBytes = nil
+        prior = nil
       case .header(let saved):
         guard saved.node == node, saved.cluster == cluster, (saved.baseIndex ?? 0) == priorBase,
           saved.lastIndex == priorLast, saved.term == previous.currentTerm, saved.commitIndex == previous.commitIndex
         else { throw RaftServiceError.invalidState }
-        priorBytes = saved.snapshotBytes
+        prior = saved
       default:
         throw RaftServiceError.invalidState
       }
-      if let install {
+      if case .install(let file) = snapshot {
         guard base > previous.commitIndex else { throw RaftServiceError.invalidState }
-        try await Self.clear("data", in: &transaction)
-        try await Self.clear("request", in: &transaction)
-        for record in install.records {
-          try await transaction.updateValue(.value(record.value), for: "data", sortKey: record.key)
-        }
-        for (id, receipt) in install.receipts {
-          try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: id)
-        }
+        try await installSnapshotRecords(file, in: &transaction)
         try await transaction.updateValue(.applied(base), for: "meta", sortKey: "applied")
-      } else if base > priorBase {
+      } else if snapshot != nil {
         let applied = try Self.readApplied(try await transaction.value(for: "meta", sortKey: "applied"))
-        guard base <= applied else { throw RaftServiceError.invalidState }
+        guard base <= applied, base > priorBase || prior?.snapshotBytes != nil else {
+          throw RaftServiceError.invalidState
+        }
       }
       for index in (priorBase + 1)..<(priorLast + 1) where index <= base || index > last {
         try await transaction.removeValue(for: "log", sortKey: Self.logKey(index))
@@ -265,17 +300,14 @@ struct RaftStorage: Sendable {
           try await transaction.updateValue(.log(entry), for: "log", sortKey: Self.logKey(index))
         }
       }
-      if let data {
+      if snapshot != nil, prior?.snapshotBytes != nil {
         try await Self.clear("snapshot", in: &transaction)
-        for offset in stride(from: 0, to: data.count, by: Self.recordBytes) {
-          let chunk = data.subdata(in: offset..<min(offset + Self.recordBytes, data.count))
-          try await transaction.updateValue(.snapshotChunk(chunk), for: "snapshot", sortKey: Self.logKey(LogIndex(offset)))
-        }
       }
       let header = Header(
         node: node, cluster: cluster, term: state.currentTerm, votedFor: state.votedFor,
         commitIndex: state.commitIndex, lastIndex: last, baseIndex: base, initialMembership: state.initialMembership,
-        snapshotBytes: data?.count ?? priorBytes)
+        snapshotBytes: snapshot == nil ? prior?.snapshotBytes : nil,
+        snapshotImage: snapshot?.file.image ?? prior?.snapshotImage)
       try await transaction.updateValue(.header(header), for: "meta", sortKey: "raft")
     }
   }
@@ -289,65 +321,185 @@ struct RaftStorage: Sendable {
     } while after != nil
   }
 
-  static func encodeSnapshot(_ snapshot: RaftSnapshot) throws -> Data {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    return try encoder.encode(snapshot)
-  }
-
-  func makeSnapshot(index: LogIndex, term: Term, membership: ClusterMembership) async throws -> RaftSnapshot {
+  @concurrent func makeSnapshot(
+    boundary: RaftSnapshotFile.Boundary, onPinned: @Sendable () -> Void
+  ) async throws -> RaftSnapshotFile {
     try await tree.withReadSnapshot { view in
-      guard try Self.readApplied(try await view.value(for: "meta", sortKey: "applied")) == index else {
+      guard try Self.readApplied(try await view.value(for: "meta", sortKey: "applied")) == boundary.index else {
         throw RaftServiceError.invalidState
       }
-      var records: [RaftSnapshotValue] = []
-      var receipts: [AppliedRequest] = []
-      let encoder = JSONEncoder()
-      encoder.outputFormatting = [.sortedKeys]
-      var estimatedBytes = 0
-      var after: String?
-      repeat {
-        let page = try await view.scan(partition: "data", after: after, limit: 128)
-        for record in page.entries {
-          guard let value = record.value.storedValue else { throw RaftServiceError.invalidState }
-          estimatedBytes += record.sortKey.utf8.count + (try encoder.encode(value)).count + 16
-          guard estimatedBytes <= Self.snapshotLimit else { throw RaftServiceError.snapshotTooLarge }
-          records.append(RaftSnapshotValue(key: record.sortKey, value: value))
-        }
-        after = page.nextAfter
-      } while after != nil
-      repeat {
-        let page = try await view.scan(partition: "request", after: after, limit: 128)
-        for record in page.entries {
-          guard let receipt = record.value.storedReceipt else { throw RaftServiceError.invalidState }
-          let result = try encoder.encode(receipt)
-          estimatedBytes += record.sortKey.utf8.count + result.count + 32
-          guard estimatedBytes <= Self.snapshotLimit else { throw RaftServiceError.snapshotTooLarge }
-          receipts.append(AppliedRequest(
-            identity: RequestIdentity(client: record.sortKey, requestId: 0), index: receipt.index, result: result))
-        }
-        after = page.nextAfter
-      } while after != nil
-      return RaftSnapshot(
-        lastIncludedIndex: index, lastIncludedTerm: term, applicationState: try encoder.encode(records),
-        requests: receipts, membership: membership)
+      onPinned()
+      return try await writeSnapshot(boundary: boundary) { writer in
+        var values = 0
+        var receipts = 0
+        var after: String?
+        repeat {
+          let page = try await view.scan(partition: "data", after: after, limit: 128)
+          for record in page.entries {
+            guard let value = record.value.storedValue else { throw RaftServiceError.invalidState }
+            try await writer.write(RaftSnapshotValue(key: record.sortKey, value: value))
+            values += 1
+          }
+          after = page.nextAfter
+        } while after != nil
+        repeat {
+          let page = try await view.scan(partition: "request", after: after, limit: 128)
+          for record in page.entries {
+            guard let id = UUID(uuidString: record.sortKey), let receipt = record.value.storedReceipt else {
+              throw RaftServiceError.invalidState
+            }
+            try await writer.write(RaftSnapshotFile.Receipt(id: id, result: receipt))
+            receipts += 1
+          }
+          after = page.nextAfter
+        } while after != nil
+        return (values, receipts)
+      }
     }
   }
 
-  static func contents(of snapshot: RaftSnapshot) throws -> SnapshotContents {
-    try snapshot.validate()
+  private func migrateSnapshot(_ snapshot: RaftSnapshot) async throws -> RaftSnapshotFile {
+    guard let membership = snapshot.membership else { throw RaftServiceError.invalidState }
+    let boundary = RaftSnapshotFile.Boundary(
+      index: snapshot.lastIncludedIndex, term: snapshot.lastIncludedTerm, membership: membership)
     let records = try JSONDecoder().decode([RaftSnapshotValue].self, from: snapshot.applicationState)
-    guard Set(records.map(\.key)).count == records.count else { throw RaftServiceError.invalidState }
-    for record in records { try Tree.validateRecord(.value(record.value), for: "data", sortKey: record.key) }
-    var receipts: [String: RaftReceipt] = [:]
-    for request in snapshot.requests {
-      let receipt = try JSONDecoder().decode(RaftReceipt.self, from: request.result)
-      guard request.identity.requestId == 0, let id = UUID(uuidString: request.identity.client),
-        receipt.index == request.index, receipt.digest.count == 32,
-        receipts.updateValue(receipt, forKey: id.uuidString) == nil
+    return try await writeSnapshot(boundary: boundary) { writer in
+      for record in records { try await writer.write(record) }
+      let decoder = JSONDecoder()
+      for request in snapshot.requests {
+        let receipt = try decoder.decode(RaftReceipt.self, from: request.result)
+        guard request.identity.requestId == 0, let id = UUID(uuidString: request.identity.client),
+          id.uuidString == request.identity.client, receipt.index == request.index, receipt.digest.count == 32
+        else { throw RaftServiceError.invalidState }
+        try await writer.write(RaftSnapshotFile.Receipt(id: id, result: receipt))
+      }
+      return (records.count, snapshot.requests.count)
+    }
+  }
+
+  private func writeSnapshot(
+    boundary: RaftSnapshotFile.Boundary,
+    records: (inout RaftSnapshotFile.Writer) async throws -> (values: Int, receipts: Int)
+  ) async throws -> RaftSnapshotFile {
+    let draft = try await createSnapshotDraft()
+    do {
+      var writer = RaftSnapshotFile.Writer(draft: draft)
+      try await writer.write(boundary)
+      let entriesOffset = writer.offset
+      let counts = try await records(&writer)
+      let image = try await writer.finish(values: counts.values, receipts: counts.receipts)
+      try await sealSnapshotDraft(draft)
+      return RaftSnapshotFile(
+        image: image, boundary: boundary, valueCount: counts.values, receiptCount: counts.receipts,
+        entriesOffset: entriesOffset)
+    } catch {
+      await discardSnapshotDraft(draft)
+      throw error
+    }
+  }
+
+  private func installSnapshotRecords(
+    _ snapshot: RaftSnapshotFile, in transaction: inout Tree.WriteTransaction
+  ) async throws {
+    let file = try await openSnapshotHandle(snapshot.image)
+    defer { try? await withTaskCancellationShield { try await file.close() } }
+    var reader = try await snapshot.readEntries(from: file)
+    try await Self.clear("data", in: &transaction)
+    try await Self.clear("request", in: &transaction)
+    for _ in 0..<snapshot.valueCount {
+      let record = try await reader.read(RaftSnapshotValue.self)
+      try Self.validateSnapshotRecord(.value(record.value), partition: "data", key: record.key)
+      guard try await transaction.updateValue(.value(record.value), for: "data", sortKey: record.key) == nil else {
+        throw RaftServiceError.invalidState
+      }
+    }
+    for _ in 0..<snapshot.receiptCount {
+      let record = try await reader.read(RaftSnapshotFile.Receipt.self)
+      let receipt = record.result
+      let key = record.id.uuidString
+      guard receipt.index > 0, receipt.index <= snapshot.boundary.index, receipt.digest.count == 32,
+        try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: key) == nil
       else { throw RaftServiceError.invalidState }
     }
-    return SnapshotContents(records: records, receipts: receipts)
+    guard reader.isAtEnd else { throw RaftServiceError.invalidState }
+  }
+
+  private static func validateSnapshotRecord(_ record: Record, partition: String, key: String) throws {
+    do {
+      try Tree.validateRecord(record, for: partition, sortKey: key)
+    } catch {
+      throw RaftServiceError.invalidState
+    }
+  }
+
+  func requireSnapshotSpace(for length: UInt64) async throws {
+    let available = try await lock.withUnsafeDescriptor { descriptor in
+      try StatFS(descriptor, retryOnInterrupt: true).availableSpace
+    }
+    let reserve = Self.snapshotDiskReserve
+    guard available >= reserve, length <= available - reserve else {
+      throw RaftServiceError.insufficientSnapshotSpace
+    }
+  }
+
+  func createSnapshotDraft() async throws -> RaftSnapshotFile.Draft {
+    let id = UUID()
+    let file = try await FileSystem.shared.openFile(
+      forReadingAndWritingAt: snapshotPath(id),
+      options: .init(
+        existingFile: .none, newFile: .init(permissions: .ownerReadWrite, transactionalCreation: false),
+        followSymbolicLinks: false, closeOnExec: true))
+    return RaftSnapshotFile.Draft(id: id, file: file)
+  }
+
+  // Make the file and its name durable before the tree can publish the pointer.
+  func sealSnapshotDraft(_ draft: RaftSnapshotFile.Draft) async throws {
+    try await draft.file.synchronize()
+    try await draft.file.close()
+    try await FileSystem.shared.withDirectoryHandle(atPath: directory, options: Self.directoryOptions) {
+      try await $0.synchronize()
+    }
+  }
+
+  func openSnapshotHandle(_ image: RaftSnapshotFile.Image) async throws -> ReadFileHandle {
+    try await FileSystem.shared.openFile(forReadingAt: directory.appending(image.name), options: Self.readOptions)
+  }
+
+  func withSnapshotHandle<Result: Sendable>(
+    _ image: RaftSnapshotFile.Image, execute: @Sendable (ReadFileHandle) async throws -> Result
+  ) async throws -> Result {
+    try await FileSystem.shared.withFileHandle(
+      forReadingAt: directory.appending(image.name), options: Self.readOptions, execute: execute)
+  }
+
+  func discardSnapshotDraft(_ draft: RaftSnapshotFile.Draft) async {
+    await withTaskCancellationShield {
+      try? await draft.file.close()
+      await discardSnapshot(draft.id)
+    }
+  }
+
+  func discardSnapshot(_ id: UUID) async {
+    await withTaskCancellationShield {
+      _ = try? await FileSystem.shared.removeItem(at: snapshotPath(id), strategy: .sequential, recursively: false)
+    }
+  }
+
+  private func removeOrphanSnapshots(keeping image: RaftSnapshotFile.Image?) async throws {
+    try await FileSystem.shared.withDirectoryHandle(atPath: directory, options: Self.directoryOptions) { handle in
+      let prefix = RaftSnapshotFile.namePrefix
+      for try await entry in handle.listContents(recursive: false) where entry.type == .regular {
+        let name = entry.name.string
+        guard name.hasPrefix(prefix), let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+          name == prefix + id.uuidString, id != image?.id
+        else { continue }
+        await discardSnapshot(id)
+      }
+    }
+  }
+
+  private func snapshotPath(_ id: UUID) -> FilePath {
+    directory.appending(RaftSnapshotFile.namePrefix + id.uuidString)
   }
 
   static func validate(_ mutation: RaftMutation, entry: LogEntry, at index: LogIndex) throws {

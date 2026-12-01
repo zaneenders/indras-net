@@ -14,7 +14,7 @@ struct MonitorRaftInspection {
     var firstQuery: RaftInspection.Query {
       switch self {
       case .log: .log(before: nil)
-      case .snapshot: .snapshot(offset: 0, at: nil)
+      case .snapshot: .snapshot(cursor: nil)
       }
     }
   }
@@ -57,8 +57,8 @@ struct MonitorRaftInspection {
         guard let before = page.olderBefore else { return false }
         next = .log(before: before)
       case .snapshot(let page?):
-        guard let offset = page.nextOffset else { return false }
-        next = .snapshot(offset: offset, at: page.index)
+        guard let cursor = page.nextCursor else { return false }
+        next = .snapshot(cursor: cursor)
       default:
         return false
       }
@@ -78,8 +78,8 @@ struct MonitorRaftInspection {
     self.reply = reply
     if case .log(let page) = reply, case .log(before: nil) = query {
       query = .log(before: page.lastIndex + 1)
-    } else if case .snapshot(let page?) = reply, case .snapshot(let offset, _) = query {
-      query = .snapshot(offset: offset, at: page.index)
+    } else if case .snapshot(let page?) = reply, case .snapshot = query {
+      query = .snapshot(cursor: page.cursor)
     }
   }
 
