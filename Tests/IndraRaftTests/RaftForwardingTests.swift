@@ -1,5 +1,8 @@
 import Foundation
 import IndraNode
+import OrderedCollections
+import RaftCore
+import Synchronization
 import TCPActorSystem
 import Testing
 import _NIOFileSystem
@@ -16,7 +19,8 @@ struct RaftForwardingTests {
           at: root.appending(name), withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       }
       let tower = try await Daemon.start(
-        name: "tower", root: root, seeds: [], directory: root.appending("tower-store").string, mode: .bootstrap)
+        name: "tower", id: UUID(), root: root, seeds: [], directory: root.appending("tower-store").string,
+        mode: .bootstrap, beforeSnapshotReply: nil)
       defer { await tower.stop() }
       let document = try RaftValue(documentJSON: #"{"details":{"active":true},"items":[1,null,"one"]}"#)
       let original = RaftRequest.put(key: "initial", value: document, requestID: UUID())
@@ -24,35 +28,36 @@ struct RaftForwardingTests {
       for index in 1..<RaftHost.snapshotInterval {
         _ = try await tower.forward(.put(key: "key-\(index)", value: .string("value"), requestID: UUID()), to: nil)
       }
-      _ = try await tower.waitForStatus { $0.snapshotIndex == RaftHost.snapshotInterval }
+      _ = try await tower.waitForStatus(timeout: .seconds(15)) { $0.snapshotIndex == RaftHost.snapshotInterval }
       let snapshotIndex = 2 * RaftHost.snapshotInterval
       for index in RaftHost.snapshotInterval..<snapshotIndex {
         _ = try await tower.forward(
           .put(key: "key-1", value: .string("rewrite-\(index)"), requestID: UUID()), to: nil)
       }
-      _ = try await tower.waitForStatus { $0.snapshotIndex == snapshotIndex }
+      _ = try await tower.waitForStatus(timeout: .seconds(15)) { $0.snapshotIndex == snapshotIndex }
       for index in 0...RaftHost.inspectionPageSize {
         _ = try await tower.forward(
           .put(key: "new-\(index)", value: .string("after snapshot"), requestID: UUID()), to: nil)
       }
 
       let alpha = try await Daemon.start(
-        name: "alpha", root: root, seeds: [tower.address], directory: root.appending("alpha-store").string,
-        mode: .discover)
+        name: "alpha", id: UUID(), root: root, seeds: [tower.address], directory: root.appending("alpha-store").string,
+        mode: .discover, beforeSnapshotReply: nil)
       defer { await alpha.stop() }
       let beta = try await Daemon.start(
-        name: "beta", root: root, seeds: [tower.address, alpha.address], directory: root.appending("beta-store").string,
-        mode: .discover)
+        name: "beta", id: UUID(), root: root, seeds: [tower.address, alpha.address],
+        directory: root.appending("beta-store").string, mode: .discover, beforeSnapshotReply: nil)
       defer { await beta.stop() }
       for replica in [tower, alpha, beta] {
-        let status = try await replica.waitForStatus { $0.voters == 3 }
+        let status = try await replica.waitForStatus(timeout: .seconds(15)) { $0.voters == 3 }
         #expect(status.snapshotIndex >= snapshotIndex)
       }
       let gamma = try await Daemon.start(
-        name: "gamma", root: root, seeds: [beta.address], directory: root.appending("gamma-store").string, mode: .discover)
+        name: "gamma", id: UUID(), root: root, seeds: [beta.address], directory: root.appending("gamma-store").string,
+        mode: .discover, beforeSnapshotReply: nil)
       defer { await gamma.stop() }
       for replica in [tower, alpha, beta, gamma] {
-        _ = try await replica.waitForStatus { $0.voters == 4 && $0.configuration?.previousVoters == nil }
+        _ = try await replica.waitForStatus(timeout: .seconds(15)) { $0.voters == 4 && $0.configuration?.previousVoters == nil }
       }
       let peer = beta.node.id.uuidString
       let group = tower.node.id.uuidString
@@ -91,13 +96,182 @@ struct RaftForwardingTests {
       #expect(firstAgain == saved)
       #expect(Set(snapshot.values.map(\.key)).isDisjoint(with: more.values.map(\.key)))
       await tower.stop()
-      _ = try await alpha.waitForStatus { $0.leader != nil && $0.leader != tower.node.id.uuidString }
+      _ = try await alpha.waitForStatus(timeout: .seconds(15)) { $0.leader != nil && $0.leader != tower.node.id.uuidString }
 
       #expect(try await beta.forward(.get(key: "initial"), to: nil) == .value(document))
       #expect(try await beta.forward(.get(key: "key-1"), to: nil) == .value(.string("rewrite-\(snapshotIndex - 1)")))
       _ = try await beta.forward(.put(key: "initial", value: .string("after failover"), requestID: UUID()), to: nil)
       #expect(try await beta.forward(original, to: nil) == receipt)
       #expect(try await alpha.forward(.get(key: "initial"), to: nil) == .value(.string("after failover")))
+    }
+  }
+
+  @Test(.timeLimit(.minutes(2)))
+  func returningVoterCatchesUpFromALargeSnapshotWhileWritesCommit() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let replicas = ["alpha", "beta", "gamma"].map { name in
+        (name: name, id: UUID(), directory: root.appending("\(name)-store"))
+      }
+      let group = replicas[0].id.uuidString
+      let initial = ClusterMembership(voters: [group], oldVoters: nil, readers: [], retiredVoters: [])
+      let voters = OrderedSet(replicas.map(\.id.uuidString))
+      let membership = ClusterMembership(voters: voters, oldVoters: nil, readers: [], retiredVoters: [])
+      let boundary = RaftSnapshotFile.Boundary(index: 4_096, term: 1, membership: membership)
+      try await withThrowingTaskGroup(of: Void.self) { tasks in
+        for replica in replicas {
+          tasks.addTask {
+            try await Self.seedSnapshot(
+              in: replica.directory, node: replica.id.uuidString, boundary: boundary, initial: initial)
+          }
+        }
+        try await tasks.waitForAll()
+      }
+
+      var running: [Daemon] = []
+      defer { for daemon in running.reversed() { await daemon.stop() } }
+      for replica in replicas {
+        let daemon = try await Daemon.start(
+          name: replica.name, id: replica.id, root: root, seeds: running.map(\.address),
+          directory: replica.directory.string, mode: .bootstrap, beforeSnapshotReply: nil)
+        running.append(daemon)
+      }
+      let elected = try await running[0].waitForStatus(timeout: .seconds(15)) { $0.leader != nil }
+      let electedDaemon = running.first { $0.node.id.uuidString == elected.leader }
+      let leader = try #require(electedDaemon)
+      let otherVoters = running.filter { $0.node.id != leader.node.id }
+      for daemon in running {
+        _ = try await daemon.waitForStatus(timeout: .seconds(15)) {
+          $0.term == elected.term && $0.leader == elected.leader && $0.voters == voters.count
+        }
+      }
+      let offline = otherVoters[0]
+      let offlineReplica = replicas.first { $0.id == offline.node.id }
+      let offlineDirectory = try #require(offlineReplica?.directory)
+      let oldStatus = try await offline.raftStatus()
+      await offline.stop()
+
+      var latest = boundary.index
+      for index in 0..<RaftHost.snapshotInterval {
+        latest = try await RaftClient.put(
+          key: "offline-writes", value: .string(String(index)), group: group, requestID: UUID(), socket: leader.socket)
+      }
+      let compacted = try await leader.waitForStatus(timeout: .seconds(15)) {
+        $0.snapshotIndex > oldStatus.appliedIndex
+      }
+      try #require(compacted.term == elected.term)
+      try #require(compacted.role == "leader")
+
+      let (chunks, signalChunk) = AsyncStream<InstallSnapshot.Args>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let (release, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let paused = Mutex(false)
+      defer { resume.finish() }
+      let returned = try await Daemon.start(
+        name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address, otherVoters[1].address],
+        directory: offlineDirectory.string, mode: .bootstrap, beforeSnapshotReply: { request, reply in
+          guard request.offset == 0, reply.nextOffset > 0, !reply.installed else { return }
+          guard paused.withLock({ alreadyPaused in
+            if alreadyPaused { return false }
+            alreadyPaused = true
+            return true
+          }) else { return }
+          signalChunk.yield(request)
+          signalChunk.finish()
+          for await _ in release { break }
+        })
+      defer {
+        resume.finish()
+        await returned.stop()
+      }
+      let firstChunk = try await Self.waitForSnapshotChunk(chunks)
+      let beforeTransferWrite = latest
+      latest = try await RaftClient.put(
+        key: "while-streaming", value: .string("committed"), group: group, requestID: UUID(), socket: leader.socket)
+      resume.finish()
+      #expect(latest > beforeTransferWrite)
+      #expect(firstChunk.lastIncludedIndex == compacted.snapshotIndex)
+      #expect(firstChunk.totalLength > 32 * 1_024 * 1_024)
+      #expect(firstChunk.term == elected.term)
+
+      let tailKey = "catch-up-tail"
+      let tailCount = 12
+      for index in 0..<tailCount {
+        latest = try await RaftClient.put(
+          key: tailKey, value: .string(String(index)), group: group, requestID: UUID(), socket: leader.socket)
+      }
+      let caughtUp = try await returned.waitForStatus(timeout: .seconds(45)) { $0.appliedIndex >= latest }
+      #expect(caughtUp.snapshotIndex == compacted.snapshotIndex)
+      #expect(caughtUp.term == elected.term)
+      #expect(caughtUp.leader == elected.leader)
+      #expect(caughtUp.voters == voters.count)
+      let leaderStatus = try await leader.raftStatus()
+      #expect(leaderStatus.term == elected.term)
+      #expect(leaderStatus.role == "leader")
+
+      let reply = try await RaftClient.inspect(
+        RaftInspection(peer: returned.node.id.uuidString, group: group, query: .log(before: nil)),
+        socket: leader.socket)
+      guard case .log(let page) = reply else {
+        Issue.record("Expected the returning voter’s log")
+        return
+      }
+      #expect(page.compactedThrough == compacted.snapshotIndex)
+      #expect(page.entries.first?.index == latest)
+      let tailValue = RaftValue.string(String(tailCount - 1))
+      #expect(page.entries.first?.operation == .put(key: tailKey, value: tailValue))
+
+      await returned.stop()
+      let recovered = try await RaftStorage.open(
+        in: offlineDirectory, node: returned.node.id.uuidString, cluster: Daemon.cluster)
+      defer { try? await recovered.close() }
+      #expect(try await recovered.value(for: "offline-writes") == .string(String(RaftHost.snapshotInterval - 1)))
+      #expect(try await recovered.value(for: "while-streaming") == .string("committed"))
+      #expect(try await recovered.value(for: tailKey) == tailValue)
+    }
+  }
+
+  private static func seedSnapshot(
+    in directory: FilePath, node: String, boundary: RaftSnapshotFile.Boundary, initial: ClusterMembership
+  ) async throws {
+    try await FileSystem.shared.createDirectory(
+      at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+    let storage = try await RaftStorage.open(in: directory, node: node, cluster: Daemon.cluster)
+    defer { try? await storage.close() }
+    let previous = try await storage.load().state
+    let draft = try await storage.createSnapshotDraft()
+    var writer = RaftSnapshotFile.Writer(draft: draft)
+    try await writer.write(boundary)
+    // Control characters expand in the JSON snapshot while each value fits a B-tree record.
+    let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
+    let valueCount = 3_250
+    for index in 0..<valueCount {
+      try await writer.write(RaftSnapshotValue(key: "seed-\(index)", value: value))
+    }
+    let image = try await writer.finish(values: valueCount, receipts: 0)
+    try await storage.sealSnapshotDraft(draft)
+    let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+    let state = PersistentState(
+      currentTerm: boundary.term, votedFor: nil, log: [LogEntry(term: boundary.term, membership: boundary.membership)],
+      commitIndex: boundary.index, logBaseIndex: boundary.index, snapshot: boundary.consensusSnapshot,
+      initialMembership: initial)
+    try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
+  }
+
+  private static func waitForSnapshotChunk(_ chunks: AsyncStream<InstallSnapshot.Args>) async throws
+    -> InstallSnapshot.Args
+  {
+    try await withThrowingTaskGroup(of: InstallSnapshot.Args.self) { tasks in
+      tasks.addTask {
+        var iterator = chunks.makeAsyncIterator()
+        return try #require(await iterator.next())
+      }
+      tasks.addTask {
+        try await Task.sleep(for: .seconds(15))
+        throw IndraError("The returning Raft voter did not receive a snapshot chunk")
+      }
+      defer { tasks.cancelAll() }
+      return try #require(try await tasks.next())
     }
   }
 
@@ -108,9 +282,13 @@ struct RaftForwardingTests {
       let store = root.appending("store")
       try await FileSystem.shared.createDirectory(
         at: store, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
-      let host = try await Daemon.start(name: "host", root: root, seeds: [], directory: store.string, mode: .bootstrap)
+      let host = try await Daemon.start(
+        name: "host", id: UUID(), root: root, seeds: [], directory: store.string,
+        mode: .bootstrap, beforeSnapshotReply: nil)
       defer { await host.stop() }
-      let client = try await Daemon.start(name: "client", root: root, seeds: [host.address], directory: nil, mode: .bootstrap)
+      let client = try await Daemon.start(
+        name: "client", id: UUID(), root: root, seeds: [host.address], directory: nil,
+        mode: .bootstrap, beforeSnapshotReply: nil)
       defer { await client.stop() }
       try await client.waitForRaft(on: host.node)
 
@@ -146,6 +324,8 @@ struct RaftForwardingTests {
   }
 
   private struct Daemon: Sendable {
+    static let cluster = "raft-forward-test"
+
     let node: NodeIdentity
     let socket: String
     let task: Task<Void, any Error>
@@ -153,21 +333,22 @@ struct RaftForwardingTests {
     var address: PeerAddress { PeerAddress(host: node.endpoint.host, port: node.endpoint.port) }
 
     static func start(
-      name: String, root: FilePath, seeds: [PeerAddress], directory: String?, mode: RaftStartMode
+      name: String, id: UUID, root: FilePath, seeds: [PeerAddress], directory: String?, mode: RaftStartMode,
+      beforeSnapshotReply: RaftService.SnapshotReplyHook?
     ) async throws -> Self {
       let config = root.appending("\(name).json").string
       let socket = root.appending("run").appending("\(name).sock").string
       try await NodeConfiguration(
-        version: 1, id: UUID(), name: name, cluster: "raft-forward-test", listenHost: "127.0.0.1",
+        version: 1, id: id, name: name, cluster: cluster, listenHost: "127.0.0.1",
         advertisedHost: "127.0.0.1", port: 0, seeds: seeds, probeIntervalMilliseconds: 200,
         requestTimeoutMilliseconds: 1000
-      ).save(path: config, overwrite: false)
+      ).save(path: config, overwrite: true)
       let (events, ready) = AsyncThrowingStream<NodeStatus, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
       let task = Task {
         do {
           try await runNode(
             configurationPath: config, socket: socket,
-            services: [RaftService.installer(directory: directory, mode: mode)]
+            services: [RaftService.installer(directory: directory, mode: mode, beforeSnapshotReply: beforeSnapshotReply)]
           ) {
             ready.yield($0)
             ready.finish()
@@ -202,13 +383,18 @@ struct RaftForwardingTests {
       return status
     }
 
-    func waitForStatus(_ condition: (RaftStatus) -> Bool) async throws -> RaftStatus {
-      let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    func waitForStatus(timeout: Duration, _ condition: (RaftStatus) -> Bool) async throws -> RaftStatus {
+      let deadline = ContinuousClock.now + timeout
+      var lastStatus: RaftStatus?
       repeat {
-        if let status = try? await raftStatus(), condition(status) { return status }
+        if let status = try? await raftStatus() {
+          if condition(status) { return status }
+          lastStatus = status
+        }
         try await Task.sleep(for: .milliseconds(50))
       } while ContinuousClock.now < deadline
-      throw IndraError("Raft did not reach the expected state")
+      throw IndraError(
+        "\(node.name) did not reach the expected Raft state. Last observed status was \(String(describing: lastStatus))")
     }
 
     func waitForRaft(on target: NodeIdentity) async throws {

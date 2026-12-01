@@ -15,18 +15,25 @@ struct RaftForward: Codable, Sendable {
 
 distributed actor RaftService {
   typealias ActorSystem = TCPActorSystem
+  typealias SnapshotReplyHook = @Sendable (InstallSnapshot.Args, InstallSnapshot.Reply) async -> Void
   static let key = ServiceKey<RaftService>(RaftStatus.serviceName)
 
   private let host: RaftHost
   private let transport: RaftTransport
+  private let beforeSnapshotReply: SnapshotReplyHook?
 
-  private init(actorSystem: TCPActorSystem, host: RaftHost, transport: RaftTransport) {
+  private init(
+    actorSystem: TCPActorSystem, host: RaftHost, transport: RaftTransport, beforeSnapshotReply: SnapshotReplyHook?
+  ) {
     self.actorSystem = actorSystem
     self.host = host
     self.transport = transport
+    self.beforeSnapshotReply = beforeSnapshotReply
   }
 
-  static func installer(directory: String?, mode: RaftStartMode) -> ServiceInstaller {
+  static func installer(
+    directory: String?, mode: RaftStartMode, beforeSnapshotReply: SnapshotReplyHook?
+  ) -> ServiceInstaller {
     { context in
       let transport = RaftTransport(
         receptionist: context.receptionist, system: context.actorSystem, cluster: context.cluster)
@@ -48,13 +55,16 @@ distributed actor RaftService {
         throw IndraError("Specify another node as the Raft bootstrap node")
       }
       do {
-        try await activate(directory: path, mode: mode, context: context, transport: transport)
+        try await activate(
+          directory: path, mode: mode, context: context, transport: transport, beforeSnapshotReply: beforeSnapshotReply)
       } catch RaftServiceError.discoveringGroup {
         let task = Task {
           do {
             let group = try await transport.discoverGroup()
             try Task.checkCancellation()
-            try await activate(directory: path, mode: .join(group), context: context, transport: transport)
+            try await activate(
+              directory: path, mode: .join(group), context: context, transport: transport,
+              beforeSnapshotReply: beforeSnapshotReply)
           } catch is CancellationError {
           } catch {
             print("Raft join failed. \(error)")
@@ -75,12 +85,14 @@ distributed actor RaftService {
   }
 
   private static func activate(
-    directory: FilePath, mode: RaftStartMode, context: ServiceContext, transport: RaftTransport
+    directory: FilePath, mode: RaftStartMode, context: ServiceContext, transport: RaftTransport,
+    beforeSnapshotReply: SnapshotReplyHook?
   ) async throws {
     let node = context.nodeID.uuidString
     let host = try await RaftHost.open(
       in: directory, node: node, cluster: context.cluster, mode: mode, beforeSnapshotCommit: nil)
-    let service = RaftService(actorSystem: context.actorSystem, host: host, transport: transport)
+    let service = RaftService(
+      actorSystem: context.actorSystem, host: host, transport: transport, beforeSnapshotReply: beforeSnapshotReply)
     do {
       try await context.onShutdown { await host.stop() }
       try await context.receptionist.register(service, with: key)
@@ -139,7 +151,9 @@ distributed actor RaftService {
     _ request: InstallSnapshot.Args, group: String, cluster: String
   ) async throws -> InstallSnapshot.Reply {
     try validateGroup(group, cluster: cluster)
-    return try await host.install(request, now: { .now })
+    let reply = try await host.install(request, now: { .now })
+    await beforeSnapshotReply?(request, reply)
+    return reply
   }
 
   distributed func admit(peer: PeerId, group: String, cluster: String) async throws -> Bool {

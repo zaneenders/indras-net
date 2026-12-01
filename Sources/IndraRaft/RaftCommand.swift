@@ -25,7 +25,7 @@ package struct RaftOptions: ParsableArguments {
     } else {
       mode = .bootstrap
     }
-    return RaftService.installer(directory: raftDirectory, mode: mode)
+    return RaftService.installer(directory: raftDirectory, mode: mode, beforeSnapshotReply: nil)
   }
 }
 
