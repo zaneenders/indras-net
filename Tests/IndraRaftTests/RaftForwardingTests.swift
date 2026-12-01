@@ -106,6 +106,57 @@ struct RaftForwardingTests {
     }
   }
 
+  @Test func heartbeatsKeepQuorumWhileASnapshotChunkReplyIsPending() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let leaderID = UUID()
+      let followerID = UUID()
+      let group = leaderID.uuidString
+      let initial = ClusterMembership(voters: [group], oldVoters: nil, readers: [], retiredVoters: [])
+      let membership = ClusterMembership(
+        voters: [group, followerID.uuidString, UUID().uuidString], oldVoters: nil, readers: [], retiredVoters: [])
+      let leaderDirectory = root.appending("leader-store")
+      let followerDirectory = root.appending("follower-store")
+      let boundary = RaftSnapshotFile.Boundary(index: 10, term: 1, membership: membership)
+      let oldBoundary = RaftSnapshotFile.Boundary(index: 5, term: 1, membership: membership)
+      try await Self.seedSnapshot(
+        in: leaderDirectory, node: group, boundary: boundary, initial: initial, valueCount: 4)
+      try await Self.seedSnapshot(
+        in: followerDirectory, node: followerID.uuidString, boundary: oldBoundary, initial: initial, valueCount: 0)
+
+      let leader = try await Daemon.start(
+        name: "leader", id: leaderID, root: root, seeds: [], directory: leaderDirectory.string,
+        mode: .bootstrap, beforeSnapshotReply: nil)
+      defer { await leader.stop() }
+      let (chunks, resume, beforeSnapshotReply) = Self.pauseFirstSnapshotReply()
+      let follower = try await Daemon.start(
+        name: "follower", id: followerID, root: root, seeds: [leader.address], directory: followerDirectory.string,
+        mode: .bootstrap, beforeSnapshotReply: beforeSnapshotReply)
+      defer {
+        resume.finish()
+        await follower.stop()
+      }
+
+      let firstChunk = try await Self.waitForSnapshotChunk(chunks)
+      try await Task.sleep(for: .seconds(2))
+      let duringTransfer = try await leader.raftStatus()
+      #expect(duringTransfer.role == "leader")
+      #expect(duringTransfer.term == firstChunk.term)
+      #expect(try await follower.raftStatus().appliedIndex == oldBoundary.index)
+
+      resume.finish()
+      let caughtUp = try await follower.waitForStatus(timeout: .seconds(5)) { $0.appliedIndex == boundary.index }
+      #expect(caughtUp.snapshotIndex == boundary.index)
+      #expect(caughtUp.term == firstChunk.term)
+      #expect(caughtUp.leader == group)
+
+      await follower.stop()
+      let withoutQuorum = try await leader.waitForStatus(timeout: .seconds(5)) { $0.role == "follower" }
+      #expect(withoutQuorum.term == firstChunk.term)
+    }
+  }
+
   @Test(.timeLimit(.minutes(2)))
   func returningVoterCatchesUpFromALargeSnapshotWhileWritesCommit() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
@@ -123,7 +174,8 @@ struct RaftForwardingTests {
         for replica in replicas {
           tasks.addTask {
             try await Self.seedSnapshot(
-              in: replica.directory, node: replica.id.uuidString, boundary: boundary, initial: initial)
+              in: replica.directory, node: replica.id.uuidString, boundary: boundary, initial: initial,
+              valueCount: 3_250)
           }
         }
         try await tasks.waitForAll()
@@ -163,23 +215,10 @@ struct RaftForwardingTests {
       try #require(compacted.term == elected.term)
       try #require(compacted.role == "leader")
 
-      let (chunks, signalChunk) = AsyncStream<InstallSnapshot.Args>.makeStream(bufferingPolicy: .bufferingNewest(1))
-      let (release, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
-      let paused = Mutex(false)
-      defer { resume.finish() }
+      let (chunks, resume, beforeSnapshotReply) = Self.pauseFirstSnapshotReply()
       let returned = try await Daemon.start(
         name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address, otherVoters[1].address],
-        directory: offlineDirectory.string, mode: .bootstrap, beforeSnapshotReply: { request, reply in
-          guard request.offset == 0, reply.nextOffset > 0, !reply.installed else { return }
-          guard paused.withLock({ alreadyPaused in
-            if alreadyPaused { return false }
-            alreadyPaused = true
-            return true
-          }) else { return }
-          signalChunk.yield(request)
-          signalChunk.finish()
-          for await _ in release { break }
-        })
+        directory: offlineDirectory.string, mode: .bootstrap, beforeSnapshotReply: beforeSnapshotReply)
       defer {
         resume.finish()
         await returned.stop()
@@ -232,7 +271,8 @@ struct RaftForwardingTests {
   }
 
   private static func seedSnapshot(
-    in directory: FilePath, node: String, boundary: RaftSnapshotFile.Boundary, initial: ClusterMembership
+    in directory: FilePath, node: String, boundary: RaftSnapshotFile.Boundary, initial: ClusterMembership,
+    valueCount: Int
   ) async throws {
     try await FileSystem.shared.createDirectory(
       at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
@@ -244,7 +284,6 @@ struct RaftForwardingTests {
     try await writer.write(boundary)
     // Control characters expand in the JSON snapshot while each value fits a B-tree record.
     let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
-    let valueCount = 3_250
     for index in 0..<valueCount {
       try await writer.write(RaftSnapshotValue(key: "seed-\(index)", value: value))
     }
@@ -256,6 +295,26 @@ struct RaftForwardingTests {
       commitIndex: boundary.index, logBaseIndex: boundary.index, snapshot: boundary.consensusSnapshot,
       initialMembership: initial)
     try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
+  }
+
+  private static func pauseFirstSnapshotReply() -> (
+    AsyncStream<InstallSnapshot.Args>, AsyncStream<Void>.Continuation, RaftService.SnapshotReplyHook
+  ) {
+    let (chunks, signalChunk) = AsyncStream<InstallSnapshot.Args>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let (release, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    let paused = Mutex(false)
+    return (chunks, resume, { request, reply in
+      guard request.offset == 0, reply.nextOffset > 0, !reply.installed else { return }
+      let first = paused.withLock { alreadyPaused in
+        if alreadyPaused { return false }
+        alreadyPaused = true
+        return true
+      }
+      guard first else { return }
+      signalChunk.yield(request)
+      signalChunk.finish()
+      for await _ in release { break }
+    })
   }
 
   private static func waitForSnapshotChunk(_ chunks: AsyncStream<InstallSnapshot.Args>) async throws

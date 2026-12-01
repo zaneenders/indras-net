@@ -3,6 +3,36 @@ import RaftCore
 import Testing
 
 struct SnapshotTests {
+  @Test func aSnapshotPeerCanAcknowledgeAHeartbeatWithoutConfirmingReplication() throws {
+    var leader = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    _ = leader.proposeReadBarrier()
+    let sent = try RaftFixture.replicationProbe(to: "b", from: &leader)
+    _ = RaftFixture.acknowledge(sent, from: "b", on: &leader)
+    leader.recordSnapshot(
+      .init(
+        lastIncludedIndex: 1, lastIncludedTerm: leader.currentTerm, applicationState: Data([1]), requests: [],
+        membership: RaftFixture.threeVoters))
+    leader.compactLog()
+    _ = leader.proposeReadBarrier()
+    try #require(leader.needsSnapshot(for: "c"))
+
+    leader.elapse(.milliseconds(100))
+    let heartbeat = try RaftFixture.replicationProbe(to: "c", from: &leader)
+    #expect(heartbeat.entries.isEmpty)
+    #expect(heartbeat.prevLogIndex == leader.logBaseIndex)
+    let reply = AppendEntries.Reply(
+      term: heartbeat.term, success: false, rpcId: heartbeat.rpcId, compactedPrefix: nil)
+    #expect(leader.receiveAppendEntriesReply("c", heartbeat, reply).isEmpty)
+    let window = Duration.milliseconds(leader.timing.electionTimeoutRange.upperBound)
+    leader.elapse(window - .milliseconds(100))
+    _ = leader.onTimerTick()
+
+    #expect(leader.role == .leader)
+    #expect(leader.commitIndex == 1)
+    #expect(leader.needsSnapshot(for: "c"))
+  }
+
   @Test func installationAcknowledgementMustMatchTheRPCAndBoundaryBeforeReplicationResumes() throws {
     var leader = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
@@ -23,6 +53,7 @@ struct SnapshotTests {
     let irrelevant: [InstallSnapshot.Reply] = [
       .init(term: 9, rpcId: 41, lastIncludedIndex: 1, nextOffset: 1, installed: true),
       .init(term: 1, rpcId: 42, lastIncludedIndex: 2, nextOffset: 1, installed: true),
+      .init(term: 1, rpcId: 42, lastIncludedIndex: 1, nextOffset: 0, installed: true),
       .init(term: 1, rpcId: 42, lastIncludedIndex: 1, nextOffset: 0, installed: false)
     ]
     for reply in irrelevant {

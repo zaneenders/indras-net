@@ -41,10 +41,10 @@ swift run indra health
 mkdir -m 700 /absolute/raft
 # Bootstrap a Raft group and run indra status to get its node UUID.
 swift run indra daemon --raft-directory /absolute/raft
-# Commit a value through Raft.
-swift run indra raft put example value
+# Commit a value through Raft and reuse the request ID if you retry.
+swift run indra raft put example value --request-id 2D1B90D8-AD1A-4CE3-BD3D-76A8A616EFF3
 # Commit a JSON object as a dictionary.
-swift run indra raft put profile '{"name":"Zane","active":true}' --json
+swift run indra raft put profile '{"name":"Zane","active":true}' --json --request-id 5C120D32-61DD-47B2-AA24-BA82396C0ADA
 # Read the applied value.
 swift run indra raft get example
 # Inspect the term, commit index, and applied index.
@@ -57,7 +57,7 @@ swift run indra daemon --raft-directory /absolute/raft --raft-join auto
 # Replace a failed voter with a caught-up reader.
 swift run indra raft replace-voter OLD_VOTER_UUID REPLACEMENT_UUID
 # Submit a write to the current leader from any daemon.
-swift run indra raft put example value
+swift run indra raft put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
 # Click Raft or press Shift+L to compare replicas in the monitor.
 swift run indra monitor
 # Enable file transfers on the node's existing TCP port.

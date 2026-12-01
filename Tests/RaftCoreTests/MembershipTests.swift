@@ -4,6 +4,30 @@ import RaftCore
 import Testing
 
 struct MembershipTests {
+  @Test(arguments: ["b", "c", "d"])
+  func leaderInJointConsensusRequiresRecentResponsesFromBothQuorums(responding: PeerId) throws {
+    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
+    let joint = ClusterMembership(voters: ["a", "c", "d"], oldVoters: initial.voters, readers: [], retiredVoters: [])
+    let entry = LogEntry(term: 1, membership: joint)
+    var leader = RaftFixture.follower(membership: initial, term: 1, entries: [entry], commitIndex: 0)
+    _ = leader.onTimerTick()
+    let vote = RequestVote.Args(term: 2, candidateId: "a", lastLogIndex: 1, lastLogTerm: 1)
+    _ = leader.receiveRequestVoteReply("c", vote, .init(granted: true, term: 2))
+    try #require(leader.role == .leader)
+
+    leader.elapse(.milliseconds(100))
+    let sent = try RaftFixture.replicationProbe(to: responding, from: &leader)
+    let reply = AppendEntries.Reply(term: sent.term, success: false, rpcId: sent.rpcId, compactedPrefix: nil)
+    _ = leader.receiveAppendEntriesReply(responding, sent, reply)
+    let window = Duration.milliseconds(leader.timing.electionTimeoutRange.upperBound)
+    leader.elapse(window - .milliseconds(100))
+    _ = leader.onTimerTick()
+
+    #expect(leader.membership == joint)
+    #expect(leader.commitIndex == 0)
+    #expect(leader.role == (responding == "c" ? .leader : .follower))
+  }
+
   @Test(arguments: ["b", "d"])
   func jointElectionRequiresVotesFromBothConfigurations(firstVote: PeerId) throws {
     let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])

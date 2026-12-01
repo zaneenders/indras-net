@@ -30,6 +30,7 @@ struct RaftSimulation {
   private var pending: [Message] = []
   private var random: DeliveryRandomNumberGenerator
   var partition: Set<PeerId> = []
+  var blockedLinks: [PeerId: Set<PeerId>] = [:]
 
   static func empty(voters: [PeerId], seed: UInt64) throws -> Self {
     let state = PersistentState(
@@ -128,6 +129,8 @@ struct RaftSimulation {
 
   private func canDeliver(_ message: Message) -> Bool {
     nodes[message.target] != nil && partition.contains(message.source) == partition.contains(message.target)
+      && blockedLinks[message.source]?.contains(message.target) != true
+      && blockedLinks[message.target]?.contains(message.source) != true
   }
 
   private mutating func deliver(_ message: Message) throws {

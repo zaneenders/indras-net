@@ -21,6 +21,8 @@ public struct Instance: Sendable {
   public private(set) var leaderId: PeerId?
   private var nextIndex: OrderedDictionary<PeerId, LogIndex>
   private var matchIndex: OrderedDictionary<PeerId, LogIndex>
+  private var leadershipElapsed: Duration = .zero
+  private var lastReplicationResponse: [PeerId: Duration] = [:]
   public let timing: NodeTiming
   private var rng: any RandomNumberGenerator & Sendable
 
@@ -190,6 +192,7 @@ public struct Instance: Sendable {
     for peer in previousPeers.subtracting(currentPeers) {
       nextIndex.removeValue(forKey: peer)
       matchIndex.removeValue(forKey: peer)
+      lastReplicationResponse.removeValue(forKey: peer)
     }
   }
 
@@ -205,8 +208,10 @@ public struct Instance: Sendable {
     nextIndex[peer, default: lastLogIndex + 1] <= logBaseIndex
   }
 
+  // Raft Figure 12 (§7) places the snapshot boundary at the last applied entry.
+  // https://raft.github.io/raft.pdf#page=12
   public mutating func recordSnapshot(_ snapshot: RaftSnapshot) {
-    precondition(snapshot.lastIncludedIndex <= commitIndex)
+    precondition(snapshot.lastIncludedIndex <= lastApplied)
     precondition(term(at: snapshot.lastIncludedIndex) == snapshot.lastIncludedTerm)
     let boundaryConfiguration = membership(at: logBaseIndex)
     let configuration = membership(at: snapshot.lastIncludedIndex)
@@ -262,8 +267,9 @@ public struct Instance: Sendable {
   public mutating func receiveInstallSnapshotReply(
     from peer: PeerId, sent: InstallSnapshot.Args, reply: InstallSnapshot.Reply
   ) -> [AppendEntries.Reply.Action] {
-    guard reply.rpcId == sent.rpcId, reply.lastIncludedIndex == sent.lastIncludedIndex,
-      reply.installed || reply.term > currentTerm
+    guard sent.leaderId == id, reply.rpcId == sent.rpcId, reply.lastIncludedIndex == sent.lastIncludedIndex,
+      reply.installed || reply.term > currentTerm,
+      !reply.installed || reply.nextOffset == sent.totalLength
     else { return [] }
     let boundary = AppendEntries.Args(
       term: sent.term, leaderId: sent.leaderId, prevLogIndex: sent.lastIncludedIndex,
@@ -283,18 +289,21 @@ public struct Instance: Sendable {
     return actions
   }
 
-  /// Advances the minimum-election-timeout leader-contact window without firing
-  /// a timer. A host with a monotonic clock supplies elapsed time before inputs;
-  /// deterministic drivers can advance time without changing terms or votes.
+  /// Advances timers without firing them. The caller supplies elapsed time before inputs.
   public mutating func elapse(_ duration: Duration) {
     precondition(duration >= .zero)
     leaderContactRemaining = max(.zero, leaderContactRemaining - duration)
+    if role == .leader { leadershipElapsed += duration }
   }
 
   public mutating func onTimerTick() -> [TimerDirective] {
     var directives: [TimerDirective] = []
     switch role {
     case .leader:
+      if !hasRecentQuorum() {
+        stepDown()
+        return [.scheduleNext(delay: getNextDelay())]
+      }
       let previousCommit = commitIndex
       let previousLast = lastLogIndex
       let applied = advanceCommitIndex()
@@ -340,6 +349,16 @@ public struct Instance: Sendable {
     }
 
     let request = RequestIdentity(client: client, requestId: requestId)
+    // Raft §8 returns the saved response on retry. We carry those responses through compaction in the snapshot.
+    // https://raft.github.io/raft.pdf#page=13
+    if let applied = snapshot?.requests.first(where: { $0.identity == request }) {
+      return [
+        .sendClientSubmitReply(
+          to: client,
+          reply: .init(
+            requestId: requestId, status: .ok, leaderId: nil, logIndex: applied.index, result: applied.result))
+      ]
+    }
     if let existing = log.firstIndex(where: { $0.request == request }) {
       let index = logBaseIndex + LogIndex(existing)
       if index <= lastApplied {
@@ -531,7 +550,7 @@ public struct Instance: Sendable {
     _ reply: AppendEntries.Reply
   ) -> [AppendEntries.Reply.Action] {
     var actions: [AppendEntries.Reply.Action] = []
-    guard peers.contains(peer) else { return actions }
+    guard sent.leaderId == id, reply.rpcId == sent.rpcId, peers.contains(peer) else { return actions }
 
     if reply.term > currentTerm {
       role = .follower
@@ -545,6 +564,9 @@ public struct Instance: Sendable {
     }
 
     guard role == .leader, reply.term == currentTerm, sent.term == currentTerm else { return actions }
+    // Count contact on a matching reply. Raft Figure 2 advances matchIndex on success.
+    // https://raft.github.io/raft.pdf#page=4
+    lastReplicationResponse[peer] = leadershipElapsed
 
     if reply.success {
       let acknowledged = sent.replicatedThrough
@@ -598,6 +620,29 @@ public struct Instance: Sendable {
     leaderId = id
     nextIndex = OrderedDictionary(uniqueKeysWithValues: peers.map { ($0, lastLogIndex + 1) })
     matchIndex = [:]
+    leadershipElapsed = .zero
+    lastReplicationResponse = [:]
+  }
+
+  // Ongaro's dissertation §6.2 calls for stepping down after an election timeout without quorum contact.
+  // https://web.stanford.edu/~ouster/cgi-bin/papers/OngaroPhD.pdf#page=87
+  private func hasRecentQuorum() -> Bool {
+    // Use the upper bound to leave time for an RPC retry.
+    let window = Duration.milliseconds(timing.electionTimeoutRange.upperBound)
+    guard leadershipElapsed >= window else { return true }
+    var responsive: Set<PeerId> = [id]
+    for (peer, lastResponse) in lastReplicationResponse where leadershipElapsed - lastResponse < window {
+      responsive.insert(peer)
+    }
+    // Apply the separate majorities from Raft Figure 11 (§6) during joint consensus.
+    // https://raft.github.io/raft.pdf#page=11
+    return membership.hasQuorum(responsive)
+  }
+
+  private mutating func stepDown() {
+    role = .follower
+    leaderId = nil
+    votes = [:]
   }
 
   private mutating func appendLeadershipBarrier() -> Bool {
@@ -634,11 +679,13 @@ public struct Instance: Sendable {
   }
 
   private func makeAppendEntries(for peer: PeerId) -> AppendEntries.Args {
-    let next = max(logBaseIndex + 1, nextIndex[peer, default: lastLogIndex + 1])
-    let prevIndex = next - 1
+    let next = nextIndex[peer, default: lastLogIndex + 1]
+    let prevIndex = max(logBaseIndex + 1, next) - 1
     let prevTerm = term(at: prevIndex)!
     let entries: [LogEntry]
-    if next <= lastLogIndex {
+    // Keep sending empty AppendEntries while InstallSnapshot supplies the compacted prefix (Raft §5.2, §7).
+    // https://raft.github.io/raft.pdf#page=12
+    if next > logBaseIndex, next <= lastLogIndex {
       var batch: [LogEntry] = []
       var length = AppendEntries.Args.basePayloadLength(leaderId: id)
       for index in next...lastLogIndex {
@@ -688,9 +735,7 @@ public struct Instance: Sendable {
     // A removed incumbent drives the final entry but cannot count itself and
     // relinquishes leadership only once that final configuration is committed.
     if !membership.isJoint, membershipIndex <= commitIndex, !membership.voters.contains(id) {
-      role = .follower
-      leaderId = nil
-      votes = [:]
+      stepDown()
     }
     reconcileReplication(previousPeers: previousPeers)
     return drainAppliedEntries()

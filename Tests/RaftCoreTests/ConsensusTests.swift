@@ -4,6 +4,39 @@ import RaftCore
 import Testing
 
 struct ConsensusTests {
+  enum QuorumResponse: CaseIterable, Sendable {
+    case voter, reader, wrongRPC, staleTerm
+  }
+
+  @Test(arguments: QuorumResponse.allCases)
+  func leaderRequiresRecentCorrelatedResponsesFromVoters(response: QuorumResponse) throws {
+    let membership = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
+    var leader = RaftFixture.follower(membership: membership, term: 1, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    _ = leader.proposeReadBarrier()
+    let peer = response == .reader ? "reader" : "b"
+    leader.elapse(.milliseconds(100))
+    let sent = try RaftFixture.replicationProbe(to: peer, from: &leader).withRPCId(42, traceHeaders: [:])
+    let reply = AppendEntries.Reply(
+      term: response == .staleTerm ? sent.term - 1 : sent.term,
+      success: response == .wrongRPC || response == .staleTerm, rpcId: response == .wrongRPC ? 41 : sent.rpcId,
+      compactedPrefix: nil)
+    _ = leader.receiveAppendEntriesReply(peer, sent, reply)
+    #expect(leader.commitIndex == 0)
+
+    let window = Duration.milliseconds(leader.timing.electionTimeoutRange.upperBound)
+    leader.elapse(window - .milliseconds(100))
+    _ = leader.onTimerTick()
+    #expect(leader.role == (response == .voter ? .leader : .follower))
+
+    leader.elapse(.milliseconds(100))
+    if response == .voter { _ = leader.onTimerTick() }
+    #expect(leader.role == .follower)
+    #expect(leader.currentTerm == sent.term)
+    #expect(leader.votedFor == "a")
+  }
+
   @Test func aReplyToAnEarlierCampaignCannotElectTheCurrentCandidate() {
     var candidate = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
     _ = candidate.onTimerTick()

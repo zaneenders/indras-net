@@ -3,6 +3,45 @@ import RaftCore
 import Testing
 
 struct ClusterTests {
+  @Test func connectedMajorityElectsAfterTheLeaderLosesQuorum() throws {
+    var cluster = try RaftSimulation.empty(voters: ["a", "b", "c", "d", "e"], seed: 1)
+    try cluster.tick("a")
+    try cluster.deliverPending()
+    try #require(cluster.nodes["a"]?.role == .leader)
+
+    // A can still reach B. B, C, and D can form a quorum without A.
+    cluster.crash("e")
+    cluster.blockedLinks = ["a": ["c", "d"]]
+    for _ in 0..<2 {
+      cluster.elapse(.milliseconds(50))
+      try cluster.tick("a")
+      try cluster.deliverPending()
+    }
+    cluster.elapse(.milliseconds(50))
+    try cluster.tick("c")
+    try cluster.deliverPending()
+    try #require(cluster.nodes["c"]?.role == .candidate)
+    #expect(cluster.nodes["b"]?.leaderId == "a")
+
+    let beforeStepDown = cluster.nodes["a"]?.persistentState
+    cluster.elapse(.milliseconds(1))
+    try cluster.tick("a")
+    try cluster.deliverPending()
+    try #require(cluster.nodes["a"]?.role == .follower)
+    #expect(cluster.nodes["a"]?.leaderId == nil)
+    #expect(cluster.nodes["a"]?.persistentState == beforeStepDown)
+
+    cluster.elapse(.milliseconds(150))
+    try cluster.tick("c")
+    try cluster.deliverPending()
+    try #require(cluster.nodes["c"]?.role == .leader)
+    try cluster.submit(.init(requestId: 1, command: Data([1]), traceHeaders: [:]), to: "c")
+    try cluster.deliverPending()
+    for peer in ["b", "c", "d"] {
+      #expect(cluster.applied[peer]?.map(\.command) == [Data([1])])
+    }
+  }
+
   @Test(arguments: [UInt64(1), 2, 3, 5, 8, 13, 21, 34])
   func majorityReplacesAnIsolatedLeadersUncommittedWrite(seed: UInt64) throws {
     var cluster = try RaftSimulation.empty(voters: ["a", "b", "c", "d", "e"], seed: seed)

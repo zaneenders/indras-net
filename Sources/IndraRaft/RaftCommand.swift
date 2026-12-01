@@ -56,16 +56,15 @@ private struct Control: ParsableArguments {
 
 private struct WriteOptions: ParsableArguments {
   @OptionGroup var control: Control
-  @Option(name: .customLong("request-id"), help: "UUID to reuse when retrying this write.") var requestID: String?
-
-  func id() throws -> UUID {
-    guard let requestID else { return UUID() }
-    guard let id = UUID(uuidString: requestID) else { throw ValidationError("Specify a UUID with --request-id") }
-    return id
-  }
+  @Option(
+    name: .customLong("request-id"), parsing: .next, help: "UUID to reuse when retrying this write.", completion: nil,
+    transform: { value in
+      guard let id = UUID(uuidString: value) else { throw ValidationError("Expected a UUID") }
+      return id
+    }) var requestID: UUID
 
   func submit(_ request: RaftRequest) async throws {
-    guard case .applied(let result) = try await control.request(request) else {
+    guard case .applied(let result) = try await control.request(request), result.requestID == requestID else {
       throw IndraError("Unexpected daemon response")
     }
     let removed = result.removed.map { " removed=\($0)" } ?? ""
@@ -121,7 +120,7 @@ private struct Put: AsyncParsableCommand {
     } else {
       stored = .string(value)
     }
-    try await options.submit(.put(key: key, value: stored, requestID: options.id()))
+    try await options.submit(.put(key: key, value: stored, requestID: options.requestID))
   }
 }
 
@@ -131,7 +130,7 @@ private struct Delete: AsyncParsableCommand {
   @Argument var key: String
 
   func run() async throws {
-    try await options.submit(.delete(key: key, requestID: options.id()))
+    try await options.submit(.delete(key: key, requestID: options.requestID))
   }
 }
 

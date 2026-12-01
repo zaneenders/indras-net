@@ -72,6 +72,8 @@ actor RaftHost {
     case running, failed, closed
   }
 
+  private typealias Replication = (rpcID: UInt64, task: Task<Void, Never>)
+
   private struct IncomingSnapshot {
     let leader: PeerId
     let term: Term
@@ -114,6 +116,7 @@ actor RaftHost {
   private var snapshot: RaftSnapshotFile?
   private var compaction: Task<RaftSnapshotFile, any Error>?
   private var incoming: IncomingSnapshot?
+  private var receivingSnapshot = false
   private var retryCompactionAfter: ContinuousClock.Instant?
   private var retryInstallAfter: ContinuousClock.Instant?
   private var nextSnapshotAt: LogIndex
@@ -125,7 +128,8 @@ actor RaftHost {
   private var timerID: UInt64 = 0
   private var nextRPC: UInt64 = 0
   private var lastEvent = ContinuousClock.now
-  private var replication: [PeerId: Task<Void, Never>] = [:]
+  private var replication: [PeerId: Replication] = [:]
+  private var snapshotTransfers: [PeerId: Replication] = [:]
   private var joining: Task<Void, Never>?
 
   private init(
@@ -476,25 +480,40 @@ actor RaftHost {
   }
 
   func append(_ request: AppendEntries.Args) async throws -> AppendEntries.Reply {
-    await acquireTransition()
-    defer { releaseTransition() }
+    // Keep processing heartbeats from the accepted leader during snapshot I/O when they can only reset the timer.
+    let duringSnapshot =
+      receivingSnapshot && request.term == instance.currentTerm
+      && request.leaderId == instance.leaderId && request.entries.isEmpty
+      && instance.lastApplied == instance.commitIndex
+      && (min(request.leaderCommit, request.prevLogIndex) <= instance.commitIndex
+        || instance.term(at: request.prevLogIndex) != request.prevLogTerm)
+    if !duringSnapshot { await acquireTransition() }
+    defer { if !duringSnapshot { releaseTransition() } }
     try requireRunning()
     guard request.term < Term.max, request.prevLogIndex < LogIndex.max - LogIndex(request.entries.count) else {
       throw RaftServiceError.invalidState
     }
     advanceClock()
     var reply: AppendEntries.Reply?
+    var delay: Duration?
     let effects = instance.receiveAppendEntries(request.leaderId, request).compactMap { action -> TimerDirective? in
       switch action {
       case .persist: return .persist
-      case .scheduleNext(let delay): return .scheduleNext(delay: delay)
+      case .scheduleNext(let next):
+        delay = next
+        return nil
       case .apply(let entry, let index): return .apply(entry: entry, atIndex: index)
       case .sendAppendEntriesReply(_, let term, let success, let prefix):
         reply = AppendEntries.Reply(term: term, success: success, rpcId: request.rpcId, compactedPrefix: prefix)
         return nil
       }
     }
-    try await process(effects)
+    if duringSnapshot {
+      precondition(effects.isEmpty)
+    } else {
+      try await process(effects)
+    }
+    if let delay { reschedule(after: delay) }
     guard let reply else { throw RaftServiceError.invalidState }
     return reply
   }
@@ -524,6 +543,8 @@ actor RaftHost {
     }
     if let retryInstallAfter, now() < retryInstallAfter { throw RaftServiceError.insufficientSnapshotSpace }
     retryInstallAfter = nil
+    receivingSnapshot = true
+    defer { receivingSnapshot = false }
     do {
       return try await receiveSnapshotChunk(args, now: now)
     } catch where RaftStorage.isSnapshotSpaceError(error) {
@@ -624,7 +645,7 @@ actor RaftHost {
     lifecycle = .closed
     timer?.cancel()
     joining?.cancel()
-    replication.values.forEach { $0.cancel() }
+    cancelReplication()
     transport = nil
     if let compaction {
       compaction.cancel()
@@ -646,6 +667,7 @@ actor RaftHost {
   }
 
   private func process(_ effects: [TimerDirective]) async throws {
+    if instance.role != .leader { cancelReplication() }
     do {
       try await withTaskCancellationShield {
         for effect in effects {
@@ -678,7 +700,7 @@ actor RaftHost {
     lifecycle = .failed
     timer?.cancel()
     joining?.cancel()
-    replication.values.forEach { $0.cancel() }
+    cancelReplication()
     compaction?.cancel()
   }
 
@@ -745,7 +767,14 @@ actor RaftHost {
       throw RaftServiceError.insufficientSnapshotSpace
     }
     let previous = snapshot
-    instance = proposed
+    switch update {
+    case .compact:
+      instance = proposed
+    case .install(let file):
+      // The transition holds the term and log stable while heartbeats refresh the live election timer.
+      let installed = instance.installSnapshot(file.boundary.consensusSnapshot)
+      precondition(installed)
+    }
     persisted = state
     snapshot = update.file
     nextSnapshotAt = Self.snapshotDeadline(after: update.file.boundary.index)
@@ -825,34 +854,50 @@ actor RaftHost {
   }
 
   private func replicate(to peer: PeerId, request: AppendEntries.Args) {
-    guard instance.role == .leader, replication[peer] == nil, let transport else { return }
+    guard instance.role == .leader, let transport else { return }
+    if snapshotTransfers[peer] == nil, instance.needsSnapshot(for: peer), let snapshot {
+      sendSnapshot(snapshot, to: peer, transport: transport)
+    }
+    guard replication[peer] == nil else { return }
     nextRPC &+= 1
     let group = self.group
-    if instance.needsSnapshot(for: peer), let snapshot {
-      let args = InstallSnapshot.Args(
-        term: request.term, rpcId: nextRPC, leaderId: request.leaderId, lastIncludedIndex: snapshot.boundary.index,
-        lastIncludedTerm: snapshot.boundary.term, offset: 0, totalLength: UInt64(snapshot.image.length),
-        checksum: snapshot.image.checksum, data: Data())
-      replication[peer] = Task { [weak self, storage] in
-        let reply = try? await storage.withSnapshotHandle(snapshot.image) {
-          try await transport.install(peer: peer, group: group, image: $0, request: args)
-        }
-        await self?.snapshotFinished(peer: peer, request: args, reply: reply)
-      }
-    } else {
-      let args = request.withRPCId(nextRPC, traceHeaders: [:])
-      replication[peer] = Task { [weak self] in
-        let reply = try? await transport.append(peer: peer, group: group, request: args)
-        await self?.appendFinished(peer: peer, request: args, reply: reply)
-      }
+    let args = request.withRPCId(nextRPC, traceHeaders: [:])
+    let task = Task { [weak self] in
+      let reply = try? await transport.append(peer: peer, group: group, request: args)
+      await self?.appendFinished(peer: peer, request: args, reply: reply)
     }
+    replication[peer] = (args.rpcId, task)
+  }
+
+  private func sendSnapshot(_ snapshot: RaftSnapshotFile, to peer: PeerId, transport: RaftTransport) {
+    nextRPC &+= 1
+    let group = self.group
+    let args = InstallSnapshot.Args(
+      term: instance.currentTerm, rpcId: nextRPC, leaderId: instance.id, lastIncludedIndex: snapshot.boundary.index,
+      lastIncludedTerm: snapshot.boundary.term, offset: 0, totalLength: UInt64(snapshot.image.length),
+      checksum: snapshot.image.checksum, data: Data())
+    let task = Task { [weak self, storage] in
+      let reply = try? await storage.withSnapshotHandle(snapshot.image) {
+        try await transport.install(peer: peer, group: group, image: $0, request: args)
+      }
+      await self?.snapshotFinished(peer: peer, request: args, reply: reply)
+    }
+    snapshotTransfers[peer] = (args.rpcId, task)
+  }
+
+  private func cancelReplication() {
+    for entry in replication.values { entry.task.cancel() }
+    for entry in snapshotTransfers.values { entry.task.cancel() }
+    replication.removeAll(keepingCapacity: true)
+    snapshotTransfers.removeAll(keepingCapacity: true)
   }
 
   private func appendFinished(peer: PeerId, request: AppendEntries.Args, reply: AppendEntries.Reply?) async {
     await acquireTransition()
     defer { releaseTransition() }
+    guard replication[peer]?.rpcID == request.rpcId else { return }
     replication.removeValue(forKey: peer)
-    guard lifecycle == .running, let reply, reply.term < Term.max, reply.rpcId == request.rpcId else { return }
+    guard lifecycle == .running, let reply, reply.term < Term.max else { return }
     advanceClock()
     await replicationFinished(instance.receiveAppendEntriesReply(peer, request, reply))
   }
@@ -860,7 +905,8 @@ actor RaftHost {
   private func snapshotFinished(peer: PeerId, request: InstallSnapshot.Args, reply: InstallSnapshot.Reply?) async {
     await acquireTransition()
     defer { releaseTransition() }
-    replication.removeValue(forKey: peer)
+    guard snapshotTransfers[peer]?.rpcID == request.rpcId else { return }
+    snapshotTransfers.removeValue(forKey: peer)
     guard lifecycle == .running, let reply, reply.term < Term.max else { return }
     advanceClock()
     await replicationFinished(instance.receiveInstallSnapshotReply(from: peer, sent: request, reply: reply))

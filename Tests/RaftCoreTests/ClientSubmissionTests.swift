@@ -88,4 +88,38 @@ struct ClientSubmissionTests {
     #expect(leader.entry(at: 1)?.command == fits.command)
     #expect(leader.commitIndex == 0)
   }
+
+  @Test(arguments: [false, true])
+  func retryUsesTheSnapshotReceiptAfterCompaction(restart: Bool) throws {
+    let membership = ClusterMembership(voters: ["a"], oldVoters: nil, readers: [], retiredVoters: [])
+    var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
+    _ = leader.onTimerTick()
+    let request = ClientSubmit.Args(requestId: 7, command: Data([1]), traceHeaders: [:])
+    _ = leader.receiveClientSubmit("client", request)
+    try #require(leader.lastApplied == 1)
+
+    let result = Data([42])
+    let receipt = AppliedRequest(identity: .init(client: "client", requestId: 7), index: 1, result: result)
+    leader.recordSnapshot(
+      .init(
+        lastIncludedIndex: 1, lastIncludedTerm: leader.currentTerm, applicationState: Data([1]),
+        requests: [receipt], membership: membership))
+    leader.compactLog()
+    if restart {
+      leader = RaftFixture.restore(id: "a", state: leader.persistentState, lastApplied: 1)
+      _ = leader.onTimerTick()
+    }
+
+    let beforeRetry = leader.persistentState
+    #expect(
+      leader.receiveClientSubmit("client", request) == [
+        .sendClientSubmitReply(
+          to: "client", reply: .init(requestId: 7, status: .ok, leaderId: nil, logIndex: 1, result: result))
+      ])
+    #expect(leader.persistentState == beforeRetry)
+
+    let next = leader.receiveClientSubmit("other", request)
+    #expect(next.contains(.clientWriteAppended(logIndex: 2, requestId: 7, client: "other")))
+    #expect(leader.lastApplied == 2)
+  }
 }

@@ -11,12 +11,12 @@ import _NIOFileSystem
 @testable import IndraRaft
 
 struct RaftSnapshotTests {
-  enum AfterInstall: CaseIterable, Sendable {
-    case heartbeat, higherTermVote, noContact
+  enum SnapshotContact: CaseIterable, Sendable {
+    case heartbeatDuringInstall, heartbeatAfterInstall, higherTermVote, noContact
   }
 
-  @Test(arguments: AfterInstall.allCases)
-  func slowSnapshotInstallRearmsTheVotersElectionTimer(afterInstall: AfterInstall) async throws {
+  @Test(arguments: SnapshotContact.allCases)
+  func slowSnapshotInstallRearmsTheVotersElectionTimer(contact: SnapshotContact) async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -45,8 +45,12 @@ struct RaftSnapshotTests {
       let identity = NodeIdentity(id: UUID(), name: "follower", endpoint: system.endpoint, build: nil)
       let receptionist = Receptionist(system: system, cluster: "test", node: identity)
       defer { await receptionist.shutdown() }
+      let (publication, publishing) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
       let follower = try await RaftHost.open(
-        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: {
+        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"),
+        beforeSnapshotCommit: {
+          publishing.yield(())
+          publishing.finish()
           // Hold the transition past the maximum election timeout of 1.5 seconds.
           try await Task.sleep(for: .seconds(2))
         })
@@ -54,8 +58,24 @@ struct RaftSnapshotTests {
       await follower.start(transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test"))
       let request = InstallSnapshot.Args(
         term: boundary.term, rpcId: 1, leaderId: "leader", lastIncludedIndex: boundary.index,
-        lastIncludedTerm: boundary.term, offset: 0, totalLength: UInt64(image.length), checksum: image.checksum, data: data)
-      let installed = try await follower.install(request, now: { .now })
+        lastIncludedTerm: boundary.term, offset: 0, totalLength: UInt64(image.length), checksum: image.checksum,
+        data: data)
+      let heartbeat = AppendEntries.Args(
+        term: boundary.term, leaderId: "leader", prevLogIndex: boundary.index, prevLogTerm: boundary.term,
+        entries: [], leaderCommit: boundary.index, rpcId: 2, traceHeaders: [:])
+      async let install: InstallSnapshot.Reply = {
+        defer { publishing.finish() }
+        return try await follower.install(request, now: { .now })
+      }()
+      if contact == .heartbeatDuringInstall {
+        var iterator = publication.makeAsyncIterator()
+        try #require(await iterator.next() != nil)
+        let reply = try await follower.append(heartbeat)
+        #expect(!reply.success)
+        #expect(reply.term == boundary.term)
+        #expect(reply.rpcId == heartbeat.rpcId)
+      }
+      let installed = try await install
       try #require(installed.installed)
       guard case .status(let installedStatus) = try await follower.execute(.status) else {
         Issue.record("Expected follower status after snapshot installation")
@@ -63,12 +83,9 @@ struct RaftSnapshotTests {
       }
       #expect(installedStatus.term == boundary.term)
       #expect(installedStatus.voters == membership.voters.count)
-      switch afterInstall {
-      case .heartbeat:
-        let heartbeat = AppendEntries.Args(
-          term: boundary.term, leaderId: "leader", prevLogIndex: boundary.index, prevLogTerm: boundary.term,
-          entries: [], leaderCommit: boundary.index, rpcId: 2, traceHeaders: [:])
-        let reply = try await follower.append(heartbeat)
+      switch contact {
+      case .heartbeatDuringInstall, .heartbeatAfterInstall:
+        let reply = try await follower.append(heartbeat.withRPCId(3, traceHeaders: [:]))
         #expect(reply.success)
         #expect(reply.term == boundary.term)
       case .higherTermVote:
