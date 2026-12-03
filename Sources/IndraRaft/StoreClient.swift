@@ -67,7 +67,7 @@ actor StoreClient: DurableJobs, StateClient {
     try Task.checkCancellation()
     guard !stopped else { throw RaftServiceError.stopped }
     return try await transport.forward(
-      RaftForward(peer: nil, group: transport.storeID, request: request), until: deadline)
+      RaftForward(peer: nil, group: transport.configuredStore, request: request), until: deadline)
   }
 
   func value(for key: String) async throws -> String? {

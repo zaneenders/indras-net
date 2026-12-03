@@ -23,20 +23,6 @@ package struct PersistentState: Codable, Equatable, Sendable {
     self.initialMembership = initialMembership
   }
 
-  private enum CodingKeys: String, CodingKey {
-    case currentTerm, votedFor, log, commitIndex, logBaseIndex, snapshot, initialMembership
-  }
-
-  package init(from decoder: any Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
-    currentTerm = try container.decode(Term.self, forKey: .currentTerm)
-    votedFor = try container.decodeIfPresent(PeerId.self, forKey: .votedFor)
-    log = try container.decode([LogEntry].self, forKey: .log)
-    commitIndex = try container.decodeIfPresent(LogIndex.self, forKey: .commitIndex) ?? 0
-    logBaseIndex = try container.decodeIfPresent(LogIndex.self, forKey: .logBaseIndex) ?? 0
-    snapshot = try container.decodeIfPresent(RaftSnapshot.self, forKey: .snapshot)
-    initialMembership = try container.decodeIfPresent(ClusterMembership.self, forKey: .initialMembership)
-  }
 }
 
 extension PersistentState {
@@ -80,11 +66,15 @@ extension PersistentState {
         AppendEntries.Args.basePayloadLength(leaderId: node) + entry.encodedLength
           <= Int(RaftLimits.maximumPayloadLength)
       else { throw StateValidationError.invalidState }
-      if let membership = entry.membership {
-        try membership.validate()
+      if let delta = entry.membership {
+        try delta.validate()
         guard entry.command.isEmpty, entry.request == nil, !entry.isNoOp,
-          let previous = configuration
+          let previous = configuration, delta.retiredVoters.isDisjoint(with: previous.retiredVoters)
         else { throw StateValidationError.invalidState }
+        let membership = delta.includingRetirements(previous.retiredVoters)
+        guard previous.retiredVoters.isDisjoint(with: membership.members) else {
+          throw StateValidationError.invalidState
+        }
         if case .catchingUp(let pending) = previous.operation {
           guard configurationIndex <= commitIndex else { throw StateValidationError.invalidState }
           switch membership.operation {

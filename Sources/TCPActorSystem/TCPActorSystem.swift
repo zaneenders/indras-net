@@ -193,7 +193,13 @@ package final class TCPActorSystem: DistributedActorSystem, Sendable {
       requestID: UUID(), actorID: actorID, actorType: actorType, target: target.identifier,
       arguments: invocation.arguments, substitutions: invocation.substitutions,
       errorTypeName: invocation.errorTypeName, returnTypeName: invocation.returnTypeName)
-    return try await transport.call(call)
+    do {
+      return try await transport.call(call)
+    } catch ChannelError.connectTimeout {
+      throw RPCError.timedOut
+    } catch is NIOConnectionError, is IOError {
+      throw RPCError.disconnected
+    }
   }
 
   private func checkError(_ result: CallResult) throws {

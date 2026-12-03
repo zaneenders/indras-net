@@ -269,11 +269,12 @@ struct JobStorageTests {
     }
   }
 
-  @Test func competingClaimsCannotCrossAnImmediateRetry() async throws {
+  @Test(arguments: [false, true])
+  func competingClaimsCannotCrossAnImmediateRetry(recoverBeforeApplying: Bool) async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, path in
-      let host = try await RaftHost.open(
+      var host = try await RaftHost.open(
         in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await host.stop() }
       let job = JobSubmission(
@@ -304,6 +305,13 @@ struct JobStorageTests {
 
       let staleID = UUID()
       let stale = RaftRequest.jobMutation(second, requestID: staleID)
+      if recoverBeforeApplying {
+        await host.stop()
+        try await Self.commitWithoutApplying(RaftMutation.job(second).encode(), requestID: staleID, in: path)
+        host = try await RaftHost.open(
+          in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
+        #expect(try await host.inspectLog(before: nil).entries.first?.result == "stale")
+      }
       #expect(try await host.execute(stale) == .store(.stale))
       #expect(try await host.execute(.jobStatus(job.id)) == queued)
       let changed = JobMutation.claim(
@@ -321,56 +329,11 @@ struct JobStorageTests {
     }
   }
 
-  @Test func recoveryAppliesLegacyClaimsAndNewSubmissionsRequireTheAttemptCount() async throws {
-    enum LegacyJobMutation: Decodable {
-      case claim(jobID: UUID, workerID: UUID, observedAt: Int64, expiresAt: Int64, attemptDeadline: Int64)
-    }
-    try await FileSystem.shared.withTemporaryDirectory(
-      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
-    ) { _, path in
-      let host = try await RaftHost.open(
-        in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
-      defer { await host.stop() }
-      let job = Self.job(id: UUID(), name: "image", notBefore: 0, attempts: 2)
-      #expect(try await host.execute(.jobMutation(.enqueue(job), requestID: UUID())) == .store(.accepted))
-      let worker = UUID()
-      let command = Data(
-        (#"{"job":{"_0":{"claim":{"attemptDeadline":4102444800020,"expiresAt":4102444800010,"#
-          + #""jobID":"\#(job.id)","observedAt":4102444800000,"workerID":"\#(worker)"}}}}"#).utf8)
-      let legacy = try JSONDecoder().decode(RaftMutation.self, from: command)
-      #expect(try legacy.encode() == command)
-      guard case .job(let claim) = legacy, case .legacyClaim = claim else { throw RaftServiceError.invalidState }
-      let current = JobMutation.claim(
-        jobID: job.id, workerID: worker, expectedAttempts: 0, observedAt: 0, expiresAt: 10, attemptDeadline: 20)
-      let decoder = JSONDecoder()
-      _ = try decoder.decode(LegacyJobMutation.self, from: JSONEncoder().encode(claim))
-      let currentBytes = try JSONEncoder().encode(current)
-      #expect(throws: DecodingError.self) { try decoder.decode(LegacyJobMutation.self, from: currentBytes) }
-      #expect(try decoder.decode(JobMutation.self, from: currentBytes) == current)
-      let requestID = UUID()
-      let request = RaftRequest.jobMutation(claim, requestID: requestID)
-      await #expect(throws: IndraError.self) { try await host.execute(request) }
-      await host.stop()
-
-      try await Self.commitWithoutApplying(command, requestID: requestID, in: path)
-
-      let recovered = try await RaftHost.open(
-        in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
-      defer { await recovered.stop() }
-      guard case .store(.claimed(let grant)) = try await recovered.execute(request),
-        case .job(let stored?, let history) = try await recovered.execute(.jobStatus(job.id))
-      else { throw RaftServiceError.invalidState }
-      #expect(grant.attempt == 1)
-      #expect(stored.attempts == 1)
-      #expect(history.map(\.workerID) == [worker])
-    }
-  }
-
   private static func commitWithoutApplying(_ command: Data, requestID: UUID, in path: FilePath) async throws {
     let storage = try await RaftStorage.open(in: path, node: "leader", cluster: "test", storeID: "store")
     defer { try? await storage.close() }
     let (state, applied, _) = try await storage.load()
-    try #require(state.commitIndex == 1 && applied == 1)
+    try #require(state.commitIndex == applied && state.logBaseIndex + UInt64(state.log.count - 1) == applied)
     let entry = LogEntry(
       term: state.currentTerm, command: command, request: RequestIdentity(client: requestID.uuidString, requestId: 0),
       isNoOp: false)
@@ -487,7 +450,7 @@ struct JobStorageTests {
       let next = RaftSnapshotFile.Boundary(index: applied + 1, term: state.currentTerm, membership: membership)
       let invalidDraft = try await replica.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: invalidDraft)
-      try await writer.write(next)
+      try await writer.writeBoundary(next)
       try await writer.write(JobSnapshotRow(partition: .jobLease, key: running.id.uuidString, row: .id(running.id)))
       let invalidImage = try await writer.finish(values: 0, receipts: 0)
       try await replica.sealSnapshotDraft(invalidDraft)

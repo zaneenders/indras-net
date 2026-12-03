@@ -46,7 +46,7 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
   package let voters: OrderedSet<PeerId>
   package let oldVoters: OrderedSet<PeerId>?
   package let readers: OrderedSet<PeerId>
-  package let retiredVoters: OrderedSet<PeerId>
+  package private(set) var retiredVoters: OrderedSet<PeerId>
   package let operation: MembershipOperation?
 
   package init(
@@ -67,7 +67,7 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
     let voters = try values.decode([PeerId].self, forKey: .voters)
     let oldVoters = try values.decodeIfPresent([PeerId].self, forKey: .oldVoters)
     let readers = try values.decode([PeerId].self, forKey: .readers)
-    let retiredVoters = try values.decodeIfPresent([PeerId].self, forKey: .retiredVoters) ?? []
+    let retiredVoters = try values.decode([PeerId].self, forKey: .retiredVoters)
     guard Set(voters).count == voters.count, Set(readers).count == readers.count,
       oldVoters.map({ Set($0).count == $0.count }) ?? true, Set(retiredVoters).count == retiredVoters.count
     else { throw StateValidationError.invalidState }
@@ -82,11 +82,33 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
   package var members: OrderedSet<PeerId> { allVoters.union(readers) }
   package var isJoint: Bool { oldVoters != nil }
 
+  /// Log entries carry new retirements. Snapshot boundaries carry the complete set.
+  package func includingRetirements(_ previous: OrderedSet<PeerId>) -> Self {
+    guard !previous.isEmpty else { return self }
+    var result = self
+    result.retiredVoters =
+      retiredVoters.isSubset(of: previous) ? previous : OrderedSet(previous.union(retiredVoters).sorted())
+    return result
+  }
+
   package var finalized: Self? {
+    finalLogConfiguration?.includingRetirements(retiredVoters)
+  }
+
+  package var snapshotConfiguration: Self {
+    var result = self
+    if case .completed(let intent) = operation {
+      result.retiredVoters = OrderedSet(intent.oldVoters.subtracting(voters).sorted())
+    } else {
+      result.retiredVoters = []
+    }
+    return result
+  }
+
+  package var finalLogConfiguration: Self? {
     guard let oldVoters else { return nil }
     return Self(
-      voters: voters, oldVoters: nil, readers: readers,
-      retiredVoters: retiredVoters.union(oldVoters.subtracting(voters)),
+      voters: voters, oldVoters: nil, readers: readers, retiredVoters: oldVoters.subtracting(voters),
       operation: operation.map { .completed($0.intent) })
   }
 
@@ -108,7 +130,7 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
     let knownPeers = members.union(retiredVoters)
     guard !voters.isEmpty, oldVoters?.isEmpty != true,
       oldVoters == nil || oldVoters != voters,
-      readers.isDisjoint(with: allVoters), retiredVoters.isDisjoint(with: members), knownPeers.count <= 1_024,
+      readers.isDisjoint(with: allVoters), retiredVoters.isDisjoint(with: members), members.count <= 1_024,
       knownPeers.allSatisfy({
         (1...512).contains($0.utf8.count) && $0.utf8.allSatisfy { (33...126).contains($0) }
       })

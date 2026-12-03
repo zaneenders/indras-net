@@ -29,18 +29,13 @@ enum JobMutation: Codable, Equatable, Sendable {
   case claim(
     jobID: UUID, workerID: UUID, expectedAttempts: UInt32, observedAt: UnixMilliseconds,
     expiresAt: UnixMilliseconds, attemptDeadline: UnixMilliseconds)
-  case legacyClaim(
-    jobID: UUID, workerID: UUID, observedAt: UnixMilliseconds,
-    expiresAt: UnixMilliseconds, attemptDeadline: UnixMilliseconds)
   case renew(jobID: UUID, token: UInt64, expiresAt: UnixMilliseconds)
   case finish(jobID: UUID, token: UInt64, outcome: AttemptOutcome, observedAt: UnixMilliseconds)
   case expire(jobID: UUID, token: UInt64, expectedRevision: UInt64, observedAt: UnixMilliseconds)
 
-  // A distinct tag makes older replicas reject claims whose attempt check they cannot apply.
   private enum CodingKeys: String, CodingKey {
     case enqueue, renew, finish, expire
     case claim = "claimAttempt"
-    case legacyClaim = "claim"
   }
 }
 

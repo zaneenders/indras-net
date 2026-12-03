@@ -13,6 +13,7 @@ actor DemoCluster {
   private struct Leadership {
     let leader: NodeIdentity
     let voters: Set<UUID>
+    let readers: Set<UUID>
     let reporting: Set<UUID>
   }
 
@@ -156,10 +157,17 @@ actor DemoCluster {
         guard current.voters.count < 5 else {
           throw IndraError("This demo supports five voters. Remove a voter first.")
         }
-        nextReplica += 1
-        let name = nextReplica == 1 ? "delta" : nextReplica == 2 ? "epsilon" : "replica-\(nextReplica + 3)"
-        // Raft retires a removed voter UUID. Each new replica gets a fresh identity and store.
-        let node = try await launchReplica(name: name, slots: slots, root: root)
+        let node: NodeIdentity
+        if let learner = replicas.first(where: { replica in
+          current.readers.contains(replica.id) && tasks[replica.id] != nil
+            && (workers.first { $0.id == replica.id }?.worker.slots ?? 0) == slots
+        }) {
+          node = learner
+        } else {
+          nextReplica += 1
+          let name = nextReplica == 1 ? "delta" : nextReplica == 2 ? "epsilon" : "replica-\(nextReplica + 3)"
+          node = try await launchReplica(name: name, slots: slots, root: root)
+        }
         change = PendingChange(edit: edit, node: node, id: UUID(), target: current.voters.union([node.id]))
       case .remove:
         let candidates = replicas.reversed().filter { current.voters.contains($0.id) && $0.id != current.leader.id }
@@ -174,14 +182,20 @@ actor DemoCluster {
     let mutation: IndraRaft.MembershipChange
     switch edit {
     case .add:
-      try await waitForReplica(change.node.id, socket: socket)
+      // A retry can already have a receipt even if the learner is offline.
       mutation = .add(change.node.id)
     case .remove:
       mutation = .drop([change.node.id])
     }
     // Preserve the request ID if a caller loses the reply after commit.
     try checkActive()
-    let index = try await RaftClient.changeMembership(mutation, requestID: change.id, socket: socket)
+    let index: UInt64
+    do {
+      index = try await RaftClient.changeMembership(mutation, requestID: change.id, socket: socket)
+    } catch StoreMembershipError.timedOut {
+      pending = nil
+      throw StoreMembershipError.timedOut
+    }
     _ = try await waitForLeader(socket: socket, expected: change.target)
     if edit == .remove { await stopNode(change.node.id) }
     pending = nil
@@ -332,7 +346,9 @@ actor DemoCluster {
           })
         guard voters.contains(node.id), reporting.count > voters.count / 2 else { continue }
         if let expected, expected != voters || !expected.intersection(tasks.keys).isSubset(of: reporting) { continue }
-        return Leadership(leader: node, voters: voters, reporting: reporting)
+        return Leadership(
+          leader: node, voters: voters, readers: Set(config.readers.compactMap(UUID.init(uuidString:))),
+          reporting: reporting)
       }
       try await Task.sleep(for: .milliseconds(100))
     } while .now < deadline

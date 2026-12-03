@@ -30,7 +30,7 @@ struct RaftSnapshotTests {
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 7, membership: membership)
       let draft = try await source.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
-      try await writer.write(boundary)
+      try await writer.writeBoundary(boundary)
       let image = try await writer.finish(values: 0, receipts: 0)
       try await source.sealSnapshotDraft(draft)
       let data = try await source.withSnapshotHandle(image) { file in
@@ -161,12 +161,14 @@ struct RaftSnapshotTests {
         beforeSnapshotCommit: nil)
       defer { await follower.stop() }
 
+      // These UUIDs exceed both the old membership-count limit and the old single-frame header.
+      let retired = OrderedSet((0..<2_000).map { _ in UUID().uuidString })
       let membership = ClusterMembership(
-        voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [], operation: nil)
+        voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: retired, operation: nil)
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 2, membership: membership)
       let draft = try await storage.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
-      try await writer.write(boundary)
+      try await writer.writeBoundary(boundary)
       // JSON escaping makes the snapshot exceed 32 MiB while every value fits a B-tree record.
       let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
       let valueCount = 3_250
@@ -225,6 +227,12 @@ struct RaftSnapshotTests {
       #expect(loaded.state.logBaseIndex == boundary.index)
       #expect(loaded.applied == boundary.index)
       #expect(loaded.snapshot?.image.checksum == image.checksum)
+      #expect(loaded.state.snapshot?.membership == membership)
+      let retiredPeer = try #require(retired.first)
+      guard case .retiredVoter = try await reopened.tree.value(for: "retiredVoter", sortKey: retiredPeer) else {
+        Issue.record("Missing installed voter retirement")
+        return
+      }
       #expect(try await reopened.value(for: "key-0") == value)
       let saved = try #require(try await reopened.receipt(for: requestID))
       #expect(saved.digest == receipt.digest)
@@ -233,73 +241,29 @@ struct RaftSnapshotTests {
     }
   }
 
-  @Test func migratesAnExistingSnapshotAndReusesItsFileAfterRestart() async throws {
+  @Test func rejectsAnUnsupportedSnapshotVersion() async throws {
+    struct Header: Encodable {
+      let version: Int
+      let index: UInt64
+      let term: UInt64
+      let membership: ClusterMembership
+      let retiredVoterCount: Int
+    }
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, directory in
-      let membership = ClusterMembership(
-        voters: ["leader"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
-      let value = RaftSnapshotValue(key: "key", value: .string("saved"))
-      let requestID = UUID()
-      let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 2, removed: nil, outcome: nil)
-      let encoder = JSONEncoder()
-      let bytes = try encoder.encode(
-        RaftSnapshot(
-          lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: encoder.encode([value]),
-          requests: [
-            AppliedRequest(
-              identity: RequestIdentity(client: requestID.uuidString, requestId: 0), index: 2,
-              result: encoder.encode(receipt))
-          ],
-          membership: membership))
-      try #require(bytes.count <= 1_024)
-      let tree = try await DiskBTree<String, String, LegacyRecord>.create(in: directory)
-      try await tree.withWriteTransaction { transaction in
-        let header = LegacyHeader(
-          node: "leader", cluster: "test", term: 1, commitIndex: 2, lastIndex: 2, baseIndex: 2,
-          initialMembership: membership, snapshotBytes: bytes.count)
-        try await transaction.updateValue(.header(header), for: "meta", sortKey: "raft")
-        try await transaction.updateValue(.applied(2), for: "meta", sortKey: "applied")
-        try await transaction.updateValue(.snapshotChunk(bytes), for: "snapshot", sortKey: "0000000000000000")
-        try await transaction.updateValue(.value(value.value), for: "data", sortKey: value.key)
-        try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: requestID.uuidString)
-      }
-
       let storage = try await RaftStorage.open(in: directory, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await storage.close() }
-      let snapshot = try #require(try await storage.load().snapshot)
-      #expect(snapshot.boundary.index == 2)
-      #expect(snapshot.receiptCount == 1)
-      let page = try await storage.withSnapshotHandle(snapshot.image) {
-        try await snapshot.page(from: $0, cursor: nil, limit: 1)
+      let membership = ClusterMembership(
+        voters: ["leader"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
+      let draft = try await storage.createSnapshotDraft()
+      var writer = RaftSnapshotFile.Writer(draft: draft)
+      try await writer.write(Header(version: 2, index: 1, term: 1, membership: membership, retiredVoterCount: 0))
+      let image = try await writer.finish(values: 0, receipts: 0)
+      try await storage.sealSnapshotDraft(draft)
+      await #expect(throws: RaftServiceError.invalidState) {
+        try await storage.withSnapshotHandle(image) { file in try await RaftSnapshotFile.read(image, from: file) }
       }
-      #expect(page.values == [value])
-      try await storage.close()
-      let reopened = try await RaftStorage.open(in: directory, node: "leader", cluster: "test", storeID: "leader")
-      defer { try? await reopened.close() }
-      #expect(try await reopened.load().snapshot?.image == snapshot.image)
-      #expect(try await reopened.receipt(for: requestID)?.index == receipt.index)
     }
   }
-}
-
-private struct LegacyHeader: Codable, Sendable {
-  let node: String
-  let cluster: String
-  let term: Term
-  let commitIndex: LogIndex
-  let lastIndex: LogIndex
-  let baseIndex: LogIndex
-  let initialMembership: ClusterMembership
-  let snapshotBytes: Int
-}
-
-private enum LegacyRecord: DiskBTreeValue {
-  static let diskSchemaID = "indras:raft-service:v1"
-
-  case header(LegacyHeader)
-  case applied(LogIndex)
-  case value(RaftValue)
-  case receipt(RaftReceipt)
-  case snapshotChunk(Data)
 }

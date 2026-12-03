@@ -20,7 +20,7 @@ struct MonitorRaftInspection {
   }
 
   let kind: Kind
-  let group: String
+  let group: RaftStoreIdentity
   let peer: String
   let name: String
   private var earlier: [RaftInspection.Query] = []
@@ -30,7 +30,7 @@ struct MonitorRaftInspection {
   var failure: String?
   private(set) var textOffset = 0
 
-  init(kind: Kind, group: String, peer: String, name: String) {
+  init(kind: Kind, group: RaftStoreIdentity, peer: String, name: String) {
     self.kind = kind
     self.group = group
     self.peer = peer
@@ -106,7 +106,7 @@ struct MonitorRaftInspection {
           switch action {
           case nil, .enqueue: operation = summary
           case .claim(let worker, let attempt):
-            operation = "\(summary) · worker \(worker)" + (attempt.map { " · attempt \($0)" } ?? "")
+            operation = "\(summary) · worker \(worker) · attempt \(attempt)"
           case .renew(let token), .expire(let token): operation = "\(summary) · token \(token)"
           case .finish(let token, let outcome): operation = "\(summary) · token \(token) · \(outcome)"
           }
@@ -137,7 +137,7 @@ final class MonitorRaftWrite {
   }
 
   struct Command: Sendable {
-    let group: String
+    let group: RaftStoreIdentity
     let key: String
     let value: RaftValue
     let id: UUID
@@ -147,7 +147,7 @@ final class MonitorRaftWrite {
     case key, format, value
   }
 
-  let group: String
+  let group: RaftStoreIdentity
   let name: String
   let key: MonitorVimField
   let value: MonitorVimField
@@ -162,7 +162,7 @@ final class MonitorRaftWrite {
   var failure: String?
   private var previous: Command?
 
-  init(group: String, name: String) throws {
+  init(group: RaftStoreIdentity, name: String) throws {
     self.group = group
     self.name = name
     key = try MonitorVimField("", capacity: 1024, inserting: true)

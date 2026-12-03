@@ -32,9 +32,7 @@ private struct WriteOptions: ParsableArguments {
     }) var requestID: UUID
 
   func submit(_ request: RaftRequest) async throws {
-    guard case .applied(let result) = try await control.request(request), result.requestID == requestID else {
-      throw IndraError("Unexpected daemon response")
-    }
+    let result = try await control.request(request).writeResult(for: requestID)
     let removed = result.removed.map { " removed=\($0)" } ?? ""
     print("index=\(result.index) request_id=\(result.requestID)\(removed)")
   }

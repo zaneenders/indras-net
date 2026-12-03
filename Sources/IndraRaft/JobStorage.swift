@@ -175,7 +175,7 @@ extension RaftStorage {
     switch mutation {
     case .enqueue(let job):
       return try await apply(StoreBatch(conditions: [], writes: [], jobs: [job]), in: &transaction)
-    case .claim(let jobID, _, _, _, _, _), .legacyClaim(let jobID, _, _, _, _),
+    case .claim(let jobID, _, _, _, _, _),
       .renew(let jobID, _, _), .finish(let jobID, _, _, _), .expire(let jobID, _, _, _):
       id = jobID
     }
@@ -189,10 +189,9 @@ extension RaftStorage {
     else { throw RaftServiceError.invalidState }
 
     switch mutation {
-    case .claim(_, let worker, _, let observed, let expires, let deadline),
-      .legacyClaim(_, let worker, let observed, let expires, let deadline):
-      if case .claim(_, _, let expectedAttempts, _, _, _) = mutation, expectedAttempts != attempts { return .stale }
-      guard case .queued(let eligibleAt) = state, eligibleAt <= observed, attempts < job.maximumAttempts,
+    case .claim(_, let worker, let expectedAttempts, let observed, let expires, let deadline):
+      guard attempts == expectedAttempts, case .queued(let eligibleAt) = state, eligibleAt <= observed,
+        attempts < job.maximumAttempts,
         observed < expires, expires <= deadline
       else { return .stale }
       let active = try await count("leases", in: transaction)

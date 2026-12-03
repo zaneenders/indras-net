@@ -1,5 +1,6 @@
 import Foundation
-import IndraRuntime
+import NIOCore
+import Networking
 import OrderedCollections
 import RaftCore
 import Synchronization
@@ -8,6 +9,7 @@ import Testing
 import _NIOFileSystem
 
 @testable import IndraRaft
+@testable import IndraRuntime
 
 struct RaftForwardingTests {
   @Test func snapshotJoinElectsAnotherLeaderAndPreservesReceipts() async throws {
@@ -60,6 +62,15 @@ struct RaftForwardingTests {
         let status = try await replica.waitForStatus(timeout: .seconds(15)) { $0.voters == 3 }
         #expect(status.snapshotIndex >= snapshotIndex)
       }
+      let beforeReads = try await tower.raftStatus()
+      let pages = root.appending("tower-store/pages")
+      let bytesBefore = try #require(try await FileSystem.shared.info(forFileAt: pages)).size
+      for _ in 0..<32 {
+        #expect(try await beta.forward(.get(key: "initial"), to: nil) == .value(document))
+      }
+      #expect(try await tower.raftStatus().commitIndex == beforeReads.commitIndex)
+      #expect(try await FileSystem.shared.info(forFileAt: pages)?.size == bytesBefore)
+
       let gamma = try await Daemon.start(
         name: "gamma", id: UUID(), root: root, seeds: [beta.address], storeID: towerID,
         hosting: .replica(directory: root.appending("gamma-store").string, startup: .join(bootstrapNode: towerID)),
@@ -72,9 +83,10 @@ struct RaftForwardingTests {
         }
       }
       let peer = beta.node.id.uuidString
-      let group = tower.node.id.uuidString
+      let group = try await tower.raftStatus().store
       let recent = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .log(before: nil)), socket: alpha.socket)
+        RaftInspection(peer: peer, group: group, query: .log(before: nil)),
+        socket: alpha.socket)
       guard case .log(let page) = recent else {
         Issue.record("Expected beta’s log")
         return
@@ -83,7 +95,8 @@ struct RaftForwardingTests {
       #expect(page.entries.count == RaftHost.inspectionPageSize)
       let cursor = try #require(page.olderBefore)
       let older = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .log(before: cursor)), socket: alpha.socket)
+        RaftInspection(peer: peer, group: group, query: .log(before: cursor)),
+        socket: alpha.socket)
       guard case .log(let previous) = older else {
         Issue.record("Expected older log entries")
         return
@@ -94,7 +107,8 @@ struct RaftForwardingTests {
           $0.operation == .put(key: "new-\(RaftHost.inspectionPageSize)", value: .string("after snapshot"))
         })
       let saved = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: nil)), socket: alpha.socket)
+        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: nil)),
+        socket: alpha.socket)
       guard case .snapshot(let snapshot?) = saved else {
         Issue.record("Expected beta’s snapshot")
         return
@@ -106,7 +120,9 @@ struct RaftForwardingTests {
       #expect(snapshot.values.contains { $0.key == "key-1" && $0.value == .string("rewrite-\(snapshotIndex - 1)") })
       let nextCursor = try #require(snapshot.nextCursor)
       let later = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: nextCursor)), socket: alpha.socket)
+        RaftInspection(
+          peer: peer, group: group, query: .snapshot(cursor: nextCursor)),
+        socket: alpha.socket)
       guard case .snapshot(let more?) = later else {
         Issue.record("Expected more snapshot values")
         return
@@ -114,7 +130,9 @@ struct RaftForwardingTests {
       #expect(more.cursor == nextCursor)
       #expect(more.offset == snapshot.values.count)
       let firstAgain = try await RaftClient.inspect(
-        RaftInspection(peer: peer, group: group, query: .snapshot(cursor: snapshot.cursor)), socket: alpha.socket)
+        RaftInspection(
+          peer: peer, group: group, query: .snapshot(cursor: snapshot.cursor)),
+        socket: alpha.socket)
       #expect(firstAgain == saved)
       #expect(Set(snapshot.values.map(\.key)).isDisjoint(with: more.values.map(\.key)))
       let delta = try await Daemon.start(
@@ -209,7 +227,22 @@ struct RaftForwardingTests {
       #expect(caughtUp.term == firstChunk.term)
       #expect(caughtUp.leader == group)
 
+      let service = try #require(
+        try await leader.context.receptionist.lookup(RaftService.key).first {
+          $0.id.endpoint == leader.node.endpoint
+        })
+      let identity = RaftIdentity(cluster: Daemon.cluster, storeID: group, bootstrapNode: group)
+      let get = ByteBuffer(bytes: try JSONEncoder().encode(RaftRequest.get(key: "seed-0")))
+      // The first read commits this leader's term. The second must obtain a fresh quorum.
+      guard case .value = try await service.execute(get, identity: identity) else {
+        Issue.record("Expected the connected leader to serve a read")
+        return
+      }
       await follower.stop()
+      guard case .notLeader = try await service.execute(get, identity: identity) else {
+        Issue.record("The isolated leader served a read using a previous acknowledgement")
+        return
+      }
       let withoutQuorum = try await leader.waitForStatus(timeout: .seconds(5)) { $0.role == "follower" }
       #expect(withoutQuorum.term == firstChunk.term)
     }
@@ -224,6 +257,7 @@ struct RaftForwardingTests {
         (name: name, id: UUID(), directory: root.appending("\(name)-store"))
       }
       let group = replicas[0].id.uuidString
+      let store = RaftStoreIdentity(storeID: group, bootstrapNode: group)
       let initial = ClusterMembership(voters: [group], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
       let voters = OrderedSet(replicas.map(\.id.uuidString))
       let membership = ClusterMembership(voters: voters, oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
@@ -267,7 +301,8 @@ struct RaftForwardingTests {
       var latest = boundary.index
       for index in 0..<RaftHost.snapshotInterval {
         latest = try await RaftClient.put(
-          key: "offline-writes", value: .string(String(index)), group: group, requestID: UUID(), socket: leader.socket)
+          key: "offline-writes", value: .string(String(index)), group: store,
+          requestID: UUID(), socket: leader.socket)
       }
       let compacted = try await leader.waitForStatus(timeout: .seconds(15)) {
         $0.snapshotIndex > oldStatus.appliedIndex
@@ -286,7 +321,8 @@ struct RaftForwardingTests {
       let firstChunk = try await Self.waitForSnapshotChunk(chunks)
       let beforeTransferWrite = latest
       latest = try await RaftClient.put(
-        key: "while-streaming", value: .string("committed"), group: group, requestID: UUID(), socket: leader.socket)
+        key: "while-streaming", value: .string("committed"), group: store,
+        requestID: UUID(), socket: leader.socket)
       resume.finish()
       #expect(latest > beforeTransferWrite)
       #expect(firstChunk.lastIncludedIndex == compacted.snapshotIndex)
@@ -297,7 +333,8 @@ struct RaftForwardingTests {
       let tailCount = 12
       for index in 0..<tailCount {
         latest = try await RaftClient.put(
-          key: tailKey, value: .string(String(index)), group: group, requestID: UUID(), socket: leader.socket)
+          key: tailKey, value: .string(String(index)), group: store,
+          requestID: UUID(), socket: leader.socket)
       }
       let caughtUp = try await returned.waitForStatus(timeout: .seconds(45)) { $0.appliedIndex >= latest }
       #expect(caughtUp.snapshotIndex == compacted.snapshotIndex)
@@ -309,7 +346,9 @@ struct RaftForwardingTests {
       #expect(leaderStatus.role == "leader")
 
       let reply = try await RaftClient.inspect(
-        RaftInspection(peer: returned.node.id.uuidString, group: group, query: .log(before: nil)),
+        RaftInspection(
+          peer: returned.node.id.uuidString, group: store,
+          query: .log(before: nil)),
         socket: leader.socket)
       guard case .log(let page) = reply else {
         Issue.record("Expected the returning voter’s log")
@@ -342,7 +381,7 @@ struct RaftForwardingTests {
     let previous = try await storage.load().state
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
-    try await writer.write(boundary)
+    try await writer.writeBoundary(boundary)
     // Control characters expand in the JSON snapshot while each value fits a B-tree record.
     let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
     for index in 0..<valueCount {
@@ -398,6 +437,65 @@ struct RaftForwardingTests {
     }
   }
 
+  @Test func cachedLeaderServesRequestsWithoutProbingOtherReplicas() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let directory = root.appending("store")
+      try await FileSystem.shared.createDirectory(
+        at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+      let store = UUID()
+      let host = try await Daemon.start(
+        name: "host", id: UUID(), root: root, seeds: [], storeID: store,
+        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+      defer { await host.stop() }
+      let listener = try await TCP.listen(host: "127.0.0.1", port: 0)
+      let probes = Mutex(0)
+      let server = Task {
+        try await listener.executeThenClose { connections in
+          for try await connection in connections {
+            probes.withLock { $0 += 1 }
+            try await connection.channel.close()
+          }
+        }
+      }
+      defer {
+        try? await listener.channel.close()
+        _ = await server.result
+      }
+      let endpoint = ActorEndpoint(
+        host: "127.0.0.1", port: try #require(listener.channel.localAddress?.port), systemID: UUID())
+      let peer = NodeIdentity(id: UUID(), name: "offline", endpoint: endpoint, build: nil)
+      let registration = ServiceRegistration(
+        key: RaftService.key.name, actorType: String(reflecting: RaftService.self),
+        address: ActorAddress(endpoint: endpoint, id: UUID()))
+      // Freeze the discovery listing so the unresponsive peer is present for every request.
+      let system = host.context.actorSystem
+      let listing = Receptionist(system: system, cluster: Daemon.cluster, node: host.node)
+      let service = try #require(try await host.context.receptionist.lookup(RaftService.key).first)
+      try await listing.register(service, with: RaftService.key)
+      _ = await listing.update(node: host.node, reachable: [endpoint: peer], membershipRevision: 1)
+      try await listing.accept(
+        ServiceSnapshot(version: 1, cluster: Daemon.cluster, node: peer, revision: 1, registrations: [registration]),
+        from: peer)
+      let transport = RaftTransport(
+        receptionist: listing, system: system, cluster: Daemon.cluster, storeID: store.uuidString)
+      try transport.pin(
+        .init(cluster: Daemon.cluster, storeID: store.uuidString, bootstrapNode: host.node.id.uuidString))
+      func forward(_ request: RaftRequest) async throws -> RaftReply {
+        try await transport.forward(
+          RaftForward(peer: nil, group: transport.configuredStore, request: request), until: nil)
+      }
+      let write = RaftRequest.put(key: "key", value: .string("value"), requestID: UUID())
+      let receipt = try await forward(write)
+      let coldProbes = probes.withLock { $0 }
+      try #require(coldProbes > 0)
+      #expect(try await forward(.get(key: "key")) == .value(.string("value")))
+      #expect(try await forward(write) == receipt)
+      #expect(probes.withLock { $0 } == coldProbes)
+    }
+  }
+
   @Test func clientDaemonForwardsWithoutHostingRaft() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
@@ -425,11 +523,16 @@ struct RaftForwardingTests {
         hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
       defer { await other.stop() }
       try await client.waitForRaft(on: other.node)
+      let configured = try await RaftClient.configuredStore(socket: client.socket)
+      let foreign = try await other.raftStatus().store
       let otherSnapshot = RaftInspection(
-        peer: other.node.id.uuidString, group: otherStore.uuidString, query: .snapshot(cursor: nil))
+        peer: other.node.id.uuidString,
+        group: foreign,
+        query: .snapshot(cursor: nil))
       #expect(try await RaftClient.inspect(otherSnapshot, socket: client.socket) == .snapshot(nil))
       let otherLog = RaftInspection(
-        peer: other.node.id.uuidString, group: otherStore.uuidString, query: .log(before: nil))
+        peer: other.node.id.uuidString,
+        group: foreign, query: .log(before: nil))
       guard case .log(let page) = try await RaftClient.inspect(otherLog, socket: client.socket) else {
         Issue.record("Expected the selected store’s log")
         return
@@ -437,12 +540,15 @@ struct RaftForwardingTests {
       #expect(page.lastIndex == 0)
       await #expect(throws: IndraError.self) {
         try await RaftClient.inspect(
-          RaftInspection(peer: other.node.id.uuidString, group: storeID.uuidString, query: .log(before: nil)),
+          RaftInspection(
+            peer: other.node.id.uuidString,
+            group: configured, query: .log(before: nil)),
           socket: client.socket)
       }
       await #expect(throws: IndraError.self) {
         try await RaftClient.put(
-          key: "example", value: .string("wrong store"), group: otherStore.uuidString, requestID: UUID(),
+          key: "example", value: .string("wrong store"),
+          group: foreign, requestID: UUID(),
           socket: client.socket)
       }
       await #expect(throws: IndraError.self) {
@@ -455,14 +561,19 @@ struct RaftForwardingTests {
       let committed = RaftReply.applied(RaftWriteResult(requestID: id, index: 1, removed: nil))
       #expect(
         try await RaftClient.put(
-          key: "example", value: .string("first"), group: storeID.uuidString, requestID: id, socket: client.socket) == 1
+          key: "example", value: .string("first"),
+          group: configured, requestID: id,
+          socket: client.socket) == 1
       )
       #expect(try await client.forward(put, to: "host") == committed)
       #expect(try await client.forward(put, to: host.node.id.uuidString.lowercased()) == committed)
       #expect(try await client.forward(.get(key: "example"), to: "host") == .value(.string("first")))
       #expect(
         try await RaftClient.inspect(
-          RaftInspection(peer: host.node.id.uuidString, group: storeID.uuidString, query: .snapshot(cursor: nil)),
+          RaftInspection(
+            peer: host.node.id.uuidString,
+            group: configured,
+            query: .snapshot(cursor: nil)),
           socket: client.socket) == .snapshot(nil))
       #expect(
         try await NodeControl.command(
@@ -482,6 +593,61 @@ struct RaftForwardingTests {
       #expect(status.voters == 1)
       let local = try #require(reports.first { $0.node.id == client.node.id })
       if case .unavailable = local.outcome {} else { Issue.record("The client advertised a Raft replica") }
+    }
+  }
+
+  @Test func committedLearnerTimeoutSurvivesTheControlSocketAndAllowsAFreshAttempt() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let origin = UUID()
+      let peer = origin.uuidString
+      let learner = UUID()
+      let request = UUID()
+      let change = MembershipChange.add(learner)
+      let directory = root.appending("origin")
+      let replicaDirectory = root.appending("replica")
+      for path in [directory, replicaDirectory] {
+        try await FileSystem.shared.createDirectory(
+          at: path, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+      }
+      let storage = try await RaftStorage.open(in: directory, node: peer, cluster: Daemon.cluster, storeID: peer)
+      defer { try? await storage.close() }
+      let initial = ClusterMembership(voters: [peer], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
+      let intent = MembershipIntent(
+        id: request, digest: change.digest(store: peer), oldVoters: [peer],
+        targetVoters: [peer, learner.uuidString], catchUpDeadline: 0)
+      let entry = LogEntry(
+        term: 1,
+        membership: ClusterMembership(
+          voters: [peer], oldVoters: nil,
+          readers: [learner.uuidString], retiredVoters: [], operation: .catchingUp(intent)))
+      let state = PersistentState(
+        currentTerm: 1, votedFor: peer, log: .sentinel + [entry], commitIndex: 1,
+        logBaseIndex: 0, snapshot: nil, initialMembership: initial)
+      try await storage.persist(state, replacing: storage.load().state, snapshot: nil, beforeCommit: nil)
+      try await storage.close()
+
+      let host = try await Daemon.start(
+        name: "origin", id: origin, root: root, seeds: [], storeID: origin,
+        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+      defer { await host.stop() }
+      for _ in 0..<2 {
+        await #expect(throws: StoreMembershipError.timedOut) {
+          try await RaftClient.changeMembership(change, requestID: request, socket: host.socket)
+        }
+      }
+      #expect(try await host.raftStatus().configuration?.readers == [learner.uuidString])
+      let replica = try await Daemon.start(
+        name: "learner", id: learner, root: root, seeds: [host.address], storeID: origin,
+        hosting: .replica(directory: replicaDirectory.string, startup: .join(bootstrapNode: origin)),
+        beforeSnapshotReply: nil)
+      defer { await replica.stop() }
+      try await host.waitForRaft(on: replica.node)
+      let fresh = UUID()
+      let index = try await RaftClient.changeMembership(change, requestID: fresh, socket: host.socket)
+      #expect(try await RaftClient.changeMembership(change, requestID: fresh, socket: host.socket) == index)
+      #expect(try await host.raftStatus().configuration?.voters == [peer, learner.uuidString].sorted())
     }
   }
 
@@ -524,6 +690,20 @@ struct RaftForwardingTests {
       var batch = StateBatch()
       batch.put("message", value: "saved")
       try await state.commit(batch, requestID: UUID())
+      #expect(try await original.forward(.get(key: "message"), to: nil) == .value(.string("saved")))
+      let independent = try await other.raftStatus().store
+      #expect(try await RaftClient.configuredStore(socket: joiner.socket) == local.store)
+      #expect(independent.storeID == local.store.storeID && independent.bootstrapNode != local.store.bootstrapNode)
+      let inspect = RaftInspection(peer: other.node.id.uuidString, group: independent, query: .log(before: nil))
+      guard case .log(let log) = try await RaftClient.inspect(inspect, socket: joiner.socket) else {
+        Issue.record("Expected to inspect the independently bootstrapped store")
+        return
+      }
+      #expect(log.lastIndex == 0)
+      await #expect(throws: IndraError.self) {
+        try await RaftClient.put(
+          key: "message", value: .string("wrong"), group: independent, requestID: UUID(), socket: joiner.socket)
+      }
       #expect(try await original.forward(.get(key: "message"), to: nil) == .value(.string("saved")))
       #expect(try await other.raftStatus().commitIndex == 0)
     }

@@ -138,7 +138,7 @@ let package = Package(
     .testTarget(
       name: "IndraRaftTests",
       dependencies: [
-        "BTree", "IndraRuntime", "IndraRaft", "RaftCore", "TCPActorSystem",
+        "BTree", "IndraRuntime", "IndraRaft", "Networking", "RaftCore", "TCPActorSystem",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "OrderedCollections", package: "swift-collections"),
         .product(name: "_NIOFileSystem", package: "swift-nio")

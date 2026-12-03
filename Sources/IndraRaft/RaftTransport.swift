@@ -11,6 +11,7 @@ final class RaftTransport: Sendable {
   private struct Route: Sendable {
     weak var receptionist: Receptionist?
     var identity: RaftIdentity?
+    var leader: ActorAddress?
   }
 
   private let route: Mutex<Route>
@@ -29,11 +30,13 @@ final class RaftTransport: Sendable {
   }
 
   init(receptionist: Receptionist, system: TCPActorSystem, cluster: String, storeID: String) {
-    self.route = Mutex(Route(receptionist: receptionist, identity: nil))
+    self.route = Mutex(Route(receptionist: receptionist, identity: nil, leader: nil))
     self.system = system
     self.cluster = cluster
     self.storeID = storeID
   }
+
+  var configuredStore: RaftStoreIdentity? { route.withLock { $0.identity?.store } }
 
   func pin(_ identity: RaftIdentity) throws {
     guard identity.cluster == cluster, identity.storeID == storeID else { throw RaftServiceError.wrongReplica }
@@ -55,8 +58,9 @@ final class RaftTransport: Sendable {
   func inspect(_ request: RaftInspection) async throws -> RaftInspectionReply {
     let target = try await target(request.peer)
     let status = try await status(of: target, until: nil)
-    guard status.group == request.group else { throw RaftServiceError.wrongReplica }
-    let identity = RaftIdentity(cluster: cluster, storeID: request.group, bootstrapNode: status.bootstrapNode)
+    guard status.store == request.group else { throw RaftServiceError.wrongReplica }
+    let identity = RaftIdentity(
+      cluster: cluster, storeID: request.group.storeID, bootstrapNode: request.group.bootstrapNode)
     return try await Self.timed(until: .now + .seconds(5)) {
       try await target.service.inspect(request.query, identity: identity)
     }
@@ -69,8 +73,8 @@ final class RaftTransport: Sendable {
     let limit = callerDeadline ?? membershipDeadline
     var deadline = min(started + .seconds(6), limit)
     guard started < deadline else { throw RaftServiceError.noLeader }
-    guard command.group == nil || command.group == storeID else { throw IndraError("Different configured store ID") }
     guard let identity = route.withLock({ $0.identity }) else { throw RaftServiceError.awaitingBootstrap }
+    guard command.group == nil || command.group == identity.store else { throw RaftServiceError.wrongReplica }
     let payload = ByteBuffer(bytes: try JSONEncoder().encode(command.request))
     var waitingForMembership = false
     var hint: PeerId?
@@ -89,34 +93,44 @@ final class RaftTransport: Sendable {
     }
 
     while ContinuousClock.now < deadline {
-      let available = await storeReports(until: deadline)
-      try Task.checkCancellation()
-      guard ContinuousClock.now < deadline else { break }
-      let matching = available.filter { $0.status.bootstrapNode == identity.bootstrapNode }
-      guard available.isEmpty || !matching.isEmpty else { throw RaftServiceError.wrongReplica }
-      let candidates = matching.sorted { left, right in
-        if (left.status.role == "leader") != (right.status.role == "leader") {
-          return left.status.role == "leader"
+      let targets = await targets()
+      let cached: ActorAddress? =
+        switch command.request {
+        case .status: nil
+        default: route.withLock { $0.leader }
         }
-        if left.status.term != right.status.term { return left.status.term > right.status.term }
-        return left.status.node == hint && right.status.node != hint
+      var candidate = targets.first { $0.service.id == cached }
+      if candidate == nil {
+        let report = try await discoverLeader(among: targets, for: identity, hint: hint, until: deadline)
+        if case .status = command.request, let report { return .status(report.status) }
+        candidate = report?.target
       }
-      if let candidate = candidates.first {
+      if let candidate {
+        let address = candidate.service.id
+        let reply: RaftReply
         do {
-          let reply = try await Self.timed(until: min(.now + .seconds(3), deadline)) {
-            try await candidate.target.service.execute(payload, identity: identity)
-          }
-          switch reply {
-          case .notLeader(let leader): hint = leader
-          case .membershipPending:
-            waitingForMembership = true
-            deadline = min(membershipDeadline, limit)
-          default: return reply
+          reply = try await Self.timed(until: min(.now + .seconds(3), deadline)) {
+            try await candidate.service.execute(payload, identity: identity)
           }
         } catch let error as RPCError
           where [.unknownActor, .timedOut, .disconnected, .shutDown, .overloaded].contains(error)
         {
-          // A stale actor address or an unresponsive leader is retried via discovery.
+          reply = .notLeader(nil)
+        } catch RaftServiceError.wrongReplica where address == cached {
+          reply = .notLeader(nil)
+        }
+        if case .notLeader(let leader) = reply {
+          hint = leader
+          route.withLock { route in
+            if route.leader == address { route.leader = nil }
+          }
+        } else {
+          route.withLock { route in
+            if route.leader == cached { route.leader = address }
+          }
+          guard case .membershipPending = reply else { return reply }
+          waitingForMembership = true
+          deadline = min(membershipDeadline, limit)
         }
       }
       try await Task.sleep(until: min(.now + .milliseconds(75), deadline))
@@ -197,8 +211,7 @@ final class RaftTransport: Sendable {
     return match
   }
 
-  private func storeReports(until deadline: ContinuousClock.Instant) async -> [Report] {
-    let targets = await targets()
+  private func storeReports(among targets: [Target], until deadline: ContinuousClock.Instant) async -> [Report] {
     return await withTaskGroup(of: Report?.self) { tasks in
       for target in targets {
         tasks.addTask {
@@ -213,6 +226,21 @@ final class RaftTransport: Sendable {
         if let result { reports.append(result) }
       }
       return reports
+    }
+  }
+
+  private func discoverLeader(
+    among targets: [Target], for identity: RaftIdentity, hint: PeerId?, until deadline: ContinuousClock.Instant
+  ) async throws -> Report? {
+    let available = await storeReports(among: targets, until: deadline)
+    try Task.checkCancellation()
+    guard ContinuousClock.now < deadline else { return nil }
+    let matching = available.filter { $0.status.bootstrapNode == identity.bootstrapNode }
+    guard available.isEmpty || !matching.isEmpty else { throw RaftServiceError.wrongReplica }
+    return matching.max { left, right in
+      if (left.status.role == "leader") != (right.status.role == "leader") { return right.status.role == "leader" }
+      if left.status.term != right.status.term { return left.status.term < right.status.term }
+      return left.status.node != hint && right.status.node == hint
     }
   }
 

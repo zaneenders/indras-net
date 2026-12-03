@@ -43,7 +43,7 @@ struct MonitorRaftGroup: Sendable {
 
   private typealias Report = ServiceReport<RaftStatus>
 
-  let id: String
+  let id: RaftStoreIdentity
   let name: String
   let term: UInt64
   let leader: String?
@@ -70,14 +70,16 @@ struct MonitorRaftGroup: Sendable {
       guard case .responded(let status) = outcome, status.node == id else { return nil }
       return status
     }
-    let byGroup = Dictionary(grouping: responding, by: \.group)
-    return byGroup.keys.sorted().compactMap { id in
+    let byGroup = Dictionary(grouping: responding, by: \.store)
+    return byGroup.keys.sorted { ($0.storeID, $0.bootstrapNode) < ($1.storeID, $1.bootstrapNode) }.compactMap { id in
       guard let reports = byGroup[id] else { return nil }
       return Self(id: id, reports: reports, nodes: nodes, outcomes: latest)
     }
   }
 
-  private init?(id: String, reports: [RaftStatus], nodes: [String: NodeIdentity], outcomes: [String: Report.Outcome]) {
+  private init?(
+    id: RaftStoreIdentity, reports: [RaftStatus], nodes: [String: NodeIdentity], outcomes: [String: Report.Outcome]
+  ) {
     guard let newest = reports.max(by: { ($0.term, $0.commitIndex, $0.node) < ($1.term, $1.commitIndex, $1.node) })
     else { return nil }
     let claims = reports.filter { $0.term == newest.term && $0.role == "leader" && $0.leader == $0.node }
@@ -90,7 +92,8 @@ struct MonitorRaftGroup: Sendable {
     let byNode = Dictionary(reports.map { ($0.node, $0) }, uniquingKeysWith: { first, _ in first })
 
     self.id = id
-    self.name = nodes[id]?.name ?? String(id.prefix(8))
+    let origin = nodes[id.bootstrapNode]?.name ?? String(id.bootstrapNode.prefix(8))
+    self.name = id.storeID == id.bootstrapNode ? origin : "\(origin) / \(id.storeID.prefix(8))"
     self.term = newest.term
     self.leader = leader.map { nodes[$0.node]?.name ?? String($0.node.prefix(8)) }
     self.conflictingLeaders = claims.count > 1

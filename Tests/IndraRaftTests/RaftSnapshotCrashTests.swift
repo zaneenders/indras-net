@@ -86,7 +86,7 @@ struct RaftSnapshotCrashTests {
     let boundary = RaftSnapshotFile.Boundary(index: index, term: 1, membership: membership)
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
-    try await writer.write(boundary)
+    try await writer.writeBoundary(boundary)
     try await writer.write(RaftSnapshotValue(key: "key", value: .string(value)))
     let receipt = RaftReceipt(
       digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil, outcome: nil)

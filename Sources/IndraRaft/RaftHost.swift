@@ -33,6 +33,8 @@ package struct RaftStatus: Codable, Sendable, Equatable {
   package let leader: String?
   package let snapshotIndex: UInt64
   package let configuration: RaftConfigurationStatus?
+
+  package var store: RaftStoreIdentity { .init(storeID: group, bootstrapNode: bootstrapNode) }
 }
 
 package struct RaftConfigurationStatus: Codable, Sendable, Equatable {
@@ -49,6 +51,7 @@ struct RaftWriteResult: Codable, Sendable, Equatable {
 
 enum RaftReply: Codable, Sendable, Equatable {
   case membershipPending
+  case membershipTimedOut(UUID)
   case store(StoreOutcome)
   case job(StoredJob?, [JobAttempt])
   case jobs([StoredJob], next: UUID?)
@@ -59,6 +62,14 @@ enum RaftReply: Codable, Sendable, Equatable {
   case status(RaftStatus)
   case client(String)
   case notLeader(String?)
+
+  func writeResult(for id: UUID) throws -> RaftWriteResult {
+    switch self {
+    case .applied(let result) where result.requestID == id: return result
+    case .membershipTimedOut(id): throw StoreMembershipError.timedOut
+    default: throw IndraError("Unexpected daemon response")
+    }
+  }
 }
 
 enum RaftStartMode: Sendable {
@@ -215,7 +226,8 @@ actor RaftHost {
     switch plan {
     case .complete(let reply): return reply
     case .write(let id, let command, let term): return try await waitForWrite(id: id, command: command, term: term)
-    case .read(let query, let index, let term): return try await waitForRead(query: query, index: index, term: term)
+    case .read(let query, let index, let term, let round):
+      return try await waitForRead(query: query, index: index, term: term, round: round)
     case .waitForJob(let changes):
       try await Self.waitForJobChange(changes, until: .now + .seconds(1))
       return .candidate(nil)
@@ -227,9 +239,14 @@ actor RaftHost {
   private enum Plan: Sendable {
     case complete(RaftReply)
     case write(UUID, Data, Term)
-    case read(ReadQuery, LogIndex, Term)
+    case read(ReadQuery, LogIndex, Term, ReadRound?)
     case waitForJob(AsyncStream<Void>)
     case membership(UUID, Data, Term)
+  }
+
+  private struct ReadRound: Sendable {
+    let afterRPC: UInt64
+    let membershipIndex: LogIndex
   }
 
   private enum ReadQuery: Sendable {
@@ -321,7 +338,7 @@ actor RaftHost {
         operation = .batch(writes: batch.writes.count, jobs: batch.jobs.count, jobIDs: batch.jobs.map(\.id))
       case .job(let mutation):
         outcome = try await inspectedOutcome(of: entry, at: index)
-        operation = Self.inspectedJob(mutation, outcome: outcome)
+        operation = Self.inspectedJob(mutation)
       }
     }
     let result: String? =
@@ -344,16 +361,11 @@ actor RaftHost {
     return receipt.outcome
   }
 
-  private static func inspectedJob(_ mutation: JobMutation, outcome: StoreOutcome?) -> RaftLogRecord.Operation {
-    let claimedAttempt: UInt64?
-    if case .claimed(let claim) = outcome { claimedAttempt = UInt64(claim.attempt) } else { claimedAttempt = nil }
+  private static func inspectedJob(_ mutation: JobMutation) -> RaftLogRecord.Operation {
     switch mutation {
     case .enqueue(let job): return .job("enqueue \(job.id)", id: job.id, action: .enqueue)
     case .claim(let id, let worker, let attempts, _, _, _):
-      return .job(
-        "claim \(id)", id: id, action: .claim(worker: worker, attempt: claimedAttempt ?? (UInt64(attempts) + 1)))
-    case .legacyClaim(let id, let worker, _, _, _):
-      return .job("claim \(id)", id: id, action: .claim(worker: worker, attempt: claimedAttempt))
+      return .job("claim \(id)", id: id, action: .claim(worker: worker, attempt: UInt64(attempts) + 1))
     case .renew(let id, let token, _): return .job("renew \(id)", id: id, action: .renew(token: token))
     case .finish(let id, let token, let proposed, _):
       let label =
@@ -443,13 +455,26 @@ actor RaftHost {
   }
 
   private func prepareRead(_ query: ReadQuery) async throws -> Plan {
-    if instance.committedMembership.hasQuorum([instance.id]), instance.membership.hasQuorum([instance.id]) {
+    let membership = instance.membership
+    if instance.committedMembership.hasQuorum([instance.id]), membership.hasQuorum([instance.id]) {
       return .complete(try await read(query))
+    }
+    // A committed entry in this term establishes the read index (Raft §8).
+    // Only replies to RPCs sent after this point can confirm continued leadership.
+    if instance.term(at: instance.commitIndex) == instance.currentTerm,
+      !membership.isJoint, membership.operation?.pending != true,
+      instance.membershipIndex <= instance.commitIndex
+    {
+      let round = ReadRound(afterRPC: nextRPC, membershipIndex: instance.membershipIndex)
+      for peer in membership.voters where peer != instance.id {
+        replicate(to: peer, request: instance.makeAppendEntries(for: peer))
+      }
+      return .read(query, instance.commitIndex, instance.currentTerm, round)
     }
     let effects = instance.proposeReadBarrier()
     guard !effects.isEmpty else { return .complete(.notLeader(nil)) }
     try await process(effects)
-    return .read(query, instance.lastLogIndex, instance.currentTerm)
+    return .read(query, instance.lastLogIndex, instance.currentTerm, nil)
   }
 
   private func read(_ query: ReadQuery) async throws -> RaftReply {
@@ -463,20 +488,24 @@ actor RaftHost {
     }
   }
 
-  private func waitForRead(query: ReadQuery, index: LogIndex, term: Term) async throws -> RaftReply {
+  private func waitForRead(query: ReadQuery, index: LogIndex, term: Term, round: ReadRound?) async throws -> RaftReply {
     let deadline = ContinuousClock.now.advanced(by: .seconds(2))
     repeat {
-      if let reply = try await readResult(query: query, index: index, term: term) { return reply }
+      if let reply = try await readResult(query: query, index: index, term: term, round: round) { return reply }
       try await Task.sleep(for: .milliseconds(20))
     } while ContinuousClock.now < deadline
     return .notLeader(nil)
   }
 
-  private func readResult(query: ReadQuery, index: LogIndex, term: Term) async throws -> RaftReply? {
+  private func readResult(query: ReadQuery, index: LogIndex, term: Term, round: ReadRound?) async throws -> RaftReply? {
     try await acquireRequestTransition()
     defer { releaseTransition() }
     try requireRunning()
     guard instance.role == .leader, term == instance.currentTerm else { return .notLeader(instance.leaderId) }
+    if let round {
+      guard instance.membershipIndex == round.membershipIndex else { return .notLeader(nil) }
+      guard instance.hasReadQuorum(after: round.afterRPC) else { return nil }
+    }
     guard instance.lastApplied >= index else { return nil }
     return try await read(query)
   }
@@ -509,7 +538,7 @@ actor RaftHost {
     var proposed = instance
     let effects = try proposed.beginMembershipChange(intent, readers: target.readers)
     // Reserve room for the largest configuration before admission can become durable.
-    let first = proposed.membership
+    guard let first = proposed.log.last?.membership else { throw RaftServiceError.invalidState }
     let joint = first.jointAfterCatchUp ?? first
     for configuration in [first, joint, joint.finalized].compactMap({ $0 }) {
       try RaftStorage.validateLog(LogEntry(term: .max, membership: configuration), index: .max)
@@ -521,7 +550,7 @@ actor RaftHost {
 
   private static func membershipReply(id: UUID, digest: Data, receipt: RaftReceipt) throws -> RaftReply {
     guard receipt.digest == digest else { throw RaftServiceError.requestConflict }
-    if case .membershipTimedOut = receipt.outcome { throw StoreMembershipError.timedOut }
+    if case .membershipTimedOut = receipt.outcome { return .membershipTimedOut(id) }
     return .applied(RaftWriteResult(requestID: id, index: receipt.index, removed: nil))
   }
 

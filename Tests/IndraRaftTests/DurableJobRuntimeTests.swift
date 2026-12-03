@@ -82,7 +82,7 @@ struct DurableJobRuntimeTests {
       try await submit(job, input: "ready", options: options, requestID: UUID(), to: context.state)
       let capability = JobCapability(queue: options.queue, name: Echo.name, version: Echo.version)
       let prepare = RaftForward(
-        peer: nil, group: transport.storeID, request: .prepareClaim(capability, workerID: UUID()))
+        peer: nil, group: transport.configuredStore, request: .prepareClaim(capability, workerID: UUID()))
       guard case .candidate(let claim?) = try await transport.forward(prepare, until: nil) else {
         Issue.record("Expected the leader to prepare the first attempt")
         return
@@ -95,7 +95,8 @@ struct DurableJobRuntimeTests {
         try await context.receptionist.register(service, with: RaftService.key)
       }
       defer { restore.cancel() }
-      let submit = RaftForward(peer: nil, group: transport.storeID, request: .jobMutation(claim, requestID: UUID()))
+      let submit = RaftForward(
+        peer: nil, group: transport.configuredStore, request: .jobMutation(claim, requestID: UUID()))
       await #expect(throws: RaftServiceError.noLeader) { try await transport.forward(submit, until: deadline) }
       try await restore.value
       guard case .queued(_, attempts: 0) = try await jobs.status(job) else {
@@ -116,7 +117,7 @@ struct DurableJobRuntimeTests {
       let transport = try pinnedTransport(for: context)
       let capability = JobCapability(queue: "empty", name: Echo.name, version: Echo.version)
       let prepare = RaftForward(
-        peer: nil, group: transport.storeID, request: .prepareClaim(capability, workerID: UUID()))
+        peer: nil, group: transport.configuredStore, request: .prepareClaim(capability, workerID: UUID()))
       let deadline = ContinuousClock.now + .milliseconds(100)
       await #expect(throws: RaftServiceError.noLeader) {
         // An empty queue can wake early when the scheduler starts.
@@ -213,7 +214,7 @@ struct DurableJobRuntimeTests {
       let transport = try pinnedTransport(for: context)
       func send(_ request: RaftRequest) async throws -> RaftReply {
         try await transport.forward(
-          RaftForward(peer: nil, group: context.storeID.uuidString, request: request), until: nil)
+          RaftForward(peer: nil, group: transport.configuredStore, request: request), until: nil)
       }
       guard case .job(let job?, _) = try await send(.jobStatus(first.rawValue)), case .running(let lease) = job.state
       else {

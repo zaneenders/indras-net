@@ -37,6 +37,58 @@ struct ConsensusTests {
     #expect(leader.votedFor == "a")
   }
 
+  @Test func readRequiresACorrelatedVoterReplyToAnRPCAfterItsCutoff() throws {
+    let membership = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["learner"], retiredVoters: [], operation: nil)
+    var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    let old = leader.makeAppendEntries(for: "b").withRPCId(10, traceHeaders: [:])
+    _ = RaftFixture.acknowledge(old, from: "b", on: &leader)
+    let cutoff = old.rpcId
+    #expect(!leader.hasReadQuorum(after: cutoff))
+    let learner = leader.makeAppendEntries(for: "learner").withRPCId(11, traceHeaders: [:])
+    _ = RaftFixture.acknowledge(learner, from: "learner", on: &leader)
+    #expect(!leader.hasReadQuorum(after: cutoff))
+    let fresh = leader.makeAppendEntries(for: "b").withRPCId(12, traceHeaders: [:])
+    _ = leader.receiveAppendEntriesReply(
+      "b", fresh,
+      .init(term: fresh.term, success: true, rpcId: old.rpcId, compactedPrefix: nil))
+    #expect(!leader.hasReadQuorum(after: cutoff))
+    _ = RaftFixture.acknowledge(fresh, from: "b", on: &leader)
+    #expect(leader.hasReadQuorum(after: cutoff))
+    #expect(!leader.hasReadQuorum(after: fresh.rpcId))
+  }
+
+  @Test func quorumReadKeepsItsConfigurationThroughCompaction() throws {
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["learner"], retiredVoters: [], operation: nil)
+    var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    _ = try leader.beginMembershipChange(RaftFixture.intent(from: initial.voters, to: initial.voters), readers: [])
+    _ = RaftFixture.acknowledge(leader.makeAppendEntries(for: "b"), from: "b", on: &leader)
+    let configurationIndex = leader.membershipIndex
+    _ = leader.proposeReadBarrier()
+    let barrier = leader.makeAppendEntries(for: "b").withRPCId(10, traceHeaders: [:])
+    _ = RaftFixture.acknowledge(barrier, from: "b", on: &leader)
+    let read = leader.makeAppendEntries(for: "b").withRPCId(11, traceHeaders: [:])
+    try #require(read.entries.isEmpty && leader.lastApplied > configurationIndex)
+
+    leader.recordSnapshot(
+      RaftSnapshot(
+        lastIncludedIndex: leader.lastApplied, lastIncludedTerm: leader.currentTerm,
+        applicationState: Data(), requests: [], membership: leader.committedMembership))
+    leader.compactLog()
+    #expect(leader.logBaseIndex > configurationIndex)
+    #expect(!leader.hasReadQuorum(after: barrier.rpcId))
+    _ = RaftFixture.acknowledge(read, from: "b", on: &leader)
+    #expect(leader.membershipIndex == configurationIndex)
+    #expect(leader.hasReadQuorum(after: barrier.rpcId))
+
+    let next = RaftFixture.intent(from: initial.voters, to: ["a", "b"])
+    _ = try leader.beginMembershipChange(next, readers: [])
+    #expect(leader.membershipIndex > configurationIndex)
+  }
+
   @Test func aReplyToAnEarlierCampaignCannotElectTheCurrentCandidate() {
     var candidate = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
     _ = candidate.onTimerTick()

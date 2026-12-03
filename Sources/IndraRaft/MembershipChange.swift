@@ -2,7 +2,7 @@ import Crypto
 package import Foundation
 import OrderedCollections
 import RaftCore
-import TCPActorSystem
+package import TCPActorSystem
 
 package enum MembershipChange: Codable, Sendable {
   case add(UUID)
@@ -47,12 +47,12 @@ package enum MembershipChange: Codable, Sendable {
   }
 }
 
-enum StoreMembershipError: String, CodableRPCError, CustomStringConvertible {
+package enum StoreMembershipError: String, CodableRPCError, CustomStringConvertible {
   case invalidConfiguration =
     "Invalid membership change. Specify current members to drop and a fresh UUID or learner to add, retaining at least one voter."
   case changeInProgress = "Another store membership change is in progress"
   case timedOut = "The learner did not catch up before its deadline. It remains a learner."
   case pending = "The membership change is still pending. Retry with the same request ID."
 
-  var description: String { rawValue }
+  package var description: String { rawValue }
 }

@@ -91,6 +91,76 @@ struct MembershipReceiptTests {
     }
   }
 
+  @Test func repeatedReplacementsKeepLogEntriesSmallAndRecoverRetirements() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let node = UUID().uuidString
+      let partner = UUID().uuidString
+      let first = UUID().uuidString
+      var rotating = first
+      let initial = ClusterMembership(
+        voters: [node, partner, rotating], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
+      var leader = Instance(
+        id: node, peers: [], role: .leader, currentTerm: 1, votedFor: node, votes: [:], commitIndex: 0,
+        lastApplied: 0, log: .sentinel, logBaseIndex: 0, snapshot: nil, initialMembership: initial,
+        timing: NodeTiming(heartbeatIntervalMs: 50, electionTimeoutMinMs: 150, electionTimeoutMaxMs: 300),
+        rng: SystemRandomNumberGenerator())
+
+      func acknowledge(_ peer: PeerId, on leader: inout Instance) {
+        let rpc = leader.makeAppendEntries(for: peer)
+        _ = leader.receiveAppendEntriesReply(
+          peer, rpc, .init(term: rpc.term, success: true, rpcId: rpc.rpcId, compactedPrefix: nil))
+      }
+
+      let storage = try await RaftStorage.open(in: path, node: node, cluster: "test", storeID: node)
+      defer { try? await storage.close() }
+      var previous = try await storage.load().state
+      var retired: Set<PeerId> = []
+      for rotation in 1...100 {
+        let next = UUID().uuidString
+        let voters = leader.membership.voters
+        let intent = MembershipIntent(
+          id: UUID(), digest: Data(repeating: 1, count: 32), oldVoters: voters,
+          targetVoters: voters.subtracting([rotating]).union([next]), catchUpDeadline: 100)
+        _ = try leader.beginMembershipChange(intent, readers: [])
+        for _ in 0..<6 {
+          acknowledge(partner, on: &leader)
+          acknowledge(next, on: &leader)
+          _ = try leader.advanceMembershipChange(observedAt: 0)
+          if leader.committedMembership.operation == .completed(intent) { break }
+        }
+        try #require(leader.committedMembership.operation == .completed(intent), "Rotation \(rotation)")
+        retired.insert(rotating)
+        rotating = next
+        if rotation.isMultiple(of: 10) {
+          let state = leader.persistentState
+          try await storage.persist(state, replacing: previous, snapshot: nil, beforeCommit: nil)
+          for index in (previous.commitIndex + 1)...state.commitIndex {
+            let entry = try #require(leader.entry(at: index))
+            #expect((entry.membership?.retiredVoters.count ?? 0) <= 1)
+            _ = try await storage.apply(entry, at: index, beforeCommit: nil)
+          }
+          let image = try await storage.makeSnapshot(
+            boundary: .init(index: state.commitIndex, term: 1, membership: leader.committedMembership), onPinned: {})
+          leader.recordSnapshot(image.boundary.consensusSnapshot)
+          leader.compactLog()
+          previous = leader.persistentState
+          try await storage.persist(previous, replacing: state, snapshot: .compact(image), beforeCommit: nil)
+        }
+      }
+      try await storage.close()
+      let reopened = try await RaftStorage.open(in: path, node: node, cluster: "test", storeID: node)
+      defer { try? await reopened.close() }
+      let loaded = try await reopened.load()
+      let membership = try #require(loaded.state.snapshot?.membership)
+      #expect(Set(membership.retiredVoters) == retired)
+      #expect(throws: StoreMembershipError.invalidConfiguration) {
+        try MembershipChange.add(#require(UUID(uuidString: first))).target(in: membership)
+      }
+    }
+  }
+
   @Test func completingEntryAndReceiptRecoverTogetherAfterCompaction() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)

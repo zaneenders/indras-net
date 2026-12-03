@@ -9,7 +9,7 @@ import Testing
 
 @MainActor struct MonitorTests {
   @Test func dictionaryFormAcceptsPrettyJSONAndKeepsTheRetryID() throws {
-    let write = try MonitorRaftWrite(group: "group", name: "test")
+    let write = try MonitorRaftWrite(group: .init(storeID: "group", bootstrapNode: "origin"), name: "test")
     try write.key.input.insert("profile".utf8Span)
     try write.value.input.insert("text draft".utf8Span)
     let json = """
@@ -304,7 +304,7 @@ import Testing
         outcome: .responded(
           metrics: RaftStatus(
             node: node.id.uuidString, term: term, commitIndex: 8, appliedIndex: 8, voters: 1, readers: 0,
-            group: group.id.uuidString, bootstrapNode: group.id.uuidString, role: role,
+            group: tower.id.uuidString, bootstrapNode: group.id.uuidString, role: role,
             leader: role == "leader" ? node.id.uuidString : nil,
             snapshotIndex: 0, configuration: nil)))
     }
@@ -320,9 +320,14 @@ import Testing
     #expect(screen.event(.key(.character("r"), modifiers: []), copyBuffer: &copyBuffer) == .none)
     #expect(screen.model.tab == .swim)
     _ = screen.event(.key(.character("L"), modifiers: [.shift]), copyBuffer: &copyBuffer)
+    #expect(screen.model.raftGroups?.count == 2)
+    #expect(screen.model.canWriteRaftGroup)
     #expect(try render(screen.model, size: size).contains("No leader observed / term 7"))
     _ = screen.event(.key(.right, modifiers: []), copyBuffer: &copyBuffer)
     #expect(try render(screen.model, size: size).contains("Leader pi / term 2"))
+    #expect(!screen.model.canWriteRaftGroup)
+    _ = screen.event(.key(.character("w"), modifiers: []), copyBuffer: &copyBuffer)
+    #expect(screen.raftOverlay == nil)
     _ = screen.event(.key(.escape, modifiers: []), copyBuffer: &copyBuffer)
     #expect(screen.model.selected?.node == studio)
     #expect(try render(screen.model, size: size).contains("MEMBERSHIP"))
@@ -462,7 +467,7 @@ import Testing
   }
 
   @Test func writeFormChoosesTextAndEditsTheKeyInNormalMode() throws {
-    let write = try MonitorRaftWrite(group: "group", name: "test")
+    let write = try MonitorRaftWrite(group: .init(storeID: "group", bootstrapNode: "origin"), name: "test")
     var copyBuffer = CopyBuffer()
     func press(_ input: InputKey, modifiers: KeyModifiers) -> MonitorWriteAction {
       write.handle(input, modifiers: modifiers, copyBuffer: &copyBuffer)
@@ -581,7 +586,7 @@ import Testing
       probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000,
       outbound: ProbeTotals(), inbound: ProbeTotals(), inFlight: 0, events: events, changes: changes)
     var model = MonitorModel()
-    model.apply(.snapshot(snapshot, services: [], raft: nil, receivedAt: .now))
+    model.apply(.snapshot(snapshot, services: [], raft: nil, configuredStore: nil, receivedAt: .now))
     model.move(255)
     model.manualPing = ManualPing(target: peers[255].node, outcome: .pending)
     let text = try render(model, size: MonitorScreen.configuration.maximumSize)
@@ -655,5 +660,9 @@ private func reading(
     status: status, uptimeSeconds: uptime, protocolPeriod: 1, localHealthMultiplier: 0,
     probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000, outbound: outgoing, inbound: incoming,
     inFlight: 0, events: [], changes: [])
-  return .snapshot(snapshot, services: services, raft: raft, receivedAt: .now)
+  let store = raft?.compactMap { report -> RaftStoreIdentity? in
+    guard case .responded(let status) = report.outcome else { return nil }
+    return status.store
+  }.first
+  return .snapshot(snapshot, services: services, raft: raft, configuredStore: store, receivedAt: .now)
 }

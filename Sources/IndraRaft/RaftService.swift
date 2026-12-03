@@ -6,16 +6,32 @@ import RaftCore
 import TCPActorSystem
 import _NIOFileSystem
 
+package struct RaftStoreIdentity: Codable, Hashable, Sendable {
+  static let commandName = "indra.raft.configured-store.v1"
+
+  enum Query: String, Codable, Sendable { case configured }
+
+  package let storeID: String
+  package let bootstrapNode: String
+
+  package init(storeID: String, bootstrapNode: String) {
+    self.storeID = storeID
+    self.bootstrapNode = bootstrapNode
+  }
+}
+
 struct RaftIdentity: Codable, Equatable, Sendable {
   let cluster: String
   let storeID: String
   let bootstrapNode: PeerId
+
+  var store: RaftStoreIdentity { .init(storeID: storeID, bootstrapNode: bootstrapNode) }
 }
 
 struct RaftForward: Codable, Sendable {
-  static let commandName = "indra.raft.forward.v1"
+  static let commandName = "indra.raft.forward.v2"
   let peer: String?
-  let group: String?
+  let group: RaftStoreIdentity?
   let request: RaftRequest
 }
 
@@ -58,6 +74,10 @@ distributed actor RaftService {
       }
       try await context.receptionist.registerCommand(RaftForward.commandName) { (command: RaftForward) in
         try await transport.forward(command, until: nil)
+      }
+      try await context.receptionist.registerCommand(RaftStoreIdentity.commandName) { (_: RaftStoreIdentity.Query) in
+        guard let store = transport.configuredStore else { throw RaftServiceError.awaitingBootstrap }
+        return store
       }
       try await context.receptionist.registerCommand(RaftInspection.commandName, run: transport.inspect)
       let node = context.nodeID.uuidString

@@ -147,7 +147,9 @@ extension DaemonProcess {
 
   fileprivate func forward(_ request: RaftRequest, group: UUID) async throws -> RaftReply {
     try await NodeControl.command(
-      RaftForward.commandName, input: RaftForward(peer: nil, group: group.uuidString, request: request),
+      RaftForward.commandName,
+      input: RaftForward(
+        peer: nil, group: .init(storeID: group.uuidString, bootstrapNode: group.uuidString), request: request),
       returning: RaftReply.self, socket: socket, timeout: .seconds(8))
   }
 }

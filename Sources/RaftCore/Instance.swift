@@ -15,6 +15,7 @@ package struct Instance: Sendable {
   package private(set) var votes: OrderedDictionary<PeerId, Bool>
   package private(set) var log: [LogEntry]
   package private(set) var logBaseIndex: LogIndex
+  private var compactedMembershipIndex: LogIndex
   package private(set) var snapshot: RaftSnapshot?
   package private(set) var commitIndex: LogIndex
   package private(set) var lastApplied: LogIndex
@@ -23,6 +24,7 @@ package struct Instance: Sendable {
   private var matchIndex: OrderedDictionary<PeerId, LogIndex>
   private var leadershipElapsed: Duration = .zero
   private var lastReplicationResponse: [PeerId: Duration] = [:]
+  private var acknowledgedRPC: [PeerId: UInt64] = [:]
   package let timing: NodeTiming
   private var rng: any RandomNumberGenerator & Sendable
 
@@ -62,6 +64,7 @@ package struct Instance: Sendable {
     self.votes = votes
     self.log = log
     self.logBaseIndex = logBaseIndex
+    self.compactedMembershipIndex = logBaseIndex
     self.snapshot = snapshot
     self.commitIndex = commitIndex
     self.lastApplied = lastApplied
@@ -78,18 +81,30 @@ package struct Instance: Sendable {
 
   package func membership(at index: LogIndex) -> ClusterMembership {
     precondition(index >= logBaseIndex && index <= lastLogIndex)
-    var result =
+    let boundary =
       log[0].membership
       ?? (snapshot?.lastIncludedIndex == logBaseIndex ? snapshot?.membership : nil)
       ?? initialMembership
+    var latest: ClusterMembership?
+    var retired = boundary.retiredVoters
     for entry in log.dropFirst().prefix(Int(index - logBaseIndex)) {
-      if let membership = entry.membership { result = membership }
+      if let next = entry.membership {
+        retired.formUnion(next.retiredVoters)
+        latest = next
+      }
     }
-    return result
+    // The compacted prefix is already sorted. Only re-sort when new retirements were appended.
+    guard let latest else { return boundary }
+    if retired.count > boundary.retiredVoters.count { retired.sort() }
+    return latest.includingRetirements(retired)
   }
 
-  private var membershipIndex: LogIndex {
-    logBaseIndex + LogIndex(log.lastIndex(where: { $0.membership != nil }) ?? 0)
+  package var membershipIndex: LogIndex { membershipIndex(through: lastLogIndex) }
+
+  private func membershipIndex(through index: LogIndex) -> LogIndex {
+    let entries = log[...Int(index - logBaseIndex)].dropFirst()
+    guard let offset = entries.lastIndex(where: { $0.membership != nil }) else { return compactedMembershipIndex }
+    return logBaseIndex + LogIndex(offset)
   }
 
   /// Replication targets include readers and the previous configuration until
@@ -113,7 +128,8 @@ package struct Instance: Sendable {
       throw MembershipChangeError.changeInProgress
     }
     let voters = intent.targetVoters
-    guard current.voters == intent.oldVoters, !voters.isEmpty, voters.isDisjoint(with: readers),
+    guard voters.isDisjoint(with: current.retiredVoters), current.voters == intent.oldVoters, !voters.isEmpty,
+      voters.isDisjoint(with: readers),
       readers.isSubset(of: current.readers), voters != current.voters || readers != current.readers
     else { throw MembershipChangeError.invalidConfiguration }
     let promotions = voters.subtracting(current.voters)
@@ -121,13 +137,13 @@ package struct Instance: Sendable {
       return try appendMembership(
         ClusterMembership(
           voters: current.voters, oldVoters: nil, readers: readers.union(promotions),
-          retiredVoters: current.retiredVoters, operation: .catchingUp(intent)))
+          retiredVoters: [], operation: .catchingUp(intent)))
     }
     if voters == current.voters {
       return try appendMembership(
         ClusterMembership(
           voters: voters, oldVoters: nil, readers: readers,
-          retiredVoters: current.retiredVoters, operation: .completed(intent)))
+          retiredVoters: [], operation: .completed(intent)))
     }
     return try changeMembership(to: voters, readers: readers, operation: .joint(intent))
   }
@@ -142,7 +158,7 @@ package struct Instance: Sendable {
       return try appendMembership(
         ClusterMembership(
           voters: current.voters, oldVoters: nil, readers: current.readers,
-          retiredVoters: current.retiredVoters, operation: .timedOut(intent)))
+          retiredVoters: [], operation: .timedOut(intent)))
     }
     let promotions = intent.targetVoters.subtracting(current.voters)
     guard caughtUp(promotions) else { return [] }
@@ -164,7 +180,7 @@ package struct Instance: Sendable {
     return try appendMembership(
       ClusterMembership(
         voters: voters, oldVoters: current.voters,
-        readers: readers, retiredVoters: current.retiredVoters, operation: operation))
+        readers: readers, retiredVoters: [], operation: operation))
   }
 
   private mutating func appendMembership(_ next: ClusterMembership) throws -> [TimerDirective] {
@@ -196,6 +212,7 @@ package struct Instance: Sendable {
     for peer in previousPeers.subtracting(currentPeers) {
       nextIndex.removeValue(forKey: peer)
       matchIndex.removeValue(forKey: peer)
+      acknowledgedRPC.removeValue(forKey: peer)
       lastReplicationResponse.removeValue(forKey: peer)
     }
   }
@@ -231,6 +248,8 @@ package struct Instance: Sendable {
       return
     }
     let offset = Int(snapshot.lastIncludedIndex - logBaseIndex)
+    // Local compaction preserves the configuration index observed by in-flight quorum reads.
+    compactedMembershipIndex = membershipIndex(through: snapshot.lastIncludedIndex)
     log = [LogEntry(term: snapshot.lastIncludedTerm, membership: configuration)] + log.dropFirst(offset + 1)
     logBaseIndex = snapshot.lastIncludedIndex
   }
@@ -250,6 +269,7 @@ package struct Instance: Sendable {
     }
     log = [LogEntry(term: snapshot.lastIncludedTerm, membership: configuration)] + suffix
     logBaseIndex = snapshot.lastIncludedIndex
+    compactedMembershipIndex = snapshot.lastIncludedIndex
     self.snapshot = snapshot
     commitIndex = snapshot.lastIncludedIndex
     lastApplied = commitIndex
@@ -282,6 +302,12 @@ package struct Instance: Sendable {
     return receiveAppendEntriesReply(
       peer, boundary,
       .init(term: reply.term, success: reply.installed, rpcId: reply.rpcId, compactedPrefix: nil))
+  }
+
+  package func hasReadQuorum(after rpcID: UInt64) -> Bool {
+    var confirmed: Set<PeerId> = [id]
+    for (peer, acknowledged) in acknowledgedRPC where acknowledged > rpcID { confirmed.insert(peer) }
+    return role == .leader && membership.hasQuorum(confirmed)
   }
 
   package mutating func proposeReadBarrier() -> [TimerDirective] {
@@ -577,6 +603,7 @@ package struct Instance: Sendable {
     if reply.success {
       let acknowledged = sent.replicatedThrough
       guard acknowledged <= lastLogIndex else { return actions }
+      acknowledgedRPC[peer] = max(acknowledgedRPC[peer] ?? 0, sent.rpcId)
       if matchIndex[peer] == nil || acknowledged > matchIndex[peer, default: 0] {
         matchIndex[peer] = acknowledged
         nextIndex[peer] = acknowledged + 1
@@ -628,6 +655,7 @@ package struct Instance: Sendable {
     matchIndex = [:]
     leadershipElapsed = .zero
     lastReplicationResponse = [:]
+    acknowledgedRPC = [:]
   }
 
   // Ongaro's dissertation §6.2 calls for stepping down after an election timeout without quorum contact.
@@ -684,7 +712,7 @@ package struct Instance: Sendable {
       }
   }
 
-  private func makeAppendEntries(for peer: PeerId) -> AppendEntries.Args {
+  package func makeAppendEntries(for peer: PeerId) -> AppendEntries.Args {
     let next = nextIndex[peer, default: lastLogIndex + 1]
     let prevIndex = max(logBaseIndex + 1, next) - 1
     let prevTerm = term(at: prevIndex)!
@@ -715,7 +743,7 @@ package struct Instance: Sendable {
   }
 
   private mutating func appendFinalMembershipIfCommitted() {
-    guard membershipIndex <= commitIndex, let finalized = membership.finalized else { return }
+    guard membershipIndex <= commitIndex, let finalized = membership.finalLogConfiguration else { return }
     log.append(LogEntry(term: currentTerm, membership: finalized))
   }
 

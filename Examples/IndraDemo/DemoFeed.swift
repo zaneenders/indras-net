@@ -91,7 +91,7 @@ actor DemoFeed {
     var entries: [RaftLogRecord] = []
     var floor = through
     repeat {
-      let query = RaftInspection(peer: status.node, group: status.group, query: .log(before: cursor))
+      let query = RaftInspection(peer: status.node, group: status.store, query: .log(before: cursor))
       guard case .log(let page) = try await RaftClient.inspect(query, socket: socket) else {
         throw IndraError("Expected a Raft log page")
       }
@@ -140,7 +140,7 @@ actor DemoFeed {
       case .enqueue: summary = "enqueue"
       case .claim(let worker, let attempt):
         let workerName = names[worker] ?? String(worker.uuidString.prefix(8))
-        if entry.result == "claimed", let attempt { owners[id, default: [:]][attempt] = workerName }
+        if entry.result == "claimed" { owners[id, default: [:]][attempt] = workerName }
         summary = "\(workerName)  ·  " + (entry.result == "claimed" ? "claimed job" : "claim request")
       case .renew(let token):
         summary =

@@ -17,7 +17,7 @@ import TCPActorSystem
 enum MonitorReading: Sendable {
   case snapshot(
     MonitorSnapshot, services: [DiscoveredService]?, raft: [ServiceReport<RaftStatus>]?,
-    receivedAt: ContinuousClock.Instant)
+    configuredStore: RaftStoreIdentity?, receivedAt: ContinuousClock.Instant)
   case failure(String)
 }
 
@@ -26,11 +26,14 @@ private func poll(socket: String, readings: ScreenSource<MonitorReading>) async 
     let reading: MonitorReading
     do {
       async let services = discoveredServices(socket: socket)
+      async let configuredStore = try? RaftClient.configuredStore(socket: socket)
       async let raft = raftReports(socket: socket)
       guard case .monitor(let snapshot) = try await NodeControl.request(.monitor, socket: socket, timeout: .seconds(3))
       else { throw IndraError("Expected a monitor snapshot. Check that the daemon supports monitor.") }
       let receivedAt = ContinuousClock.now
-      reading = .snapshot(snapshot, services: await services, raft: await raft, receivedAt: receivedAt)
+      reading = .snapshot(
+        snapshot, services: await services, raft: await raft, configuredStore: await configuredStore,
+        receivedAt: receivedAt)
     } catch {
       guard !Task.isCancelled else { return }
       reading = .failure(String(describing: error))
@@ -71,7 +74,12 @@ struct MonitorModel: Sendable {
     guard let node = status?.node.id, let services else { return false }
     return !services.contains { $0.node.id == node && $0.registration.key == RaftStatus.serviceName }
   }
-  private var raftGroupID: String?
+  private var raftGroupID: RaftStoreIdentity?
+  private var configuredStore: RaftStoreIdentity?
+  var canWriteRaftGroup: Bool {
+    guard let configuredStore else { return false }
+    return raftGroup?.id == configuredStore
+  }
   private var raftReplicaID: String?
   private var lastSwimSelection: UUID?
   private(set) var raftGroups: [MonitorRaftGroup]?
@@ -82,7 +90,8 @@ struct MonitorModel: Sendable {
   mutating func apply(_ reading: MonitorReading) {
     switch reading {
     case .failure(let message): error = message
-    case .snapshot(let next, let services, let raft, let receivedAt):
+    case .snapshot(let next, let services, let raft, let configuredStore, let receivedAt):
+      self.configuredStore = configuredStore
       let previousProcess = selectedProcess
       self.services = services
       self.raft = raft
@@ -160,7 +169,7 @@ struct MonitorModel: Sendable {
     if lastSwimSelection != selectedProcess || (raftGroupID == nil && raftReplicaID == nil),
       case .responded(let status) = selectedRaftReport
     {
-      raftGroupID = status.group
+      raftGroupID = status.store
       raftReplicaID = status.node
     }
     lastSwimSelection = selectedProcess
@@ -271,7 +280,7 @@ struct MonitorModel: Sendable {
       case .character("s") where model.tab == .raft, .character("S") where model.tab == .raft:
         openRaftInspection(.snapshot)
       case .character("w"), .character("W"):
-        guard model.tab == .raft, let group = model.raftGroup,
+        guard model.tab == .raft, model.canWriteRaftGroup, let group = model.raftGroup,
           let write = try? MonitorRaftWrite(group: group.id, name: group.name)
         else { return .none }
         raftOverlay = .write(write)

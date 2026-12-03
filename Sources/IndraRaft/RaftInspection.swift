@@ -3,7 +3,7 @@ import IndraRuntime
 import RaftCore
 
 package struct RaftInspection: Codable, Sendable, Equatable {
-  package static let commandName = "indra.raft.inspect.v2"
+  package static let commandName = "indra.raft.inspect.v3"
 
   package enum Query: Codable, Sendable, Equatable {
     case log(before: UInt64?)
@@ -11,10 +11,10 @@ package struct RaftInspection: Codable, Sendable, Equatable {
   }
 
   package let peer: String
-  package let group: String
+  package let group: RaftStoreIdentity
   package let query: Query
 
-  package init(peer: String, group: String, query: Query) {
+  package init(peer: String, group: RaftStoreIdentity, query: Query) {
     self.peer = peer
     self.group = group
     self.query = query
@@ -38,7 +38,7 @@ package struct RaftLogPage: Codable, Sendable, Equatable {
 package struct RaftLogRecord: Codable, Sendable, Equatable {
   package enum JobAction: Codable, Sendable, Equatable {
     case enqueue
-    case claim(worker: UUID, attempt: UInt64?)
+    case claim(worker: UUID, attempt: UInt64)
     case renew(token: UInt64)
     case finish(token: UInt64, outcome: String)
     case expire(token: UInt64)
@@ -85,6 +85,12 @@ package struct RaftSnapshotValue: Codable, Sendable, Equatable {
 }
 
 package enum RaftClient {
+  package static func configuredStore(socket: String) async throws -> RaftStoreIdentity {
+    try await NodeControl.command(
+      RaftStoreIdentity.commandName, input: RaftStoreIdentity.Query.configured, returning: RaftStoreIdentity.self,
+      socket: socket, timeout: .seconds(1))
+  }
+
   package static func changeMembership(_ change: MembershipChange, requestID: UUID, socket: String) async throws
     -> UInt64
   {
@@ -92,10 +98,7 @@ package enum RaftClient {
       RaftForward.commandName,
       input: RaftForward(peer: nil, group: nil, request: .changeMembership(change, requestID: requestID)),
       returning: RaftReply.self, socket: socket, timeout: NodeControl.commandTimeout)
-    guard case .applied(let result) = reply, result.requestID == requestID else {
-      throw IndraError("Unexpected daemon response")
-    }
-    return result.index
+    return try reply.writeResult(for: requestID).index
   }
 
   package static func inspect(_ request: RaftInspection, socket: String) async throws -> RaftInspectionReply {
@@ -105,16 +108,13 @@ package enum RaftClient {
   }
 
   package static func put(
-    key: String, value: RaftValue, group: String, requestID: UUID, socket: String
+    key: String, value: RaftValue, group: RaftStoreIdentity, requestID: UUID, socket: String
   ) async throws -> UInt64 {
     let reply = try await NodeControl.command(
       RaftForward.commandName,
       input: RaftForward(peer: nil, group: group, request: .put(key: key, value: value, requestID: requestID)),
       returning: RaftReply.self, socket: socket, timeout: .seconds(10))
-    guard case .applied(let result) = reply, result.requestID == requestID else {
-      throw IndraError("Unexpected daemon response")
-    }
-    return result.index
+    return try reply.writeResult(for: requestID).index
   }
 }
 

@@ -1,6 +1,7 @@
 # Repository rules
 
-- Until the `0.1.0` release, breaking changes are encouraged and backward compatibility is optional.
+- Until the `0.1.0` release, breaking changes are encouraged. Add backward
+  compatibility, including legacy readers and data migrations, only when explicitly requested.
 - Write all scripts in Swift and use the `.swift` file extension.
 - No default arguments in repository code, including tests. Keep every argument
   explicit at call sites; do not hide defaults behind overloads or wrappers.

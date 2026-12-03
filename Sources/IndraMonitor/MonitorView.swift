@@ -90,7 +90,8 @@ struct MonitorView: Block {
   private var raftControls: String {
     guard model.raftGroup != nil else { return "Q quit" }
     let group = (model.raftGroups?.count ?? 0) > 1 ? "←→ group  " : ""
-    return "↑↓ replica  \(group)l log  S snapshot  W write  Q quit"
+    let write = model.canWriteRaftGroup ? "W write  " : ""
+    return "↑↓ replica  \(group)l log  S snapshot  \(write)Q quit"
   }
   private var activityHeight: Int { size.rows >= 32 ? 10 : 6 }
   // These capacities bound list construction to the space left by the fixed sections.

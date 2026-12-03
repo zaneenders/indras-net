@@ -1,27 +1,29 @@
 import Crypto
 import Foundation
 import NIOCore
+import OrderedCollections
 import RaftCore
 import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
-  // Values and receipts come first for inspection. V2 appends job rows before the footer.
+  // The header is followed by retired voters, values, receipts, job rows, and the footer.
+  private static let formatVersion = 3
   private static let bufferBytes = 64 * 1024
   private static let footerBytes: Int64 = 16
   static let namePrefix = "raft-snapshot-"
 
-  struct Boundary: Codable, Equatable, Sendable {
-    private let version: Int
+  private struct Header: Codable {
+    let version: Int
     let index: LogIndex
     let term: Term
     let membership: ClusterMembership
+    let retiredVoterCount: Int
+  }
 
-    init(index: LogIndex, term: Term, membership: ClusterMembership) {
-      self.version = 2
-      self.index = index
-      self.term = term
-      self.membership = membership
-    }
+  struct Boundary: Equatable, Sendable {
+    let index: LogIndex
+    let term: Term
+    let membership: ClusterMembership
 
     // RaftCore tracks the boundary. Values and receipts live in the snapshot file.
     var consensusSnapshot: RaftSnapshot {
@@ -29,13 +31,6 @@ struct RaftSnapshotFile: Sendable {
         lastIncludedIndex: index, lastIncludedTerm: term, applicationState: Data(), requests: [],
         membership: membership)
     }
-
-    func validate() throws {
-      guard (1...2).contains(version) else { throw RaftServiceError.invalidState }
-      try consensusSnapshot.validate()
-    }
-
-    var supportsJobRows: Bool { version >= 2 }
   }
 
   struct Image: Codable, Equatable, Sendable {
@@ -71,8 +66,8 @@ struct RaftSnapshotFile: Sendable {
       values <= UInt64(end / 5), receipts <= UInt64(end / 5) - values
     else { throw RaftServiceError.invalidState }
     var reader = Reader(file: file, offset: 0, end: end)
-    let boundary = try await reader.read(Boundary.self)
-    try boundary.validate()
+    let boundary = try await reader.readBoundary()
+    try boundary.consensusSnapshot.validate()
     return Self(
       image: image, boundary: boundary, valueCount: valueCount, receiptCount: receiptCount,
       entriesOffset: reader.offset)
@@ -92,7 +87,7 @@ struct RaftSnapshotFile: Sendable {
 
   func readEntries(from file: ReadFileHandle) async throws -> Reader {
     var reader = Reader(file: file, offset: 0, end: entriesEnd)
-    guard try await reader.read(Boundary.self) == boundary else { throw RaftServiceError.invalidState }
+    guard try await reader.readBoundary() == boundary else { throw RaftServiceError.invalidState }
     return reader
   }
 
@@ -156,6 +151,19 @@ struct RaftSnapshotFile: Sendable {
       encoder.outputFormatting = [.sortedKeys]
     }
 
+    mutating func writeBoundary(_ boundary: Boundary) async throws {
+      try await writeHeader(boundary)
+      for peer in boundary.membership.retiredVoters { try await write(peer) }
+    }
+
+    mutating func writeHeader(_ boundary: Boundary) async throws {
+      try await write(
+        Header(
+          version: formatVersion, index: boundary.index, term: boundary.term,
+          membership: boundary.membership.snapshotConfiguration,
+          retiredVoterCount: boundary.membership.retiredVoters.count))
+    }
+
     mutating func write(_ record: some Encodable) async throws {
       let bytes = try encoder.encode(record)
       guard !bytes.isEmpty, bytes.count <= bufferBytes else { throw RaftServiceError.invalidState }
@@ -194,6 +202,23 @@ struct RaftSnapshotFile: Sendable {
     }
 
     var isAtEnd: Bool { offset == end }
+
+    mutating func readBoundary() async throws -> Boundary {
+      let header = try await read(Header.self)
+      let count = header.retiredVoterCount
+      guard header.version == formatVersion, count >= 0, Int64(count) <= (end - offset) / 5 else {
+        throw RaftServiceError.invalidState
+      }
+      var retired: OrderedSet<PeerId> = []
+      for _ in 0..<count {
+        let peer = try await read(String.self)
+        guard retired.last.map({ $0 < peer }) ?? true else { throw RaftServiceError.invalidState }
+        retired.append(peer)
+      }
+      guard header.membership.retiredVoters.isSubset(of: retired) else { throw RaftServiceError.invalidState }
+      let membership = header.membership.includingRetirements(retired)
+      return Boundary(index: header.index, term: header.term, membership: membership)
+    }
 
     mutating func read<T: Decodable>(_ type: T.Type) async throws -> T {
       let bytes = try await frame()
