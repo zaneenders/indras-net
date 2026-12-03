@@ -246,9 +246,11 @@ struct MonitorView: Block {
 
   private func serviceLines(_ registrations: [ServiceRegistration]?, capacity: Int) -> [MonitorLine] {
     guard let registrations, !registrations.isEmpty else {
-      return [MonitorLine(
-        text: registrations == nil ? "Service listing unavailable" : "No services discovered for this node",
-        style: MonitorPalette.muted)]
+      return [
+        MonitorLine(
+          text: registrations == nil ? "Service listing unavailable" : "No services discovered for this node",
+          style: MonitorPalette.muted)
+      ]
     }
     let selected = min(model.selectedServiceIndex, registrations.count - 1)
     let showActor = model.showDetails && capacity >= 3
@@ -266,7 +268,8 @@ struct MonitorView: Block {
         style: highlighted ? MonitorPalette.selected : MonitorPalette.normal)
     }
     if showActor {
-      rows.append(MonitorLine(text: "Actor  \(registrations[selected].address.id.uuidString)", style: MonitorPalette.muted))
+      rows.append(
+        MonitorLine(text: "Actor  \(registrations[selected].address.id.uuidString)", style: MonitorPalette.muted))
     }
     return rows
   }
@@ -280,38 +283,46 @@ struct MonitorView: Block {
         .frame(width: .fill, height: .fixed(6), alignment: .topLeading)
     } else {
       MonitorPanel(title: "RAFT") {
-        lines([MonitorLine(
-          text: model.snapshot == nil ? "Waiting for daemon…" :
-            model.raftGroups == nil ? "Raft status unavailable" : "No Raft replicas responding",
-          style: MonitorPalette.muted)])
+        lines([
+          MonitorLine(
+            text: model.snapshot == nil
+              ? "Waiting for daemon…"
+              : model.raftGroups == nil ? "Raft status unavailable" : "No Raft replicas responding",
+            style: MonitorPalette.muted)
+        ])
       }.frame(width: .fill, height: .fill, alignment: .topLeading)
     }
   }
 
   private func raftSummary(_ group: MonitorRaftGroup) -> some Block {
     let response = group.responding
-    let leader = group.conflictingLeaders ? "Conflicting leaders" :
-      group.leader.map { "Leader \($0)" } ?? "No leader observed"
+    let leader =
+      group.conflictingLeaders ? "Conflicting leaders" : group.leader.map { "Leader \($0)" } ?? "No leader observed"
     var summary = [
-      MonitorLine(text: "\(leader) / term \(group.term) / commit \(group.commit)",
-                  style: group.leader == nil ? MonitorPalette.warning : MonitorPalette.good)
+      MonitorLine(
+        text: "\(leader) / term \(group.term) / commit \(group.commit)",
+        style: group.leader == nil ? MonitorPalette.warning : MonitorPalette.good)
     ]
     if let configuration = group.configuration {
       let voterCount = configuration.voters.filter { response.contains($0) }.count
       let learnerCount = configuration.readers.filter { response.contains($0) }.count
-      summary.append(MonitorLine(
-        text: "Reporting   voters \(voterCount)/\(configuration.voters.count)   learners \(learnerCount)/\(configuration.readers.count)",
-        style: MonitorPalette.normal))
+      summary.append(
+        MonitorLine(
+          text:
+            "Reporting   voters \(voterCount)/\(configuration.voters.count)   learners \(learnerCount)/\(configuration.readers.count)",
+          style: MonitorPalette.normal))
       if let previous = configuration.previousVoters {
         let previousCount = previous.filter { response.contains($0) }.count
-        summary.append(MonitorLine(
-          text: "Joint config   previous voters \(previousCount)/\(previous.count) reporting",
-          style: MonitorPalette.warning))
+        summary.append(
+          MonitorLine(
+            text: "Joint config   previous voters \(previousCount)/\(previous.count) reporting",
+            style: MonitorPalette.warning))
       }
     } else {
-      summary.append(MonitorLine(
-        text: "\(group.voters) voters / \(group.learners) learners / \(response.count) reporting",
-        style: MonitorPalette.normal))
+      summary.append(
+        MonitorLine(
+          text: "\(group.voters) voters / \(group.learners) learners / \(response.count) reporting",
+          style: MonitorPalette.normal))
     }
     return MonitorPanel(title: "RAFT / \(group.name)") { lines(summary) }
   }
@@ -324,8 +335,10 @@ struct MonitorView: Block {
     let rows = group.replicas.indices.dropFirst(first).prefix(capacity).map { index in
       let peer = group.replicas[index]
       let status = peer.status
-      let style = index == selected ? MonitorPalette.selected :
-        status == nil ? MonitorPalette.muted : status?.role == "leader" ? MonitorPalette.good : MonitorPalette.normal
+      let style =
+        index == selected
+        ? MonitorPalette.selected
+        : status == nil ? MonitorPalette.muted : status?.role == "leader" ? MonitorPalette.good : MonitorPalette.normal
       return MonitorRaftColumns(
         marker: index == selected ? "›" : " ", name: peer.name, role: peer.role,
         term: indexLabel(status?.term, digits: 5), commit: indexLabel(status?.commitIndex, digits: 7),
@@ -345,18 +358,24 @@ struct MonitorView: Block {
   }
 
   private func raftDetail(_ replica: MonitorRaftGroup.Replica, in group: MonitorRaftGroup) -> some Block {
-    var content = [MonitorLine(
-      text: [replica.membership?.rawValue, replica.status?.role ?? replica.role].compactMap { $0 }
-        .joined(separator: " / "),
-      style: replica.status == nil ? MonitorPalette.warning : MonitorPalette.normal)]
+    var content = [
+      MonitorLine(
+        text: [replica.membership?.rawValue, replica.status?.role ?? replica.role].compactMap { $0 }
+          .joined(separator: " / "),
+        style: replica.status == nil ? MonitorPalette.warning : MonitorPalette.normal)
+    ]
     if let status = replica.status {
       let lag = group.commit - min(group.commit, status.appliedIndex)
-      content.append(MonitorLine(
-        text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
-      content.append(MonitorLine(
-        text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)", style: MonitorPalette.normal))
+      content.append(
+        MonitorLine(
+          text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
+      content.append(
+        MonitorLine(
+          text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)",
+          style: MonitorPalette.normal))
       if let bar = replica.progress(to: group.commit, width: size.columns >= 100 ? 24 : 10) {
-        content.append(MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
+        content.append(
+          MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
       }
     }
     return MonitorPanel(title: replica.name) { lines(content) }
@@ -372,21 +391,28 @@ struct MonitorView: Block {
     } else {
       switch inspection.reply {
       case .log(let page):
-        add("Last \(page.lastIndex) / commit \(page.commitIndex) / applied \(page.appliedIndex)", style: MonitorPalette.normal)
+        add(
+          "Last \(page.lastIndex) / commit \(page.commitIndex) / applied \(page.appliedIndex)",
+          style: MonitorPalette.normal)
         if page.compactedThrough > 0 {
           add("Compacted through \(page.compactedThrough) · open S snapshot", style: MonitorPalette.muted)
         }
         if page.entries.isEmpty { add("No retained log entries on this page.", style: MonitorPalette.muted) }
       case .snapshot(let page?):
-        add("Index \(page.index) / term \(page.term) / \(page.receiptCount) write receipts", style: MonitorPalette.normal)
+        add(
+          "Index \(page.index) / term \(page.term) / \(page.receiptCount) write receipts", style: MonitorPalette.normal)
         if let configuration = page.configuration {
           let joint = configuration.previousVoters.map { " / \($0.count) previous voters" } ?? ""
-          add("\(configuration.voters.count) voters / \(configuration.readers.count) learners\(joint)", style: MonitorPalette.muted)
+          add(
+            "\(configuration.voters.count) voters / \(configuration.readers.count) learners\(joint)",
+            style: MonitorPalette.muted)
         }
         if page.values.isEmpty {
           add("No keys in the snapshot.", style: MonitorPalette.muted)
         } else {
-          add("Keys \(page.offset + 1)–\(page.offset + page.values.count) of \(page.valueCount)", style: MonitorPalette.muted)
+          add(
+            "Keys \(page.offset + 1)–\(page.offset + page.values.count) of \(page.valueCount)",
+            style: MonitorPalette.muted)
         }
       case .snapshot(nil):
         add("No snapshot saved on this replica yet.", style: MonitorPalette.muted)
@@ -406,9 +432,10 @@ struct MonitorView: Block {
       Column(gap: 0, alignment: .topLeading) {
         InputBox(
           write.key.input, focused: write.focus == .key && write.commandLine == nil && write.pending == nil,
-          placeholder: "Type the key for this value", style: MonitorPalette.normal)
-          .frame(width: .fill, height: .fixed(1), alignment: .topLeading)
-          .border(" Raft key ", style: write.focus == .key ? MonitorPalette.accent : MonitorPalette.border)
+          placeholder: "Type the key for this value", style: MonitorPalette.normal
+        )
+        .frame(width: .fill, height: .fixed(1), alignment: .topLeading)
+        .border(" Raft key ", style: write.focus == .key ? MonitorPalette.accent : MonitorPalette.border)
         Row(gap: 1, alignment: .topLeading) {
           Text(" Value type", style: write.focus == .format ? MonitorPalette.accent : MonitorPalette.muted)
           writeFormat(.dictionary, form: write)
@@ -420,14 +447,18 @@ struct MonitorView: Block {
         let border = write.focus == .value ? MonitorPalette.accent : MonitorPalette.border
         if write.format == .dictionary {
           Canvas(write.dictionary)
-            .frame(width: .fill, height: .fixed(min(size.rows - 15, write.dictionary.preferredHeight)), alignment: .topLeading)
+            .frame(
+              width: .fill, height: .fixed(min(size.rows - 15, write.dictionary.preferredHeight)),
+              alignment: .topLeading
+            )
             .border(" Dictionary value ", style: border)
         } else {
           InputBox(
             write.value.input, focused: write.focus == .value && write.commandLine == nil && write.pending == nil,
-            placeholder: "Type the text value", style: MonitorPalette.normal)
-            .frame(width: .fill, height: .fixed(1), alignment: .topLeading)
-            .border(" Text value ", style: border)
+            placeholder: "Type the text value", style: MonitorPalette.normal
+          )
+          .frame(width: .fill, height: .fixed(1), alignment: .topLeading)
+          .border(" Text value ", style: border)
         }
         if let command = write.commandLine {
           Row(gap: 0, alignment: .topLeading) {

@@ -1,17 +1,17 @@
-public import NIOCore
+package import NIOCore
 
 /// Encodes a 12-byte header followed by the payload's readable bytes.
 /// All header fields are unsigned 32-bit integers in network (big-endian) order:
 /// payload length, target, opcode. The length excludes the header.
-public struct FrameEncoder: MessageToByteEncoder, Sendable {
-  public typealias OutboundIn = Frame
+package struct FrameEncoder: MessageToByteEncoder, Sendable {
+  package typealias OutboundIn = Frame
   private let maximumPayloadBytes: UInt32
 
-  public init(maximumPayloadBytes: UInt32) {
+  package init(maximumPayloadBytes: UInt32) {
     self.maximumPayloadBytes = maximumPayloadBytes
   }
 
-  public func encode(data: Frame, out: inout ByteBuffer) throws {
+  package func encode(data: Frame, out: inout ByteBuffer) throws {
     guard let count = UInt32(exactly: data.payload.readableBytes), count <= maximumPayloadBytes else {
       throw FrameError.payloadLengthOverflow
     }
@@ -23,19 +23,19 @@ public struct FrameEncoder: MessageToByteEncoder, Sendable {
 }
 
 /// Reassembles frames independently of socket read boundaries.
-public struct FrameDecoder: ByteToMessageDecoder, Sendable {
-  public typealias InboundOut = Frame
+package struct FrameDecoder: ByteToMessageDecoder, Sendable {
+  package typealias InboundOut = Frame
 
   /// An application can narrow the receive limit for the rest of the socket when a target first appears.
   private let connectionLimits: [UInt32: UInt32]
   private var maximum: UInt32
 
-  public init(maximumPayloadBytes: UInt32, connectionLimits: [UInt32: UInt32]) {
+  package init(maximumPayloadBytes: UInt32, connectionLimits: [UInt32: UInt32]) {
     self.maximum = maximumPayloadBytes
     self.connectionLimits = connectionLimits
   }
 
-  public mutating func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
+  package mutating func decode(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws -> DecodingState {
     guard let count = buffer.getInteger(at: buffer.readerIndex, endianness: .big, as: UInt32.self) else {
       return .needMoreData
     }
@@ -59,7 +59,7 @@ public struct FrameDecoder: ByteToMessageDecoder, Sendable {
     return .continue
   }
 
-  public mutating func decodeLast(
+  package mutating func decodeLast(
     context: ChannelHandlerContext, buffer: inout ByteBuffer, seenEOF: Bool
   ) throws -> DecodingState {
     let state = try decode(context: context, buffer: &buffer)

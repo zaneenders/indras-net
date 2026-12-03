@@ -1,0 +1,429 @@
+import Foundation
+import IndraNode
+import Synchronization
+import TCPActorSystem
+import Testing
+import _NIOFileSystem
+
+@testable import IndraRaft
+
+struct DurableJobRuntimeTests {
+  private enum Echo: JobDefinition {
+    typealias Input = String
+    typealias Output = String
+    static let name = "echo"
+    static let version: UInt32 = 1
+  }
+
+  private enum EchoV2: JobDefinition {
+    typealias Input = String
+    typealias Output = String
+    static let name = "echo"
+    static let version: UInt32 = 2
+  }
+
+  // Models a foreign async call that returns only when its own completion callback fires.
+  private actor HandlerGate {
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    var isWaiting: Bool { waiter != nil }
+
+    func wait() async {
+      guard !released else { return }
+      await withCheckedContinuation { waiter = $0 }
+    }
+
+    func release() {
+      released = true
+      waiter?.resume()
+      waiter = nil
+    }
+  }
+
+  private func observed(within duration: Duration, _ condition: () async throws -> Bool) async throws -> Bool {
+    let deadline = ContinuousClock.now + duration
+    while try await !condition() {
+      if ContinuousClock.now >= deadline { return false }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    return true
+  }
+
+  private var options: JobOptions {
+    JobOptions(queue: "work", notBefore: .now, maximumAttempts: 2, initialRetryDelay: .zero, maximumRetryDelay: .zero)
+  }
+
+  private func submit<Job: JobDefinition>(
+    _ id: JobID<Job>, input: Job.Input, options: JobOptions, requestID: UUID, to state: any StateClient
+  ) async throws {
+    var batch = StateBatch()
+    try batch.enqueue(id, input: input, options: options)
+    try await state.commit(batch, requestID: requestID)
+  }
+
+  private func pinnedTransport(for context: ServiceContext) throws -> RaftTransport {
+    let transport = RaftTransport(
+      receptionist: context.receptionist, system: context.actorSystem, cluster: context.cluster,
+      storeID: context.storeID.uuidString)
+    try transport.pin(
+      RaftIdentity(
+        cluster: context.cluster, storeID: context.storeID.uuidString, bootstrapNode: context.nodeID.uuidString))
+    return transport
+  }
+
+  @Test func aForwardingDeadlinePreservesTheLastAttemptWhenTheLeaderReturns() async throws {
+    try await withNode { _, context in
+      let transport = try pinnedTransport(for: context)
+      let jobs = try await context.jobs
+      let job = JobID<Echo>(UUID())
+      let options = JobOptions(
+        queue: "work", notBefore: .now, maximumAttempts: 1, initialRetryDelay: .zero, maximumRetryDelay: .zero)
+      try await submit(job, input: "ready", options: options, requestID: UUID(), to: context.state)
+      let capability = JobCapability(queue: options.queue, name: Echo.name, version: Echo.version)
+      let prepare = RaftForward(
+        peer: nil, group: transport.storeID, request: .prepareClaim(capability, workerID: UUID()))
+      guard case .candidate(let claim?) = try await transport.forward(prepare, until: nil) else {
+        Issue.record("Expected the leader to prepare the first attempt")
+        return
+      }
+      let service = try #require(try await context.receptionist.lookup(RaftService.key).first)
+      await context.receptionist.unregister(service, from: RaftService.key)
+      let deadline = ContinuousClock.now + .milliseconds(150)
+      let restore = Task {
+        try await Task.sleep(until: deadline + .milliseconds(150))
+        try await context.receptionist.register(service, with: RaftService.key)
+      }
+      defer { restore.cancel() }
+      let submit = RaftForward(peer: nil, group: transport.storeID, request: .jobMutation(claim, requestID: UUID()))
+      await #expect(throws: RaftServiceError.noLeader) { try await transport.forward(submit, until: deadline) }
+      try await restore.value
+      guard case .queued(_, attempts: 0) = try await jobs.status(job) else {
+        Issue.record("Forwarding consumed the job's only attempt after the worker deadline")
+        return
+      }
+      try await jobs.register(Echo.self, queue: options.queue, maxConcurrent: 1) { text, _ in text }
+      try #require(
+        try await observed(within: .seconds(3)) {
+          if case .succeeded("ready", attempts: 1) = try await jobs.status(job) { return true }
+          return false
+        })
+    }
+  }
+
+  @Test func workerDeadlineBoundsAnInFlightClaimPoll() async throws {
+    try await withNode { _, context in
+      let transport = try pinnedTransport(for: context)
+      let capability = JobCapability(queue: "empty", name: Echo.name, version: Echo.version)
+      let prepare = RaftForward(
+        peer: nil, group: transport.storeID, request: .prepareClaim(capability, workerID: UUID()))
+      let deadline = ContinuousClock.now + .milliseconds(100)
+      await #expect(throws: RaftServiceError.noLeader) {
+        // An empty queue can wake early when the scheduler starts.
+        repeat {
+          guard case .candidate(nil) = try await transport.forward(prepare, until: deadline) else { return }
+        } while ContinuousClock.now < deadline
+      }
+      #expect(ContinuousClock.now < deadline + .milliseconds(700))
+    }
+  }
+
+  @Test func slowerClockSamplePreservesTheLastConfirmedLease() {
+    let start = ContinuousClock.now
+    let previous = start + .seconds(15)
+    let attemptDeadline = start + .seconds(16)
+    var confirmed = previous
+    // The request started at 5s. The leader sampled its clock at 6.25s and extended the store lease to 16s.
+    let estimate = (start + .seconds(5)) + .milliseconds(9_750)
+    let accepted = StoreClient.confirmRenewal(
+      deadline: &confirmed, estimate: estimate, attemptDeadline: attemptDeadline,
+      acknowledgedAt: start + .milliseconds(6_500))
+    #expect(accepted)
+    #expect(confirmed == previous)
+  }
+
+  @Test func renewalHonorsTheAttemptLimitAndCannotReviveAnExpiredLease() {
+    let start = ContinuousClock.now
+    let previous = start + .seconds(15)
+    let attemptDeadline = start + .seconds(16)
+    let estimate = start + .seconds(18)
+    var expired = previous
+    let late = StoreClient.confirmRenewal(
+      deadline: &expired, estimate: estimate, attemptDeadline: attemptDeadline, acknowledgedAt: previous)
+    #expect(!late)
+    #expect(expired == previous)
+    var active = previous
+    let timely = StoreClient.confirmRenewal(
+      deadline: &active, estimate: estimate, attemptDeadline: attemptDeadline, acknowledgedAt: start + .seconds(10))
+    #expect(timely)
+    #expect(active == attemptDeadline)
+  }
+
+  @Test func shutdownCompletesWhileAHandlerIgnoresCancellation() async throws {
+    try await withNode { runtime, context in
+      let gate = HandlerGate()
+      defer { await gate.release() }
+      let jobs = try await context.jobs
+      let cancelled = Mutex(false)
+      try await jobs.register(Echo.self, queue: "work", maxConcurrent: 1) { text, _ in
+        await withTaskCancellationHandler {
+          await gate.wait()
+        } onCancel: {
+          cancelled.withLock { $0 = true }
+        }
+        return text
+      }
+      try await submit(JobID<Echo>(UUID()), input: "blocked", options: options, requestID: UUID(), to: context.state)
+      try #require(try await observed(within: .seconds(3)) { await gate.isWaiting })
+      let stopped = Mutex(false)
+      let shutdown = Task {
+        await runtime.shutdown()
+        stopped.withLock { $0 = true }
+      }
+      #expect(try await observed(within: .seconds(3)) { stopped.withLock { $0 } })
+      #expect(try await observed(within: .seconds(3)) { cancelled.withLock { $0 } })
+      #expect(await gate.isWaiting)
+      await gate.release()
+      await shutdown.value
+    }
+  }
+
+  @Test func lostLeaseFencesTheHandlerWithoutOversubscribingItsSlot() async throws {
+    try await withNode { _, context in
+      let gate = HandlerGate()
+      defer { await gate.release() }
+      let jobs = try await context.jobs
+      let cancelled = Mutex(false)
+      let first = JobID<Echo>(UUID())
+      let next = JobID<Echo>(UUID())
+      try await jobs.register(Echo.self, queue: "work", maxConcurrent: 1) { text, invocation in
+        if invocation.jobID == first.rawValue {
+          await withTaskCancellationHandler {
+            await gate.wait()
+          } onCancel: {
+            cancelled.withLock { $0 = true }
+          }
+        }
+        return text
+      }
+      let state = try await context.state
+      try await submit(first, input: "late", options: options, requestID: UUID(), to: state)
+      try #require(try await observed(within: .seconds(3)) { await gate.isWaiting })
+      try await submit(next, input: "next", options: options, requestID: UUID(), to: state)
+      let transport = try pinnedTransport(for: context)
+      func send(_ request: RaftRequest) async throws -> RaftReply {
+        try await transport.forward(
+          RaftForward(peer: nil, group: context.storeID.uuidString, request: request), until: nil)
+      }
+      guard case .job(let job?, _) = try await send(.jobStatus(first.rawValue)), case .running(let lease) = job.state
+      else {
+        Issue.record("Expected a running job")
+        return
+      }
+
+      let expiry = JobMutation.expire(
+        jobID: first.rawValue, token: lease.token, expectedRevision: lease.revision, observedAt: lease.expiresAt)
+      try #require(try await send(.jobMutation(expiry, requestID: UUID())) == .store(.accepted))
+      let takeover = JobMutation.claim(
+        jobID: first.rawValue, workerID: UUID(), expectedAttempts: job.attempts, observedAt: lease.expiresAt,
+        expiresAt: lease.expiresAt + 1_000, attemptDeadline: lease.expiresAt + 2_000)
+      guard case .store(.claimed(let replacement)) = try await send(.jobMutation(takeover, requestID: UUID())) else {
+        Issue.record("Expected another worker to acquire the expired job")
+        return
+      }
+      let finish = JobMutation.finish(
+        jobID: first.rawValue, token: replacement.token,
+        outcome: .succeeded(output: try JSONEncoder().encode("replacement")), observedAt: lease.expiresAt)
+      try #require(try await send(.jobMutation(finish, requestID: UUID())) == .store(.accepted))
+      try #require(try await observed(within: .seconds(10)) { cancelled.withLock { $0 } })
+      #expect(await gate.isWaiting)
+      #expect(
+        try await !observed(within: .milliseconds(200)) {
+          if case .queued(_, 0) = try await jobs.status(next) { return false }
+          return true
+        })
+      await gate.release()
+      try #require(
+        try await observed(within: .seconds(3)) {
+          if case .succeeded("next", attempts: 1) = try await jobs.status(next) { return true }
+          return false
+        })
+      guard case .succeeded("replacement", attempts: 2) = try await jobs.status(first) else {
+        Issue.record("The late result replaced the new attempt's output")
+        return
+      }
+    }
+  }
+
+  @Test(arguments: [false, true])
+  func isolatedHandlerIsCancelledAtLastConfirmedExpiry(afterRenewal: Bool) async throws {
+    try await withNode { _, context in
+      let jobs = try await context.jobs
+      let id = JobID<Echo>(UUID())
+      let cancelled = Mutex<ContinuousClock.Instant?>(nil)
+      let (gate, release) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      defer { release.finish() }
+      try await jobs.register(Echo.self, queue: "work", maxConcurrent: 1) { text, _ in
+        var wait = gate.makeAsyncIterator()
+        _ = await wait.next()
+        if Task.isCancelled { cancelled.withLock { $0 = .now } }
+        return text
+      }
+      try await submit(id, input: "isolated", options: options, requestID: UUID(), to: context.state)
+      var original: Date?
+      var latest: Date?
+      try #require(
+        try await observed(within: .seconds(10)) {
+          guard case .running(1, let expiry) = try await jobs.status(id) else { return false }
+          if original == nil { original = expiry }
+          latest = expiry
+          return !afterRenewal || original != expiry
+        })
+      // Remove the worker's route to the leader while the scheduler and handler are still running.
+      let service = try #require(try await context.receptionist.lookup(RaftService.key).first)
+      await context.receptionist.unregister(service, from: RaftService.key)
+      let expiry = try #require(latest)
+      let deadline = ContinuousClock.now + .seconds(expiry.timeIntervalSinceNow)
+      try #require(
+        try await observed(within: ContinuousClock.now.duration(to: deadline) + .seconds(2)) {
+          cancelled.withLock { $0 != nil }
+        })
+      let stopped = try #require(cancelled.withLock { $0 })
+      #expect(stopped >= deadline - .seconds(1))
+      #expect(stopped <= deadline + .seconds(2))
+    }
+  }
+
+  private func withNode(_ run: @Sendable (NodeRuntime, ServiceContext) async throws -> Void) async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let system = try await TCPActorSystem(
+        host: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0,
+        callTimeout: .seconds(4), connectTimeout: .seconds(1))
+      let configuration = NodeConfiguration(
+        version: 1, id: UUID(), name: "worker", cluster: "jobs", storeID: UUID(),
+        replicaHosting: .replica(directory: root.string, startup: .bootstrap), listenHost: "127.0.0.1",
+        advertisedHost: "127.0.0.1", port: 0, seeds: [], probeIntervalMilliseconds: 200, requestTimeoutMilliseconds: 500
+      )
+      let runtime = NodeRuntime(
+        configuration: configuration, configurationPath: root.appending("config").string, peerHistoryPath: nil,
+        system: system)
+      defer { await runtime.shutdown() }
+      let installed = Mutex<ServiceContext?>(nil)
+      try await runtime.start(services: [StoreService.install, { context in installed.withLock { $0 = context } }])
+      try await run(runtime, #require(installed.withLock { $0 }))
+    }
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func typedWorkerRunsCommittedJobsAndHonorsDefinitionAndConcurrency() async throws {
+    try await withNode { _, context in
+      let jobs = try await context.jobs
+      let state = try await context.state
+      let active = Mutex((current: 0, maximum: 0, earliest: Date.distantFuture))
+      let (release, gate) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      defer { gate.finish() }
+      try await jobs.register(Echo.self, queue: "work", maxConcurrent: 2) { text, context in
+        active.withLock {
+          $0.current += 1
+          $0.maximum = max($0.maximum, $0.current)
+          $0.earliest = min($0.earliest, .now)
+        }
+        defer { active.withLock { $0.current -= 1 } }
+        let concurrentDeadline = ContinuousClock.now + .seconds(5)
+        while active.withLock({ $0.maximum }) < 2 {
+          try #require(ContinuousClock.now < concurrentDeadline)
+          try await Task.sleep(for: .milliseconds(10))
+        }
+        if text == "exhaust" || context.attempt == 1 && text == "retry" { throw JobFailure.retryable(code: "busy") }
+        if text == "oversized" { return String(repeating: text, count: 1_024) }
+        if text == "renew" {
+          var iterator = release.makeAsyncIterator()
+          _ = await iterator.next()
+        }
+        return text.uppercased()
+      }
+      #expect(
+        await context.receptionist.services().contains { $0.registration.key == "indra.jobs.worker.work.echo.v1" })
+      let options = JobOptions(
+        queue: "work", notBefore: .now.addingTimeInterval(0.15), maximumAttempts: 2,
+        initialRetryDelay: .milliseconds(30), maximumRetryDelay: .milliseconds(90))
+      let first = JobID<Echo>(UUID())
+      let exhausted = JobID<Echo>(UUID())
+      let otherVersion = JobID<EchoV2>(UUID())
+      let texts = ["alpha", "beta", "gamma", "delta"]
+      let ids = texts.map { _ in JobID<Echo>(UUID()) }
+      var batch = StateBatch()
+      batch.require("inserted", equals: nil)
+      batch.put("inserted", value: "yes")
+      try batch.enqueue(first, input: "retry", options: options)
+      try batch.enqueue(exhausted, input: "exhaust", options: options)
+      try batch.enqueue(otherVersion, input: "unused", options: options)
+      let requestID = UUID()
+      try await state.commit(batch, requestID: requestID)
+      try await state.commit(batch, requestID: requestID)
+      #expect(try await state.value(for: "inserted") == "yes")
+      for (id, text) in zip(ids, texts) {
+        try await submit(id, input: text, options: options, requestID: UUID(), to: state)
+      }
+      let oversized = JobID<Echo>(UUID())
+      try await submit(oversized, input: "oversized", options: options, requestID: UUID(), to: state)
+
+      let deadline = ContinuousClock.now + .seconds(8)
+      for (id, expected) in zip(ids + [first], texts + ["retry"]) {
+        while true {
+          if case .succeeded(let output, let attempts) = try await jobs.status(id) {
+            #expect(output == expected.uppercased())
+            #expect(attempts == (expected == "retry" ? 2 : 1))
+            break
+          }
+          try #require(ContinuousClock.now < deadline)
+          try await Task.sleep(for: .milliseconds(25))
+        }
+      }
+      for (id, expected, count) in [(exhausted, "busy", UInt32(2)), (oversized, "result-too-large", 1)] {
+        while true {
+          if case .failed(let code, let attempts) = try await jobs.status(id) {
+            #expect(code == expected)
+            #expect(attempts == count)
+            break
+          }
+          try #require(ContinuousClock.now < deadline)
+          try await Task.sleep(for: .milliseconds(25))
+        }
+      }
+      guard case .queued(_, let attempts) = try await jobs.status(otherVersion) else {
+        Issue.record("A version 1 worker claimed a version 2 job")
+        return
+      }
+      #expect(attempts == 0)
+      #expect(active.withLock { $0.maximum } == 2)
+      #expect(active.withLock { $0.earliest } >= options.notBefore)
+
+      let longJob = JobID<Echo>(UUID())
+      try await submit(longJob, input: "renew", options: options, requestID: UUID(), to: state)
+      var firstExpiry: Date?
+      let renewalDeadline = ContinuousClock.now + .seconds(12)
+      while true {
+        if case .running(let attempt, let expires) = try await jobs.status(longJob) {
+          #expect(attempt == 1)
+          if let firstExpiry, expires > firstExpiry { break }
+          firstExpiry = expires
+        }
+        try #require(ContinuousClock.now < renewalDeadline)
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      gate.finish()
+      while true {
+        if case .succeeded(let output, let attempts) = try await jobs.status(longJob) {
+          #expect(output == "RENEW")
+          #expect(attempts == 1)
+          break
+        }
+        try #require(ContinuousClock.now < renewalDeadline)
+        try await Task.sleep(for: .milliseconds(25))
+      }
+    }
+  }
+}

@@ -6,8 +6,10 @@ import Testing
 struct MembershipTests {
   @Test(arguments: ["b", "c", "d"])
   func leaderInJointConsensusRequiresRecentResponsesFromBothQuorums(responding: PeerId) throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
-    let joint = ClusterMembership(voters: ["a", "c", "d"], oldVoters: initial.voters, readers: [], retiredVoters: [])
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [], operation: nil)
+    let joint = ClusterMembership(
+      voters: ["a", "c", "d"], oldVoters: initial.voters, readers: [], retiredVoters: [], operation: nil)
     let entry = LogEntry(term: 1, membership: joint)
     var leader = RaftFixture.follower(membership: initial, term: 1, entries: [entry], commitIndex: 0)
     _ = leader.onTimerTick()
@@ -30,8 +32,10 @@ struct MembershipTests {
 
   @Test(arguments: ["b", "d"])
   func jointElectionRequiresVotesFromBothConfigurations(firstVote: PeerId) throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])
-    let joint = ClusterMembership(voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [])
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [], operation: nil)
+    let joint = ClusterMembership(
+      voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [], operation: nil)
     let state = PersistentState(
       currentTerm: 1, votedFor: nil, log: .sentinel + [LogEntry(term: 1, membership: joint)], commitIndex: 0,
       logBaseIndex: 0, snapshot: nil, initialMembership: initial)
@@ -54,8 +58,10 @@ struct MembershipTests {
   }
 
   @Test func overwritingAnUncommittedConfigurationRestoresThePriorVoters() throws {
-    let stable = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
-    let joint = ClusterMembership(voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [])
+    let stable = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [], operation: nil)
+    let joint = ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [], operation: nil)
     var follower = RaftFixture.follower(
       membership: stable, term: 1, entries: [LogEntry(term: 1, membership: joint)], commitIndex: 0)
     try #require(follower.membership == joint)
@@ -78,7 +84,8 @@ struct MembershipTests {
   }
 
   @Test func readerDoesNotCampaignWhenItsElectionTimerExpires() {
-    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
+    let membership = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [], operation: nil)
     let initial = PersistentState(
       currentTerm: 1, votedFor: nil, log: .sentinel, commitIndex: 0, logBaseIndex: 0, snapshot: nil,
       initialMembership: membership)
@@ -89,33 +96,85 @@ struct MembershipTests {
     #expect(reader.persistentState == initial)
   }
 
-  @Test func singletonWaitsForTwoCaughtUpReadersBeforePromotingThem() throws {
-    let initial = ClusterMembership(voters: ["a"], oldVoters: nil, readers: ["b", "c", "d"], retiredVoters: [])
+  @Test func growsFromThreeToFourToFiveWithSeparateRequests() throws {
+    var leader = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&leader)
+    for learner in ["d", "e"] {
+      let old = leader.membership.voters
+      let intent = RaftFixture.intent(from: old, to: old.union([learner]))
+      _ = try leader.beginMembershipChange(intent, readers: [])
+      #expect(leader.membership.operation == .catchingUp(intent))
+      for peer in old where peer != leader.id {
+        try acknowledge(peer, on: &leader)
+      }
+      #expect(try leader.advanceMembershipChange(observedAt: 0).isEmpty)
+      try acknowledge(learner, on: &leader)
+      _ = try leader.advanceMembershipChange(observedAt: 0)
+      #expect(leader.membership.operation == .joint(intent))
+      for _ in 0..<2 {
+        for peer in old.union([learner]) where peer != leader.id {
+          try acknowledge(peer, on: &leader)
+        }
+      }
+      #expect(leader.committedMembership.voters == intent.targetVoters)
+      #expect(leader.committedMembership.operation == .completed(intent))
+      try leader.persistentState.validate(node: leader.id, previouslyValidatedSnapshot: nil)
+    }
+  }
+
+  @Test func pendingCatchUpResumesFromSnapshotOnAnotherLeader() throws {
+    var first = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
+    _ = try RaftFixture.elect(&first)
+    let intent = RaftFixture.intent(from: first.membership.voters, to: ["a", "b", "d"])
+    _ = try first.beginMembershipChange(intent, readers: [])
+    try acknowledge("b", on: &first)
+    first.recordSnapshot(
+      RaftSnapshot(
+        lastIncludedIndex: first.commitIndex, lastIncludedTerm: first.currentTerm,
+        applicationState: Data(), requests: [], membership: first.committedMembership))
+    first.compactLog()
+    var second = RaftFixture.restore(id: "c", state: first.persistentState, lastApplied: first.commitIndex)
+    _ = try RaftFixture.elect(&second)
+    #expect(try second.advanceMembershipChange(observedAt: 0).isEmpty)
+    try acknowledge("d", on: &second)
+    _ = try second.advanceMembershipChange(observedAt: 0)
+    #expect(second.membership.operation == .joint(intent))
+    // A leader elected under the surviving joint configuration must preserve the request through finalization.
+    var third = RaftFixture.restore(id: "a", state: second.persistentState, lastApplied: second.commitIndex)
+    _ = try RaftFixture.elect(&third)
+    try acknowledge("b", on: &third)
+    try acknowledge("d", on: &third)
+    #expect(third.committedMembership.operation == .completed(intent))
+    try third.persistentState.validate(node: third.id, previouslyValidatedSnapshot: nil)
+  }
+
+  @Test func catchUpDeadlineReleasesMembershipAndLearnerCanBeDropped() throws {
+    let initial = ClusterMembership(voters: ["a"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
     var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
     _ = leader.onTimerTick()
-    try #require(leader.role == .leader)
-    _ = leader.proposeReadBarrier()
-    try #require(leader.commitIndex == 1)
-    let first = try RaftFixture.replicationProbe(to: "b", from: &leader)
-    _ = RaftFixture.acknowledge(first, from: "b", on: &leader)
-    let tooFewReaders = leader.promoteCaughtUpReaders()
-    #expect(tooFewReaders.isEmpty)
-    #expect(leader.membership == initial)
+    let intent = RaftFixture.intent(from: ["a"], to: ["a", "d"])
+    _ = try leader.beginMembershipChange(intent, readers: [])
+    _ = try leader.advanceMembershipChange(observedAt: intent.catchUpDeadline)
+    #expect(leader.committedMembership.operation == .timedOut(intent))
+    #expect(leader.committedMembership.readers == ["d"])
+    let drop = RaftFixture.intent(from: ["a"], to: ["a"])
+    _ = try leader.beginMembershipChange(drop, readers: [])
+    #expect(leader.committedMembership.operation == .completed(drop))
+    #expect(leader.committedMembership.readers.isEmpty)
+    try leader.persistentState.validate(node: leader.id, previouslyValidatedSnapshot: nil)
+  }
 
-    let second = try RaftFixture.replicationProbe(to: "c", from: &leader)
-    _ = RaftFixture.acknowledge(second, from: "c", on: &leader)
-    let promotion = leader.promoteCaughtUpReaders()
-    #expect(promotion.first == .persist)
-    #expect(leader.membership == ClusterMembership(
-      voters: ["a", "b", "c"], oldVoters: ["a"], readers: ["d"], retiredVoters: []))
-    #expect(leader.committedMembership == initial)
+  private func acknowledge(_ peer: PeerId, on leader: inout Instance) throws {
+    let probe = try RaftFixture.replicationProbe(to: peer, from: &leader)
+    _ = RaftFixture.acknowledge(probe, from: peer, on: &leader)
   }
 
   @Test func caughtUpReaderReplacesAnUnavailableVoterWithoutGrowingTheVoterSet() throws {
     let initial = RaftFixture.threeVoters
     var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
-    _ = try leader.addReader("d")
+    let intent = RaftFixture.intent(from: initial.voters, to: ["a", "b", "d"])
+    _ = try leader.beginMembershipChange(intent, readers: [])
 
     let admission = try RaftFixture.replicationProbe(to: "b", from: &leader)
     _ = RaftFixture.acknowledge(admission, from: "b", on: &leader)
@@ -123,11 +182,8 @@ struct MembershipTests {
     _ = RaftFixture.acknowledge(catchUp, from: "d", on: &leader)
     #expect(leader.committedMembership.readers == ["d"])
 
-    let automaticPromotion = leader.promoteCaughtUpReaders()
-    #expect(automaticPromotion.isEmpty)
-    #expect(leader.membership.voters == initial.voters)
+    _ = try leader.advanceMembershipChange(observedAt: 0)
 
-    _ = try leader.changeMembership(to: ["a", "b", "d"])
     #expect(leader.membership.oldVoters == initial.voters)
     #expect(leader.membership.voters == ["a", "b", "d"])
     let joint = try RaftFixture.replicationProbe(to: "b", from: &leader)
@@ -135,21 +191,21 @@ struct MembershipTests {
     let final = try RaftFixture.replicationProbe(to: "d", from: &leader)
     _ = RaftFixture.acknowledge(final, from: "d", on: &leader)
 
-    #expect(leader.committedMembership == ClusterMembership(
-      voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: ["c"]))
+    #expect(
+      leader.committedMembership
+        == ClusterMembership(
+          voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: ["c"], operation: .completed(intent)))
     #expect(leader.peers == ["b", "d"])
   }
 
   @Test(arguments: [false, true])
   func jointChangeRequiresBothMajoritiesAndRemovedLeaderStepsDownAfterFinalCommit(oldMajorityFirst: Bool) throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [])
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d", "e"], retiredVoters: [], operation: nil)
     var leader = RaftFixture.follower(membership: initial, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
     let barrier = leader.proposeReadBarrier()
     #expect(barrier.first == .persist)
-    #expect(throws: MembershipChangeError.readerNotCaughtUp("d")) {
-      try leader.changeMembership(to: ["c", "d", "e"])
-    }
 
     for reader in ["d", "e"] {
       let probe = try RaftFixture.replicationProbe(to: reader, from: &leader)
@@ -160,12 +216,16 @@ struct MembershipTests {
     _ = RaftFixture.acknowledge(voterProbe, from: "b", on: &leader)
     #expect(leader.commitIndex == 1)
 
-    let change = try leader.changeMembership(to: ["c", "d", "e"])
+    let intent = RaftFixture.intent(from: initial.voters, to: ["c", "d", "e"])
+    let change = try leader.beginMembershipChange(intent, readers: [])
     #expect(change.first == .persist)
-    #expect(leader.membership == ClusterMembership(
-      voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: []))
+    #expect(
+      leader.membership
+        == ClusterMembership(
+          voters: ["c", "d", "e"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [], operation: .joint(intent)
+        ))
     #expect(leader.committedMembership == initial)
-    #expect(throws: MembershipChangeError.changeInProgress) { try leader.addReader("f") }
+    #expect(throws: MembershipChangeError.changeInProgress) { try leader.beginMembershipChange(intent, readers: []) }
     let oldMajorityAcknowledgements = ["b"]
     let newMajorityAcknowledgements = ["d", "e"]
     for voter in oldMajorityFirst ? oldMajorityAcknowledgements : newMajorityAcknowledgements {
@@ -182,7 +242,8 @@ struct MembershipTests {
     #expect(leader.commitIndex == 2)
     #expect(leader.committedMembership.isJoint)
     #expect(leader.lastLogIndex == 3)
-    let final = ClusterMembership(voters: ["c", "d", "e"], oldVoters: nil, readers: [], retiredVoters: ["a", "b"])
+    let final = ClusterMembership(
+      voters: ["c", "d", "e"], oldVoters: nil, readers: [], retiredVoters: ["a", "b"], operation: .completed(intent))
     #expect(leader.membership == final)
     #expect(leader.role == .leader)
 

@@ -1,14 +1,14 @@
 import DequeModule
 import SWIM
 
-public struct ProbeTotals: Codable, Sendable {
-  public private(set) var ping: UInt64 = 0
-  public private(set) var pingRequest: UInt64 = 0
-  public private(set) var ack: UInt64 = 0
-  public private(set) var nack: UInt64 = 0
-  public private(set) var failures: UInt64 = 0
+package struct ProbeTotals: Codable, Sendable {
+  package private(set) var ping: UInt64 = 0
+  package private(set) var pingRequest: UInt64 = 0
+  package private(set) var ack: UInt64 = 0
+  package private(set) var nack: UInt64 = 0
+  package private(set) var failures: UInt64 = 0
 
-  public var messages: UInt64 { ping &+ pingRequest &+ ack &+ nack }
+  package var messages: UInt64 { ping &+ pingRequest &+ ack &+ nack }
 
   mutating func record(_ kind: ProbeEvent.Kind) {
     switch kind {
@@ -21,40 +21,40 @@ public struct ProbeTotals: Codable, Sendable {
   }
 }
 
-public struct ProbeEvent: Codable, Sendable {
-  public enum Direction: String, Codable, Sendable { case inbound, outbound }
-  public enum Kind: String, Codable, Sendable { case ping, pingRequest, ack, nack, failure }
-  public let id: UInt64
-  public let uptimeSeconds: Double
-  public let direction: Direction
-  public let kind: Kind
-  public let peer: PeerAddress
-  public let target: PeerAddress?
-  public let sequenceNumber: UInt32
-  public let gossipMembers: Int
-  public let roundTripMilliseconds: Double?
-  public let error: String?
+package struct ProbeEvent: Codable, Sendable {
+  package enum Direction: String, Codable, Sendable { case inbound, outbound }
+  package enum Kind: String, Codable, Sendable { case ping, pingRequest, ack, nack, failure }
+  package let id: UInt64
+  package let uptimeSeconds: Double
+  package let direction: Direction
+  package let kind: Kind
+  package let peer: PeerAddress
+  package let target: PeerAddress?
+  package let sequenceNumber: UInt32
+  package let gossipMembers: Int
+  package let roundTripMilliseconds: Double?
+  package let error: String?
 }
 
-public struct MembershipChange: Codable, Sendable {
-  public let uptimeSeconds: Double
-  public let node: NodeIdentity
-  public let previous: Member.State?
-  public let current: Member.State
+package struct MembershipChange: Codable, Sendable {
+  package let uptimeSeconds: Double
+  package let node: NodeIdentity
+  package let previous: Member.State?
+  package let current: Member.State
 }
 
-public struct MonitorSnapshot: Codable, Sendable {
-  public let status: NodeStatus
-  public let uptimeSeconds: Double
-  public let protocolPeriod: UInt64
-  public let localHealthMultiplier: Int
-  public let probeIntervalMilliseconds: Int
-  public let requestTimeoutMilliseconds: Int
-  public let outbound: ProbeTotals
-  public let inbound: ProbeTotals
-  public let inFlight: Int
-  public let events: [ProbeEvent]
-  public let changes: [MembershipChange]
+package struct MonitorSnapshot: Codable, Sendable {
+  package let status: NodeStatus
+  package let uptimeSeconds: Double
+  package let protocolPeriod: UInt64
+  package let localHealthMultiplier: Int
+  package let probeIntervalMilliseconds: Int
+  package let requestTimeoutMilliseconds: Int
+  package let outbound: ProbeTotals
+  package let inbound: ProbeTotals
+  package let inFlight: Int
+  package let events: [ProbeEvent]
+  package let changes: [MembershipChange]
 }
 
 struct MembershipTelemetry: Sendable {

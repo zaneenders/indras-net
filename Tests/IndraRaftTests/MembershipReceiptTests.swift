@@ -1,0 +1,148 @@
+import Foundation
+import OrderedCollections
+import RaftCore
+import Testing
+import _NIOFileSystem
+
+@testable import IndraNode
+@testable import IndraRaft
+
+struct MembershipReceiptTests {
+  @Test func membershipReceiptPollingCancelsWhileCompactionIsPaused() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let (publication, started) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let (release, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let host = try await RaftHost.open(
+        in: path, node: UUID().uuidString, cluster: "test", storeID: "store", mode: .bootstrap,
+        beforeSnapshotCommit: {
+          started.yield(())
+          try await withDeadline(
+            deadline: .now + .seconds(3), timeoutError: IndraError("Membership polling stalled during compaction")
+          ) {
+            var iterator = release.makeAsyncIterator()
+            _ = await iterator.next()
+          }
+        })
+      defer { await host.stop() }
+      for _ in 1..<RaftHost.snapshotInterval {
+        _ = try await host.execute(.put(key: "key", value: .string("value"), requestID: UUID()))
+      }
+
+      // Learner admission triggers compaction. Its final receipt is still pending.
+      let learner = UUID()
+      let request = Task {
+        defer { started.finish() }
+        return try await host.execute(.changeMembership(.add(learner), requestID: UUID()))
+      }
+      defer {
+        request.cancel()
+        resume.finish()
+      }
+      var iterator = publication.makeAsyncIterator()
+      try #require(await iterator.next() != nil)
+      try await Task.sleep(for: .milliseconds(100))
+      request.cancel()
+      await #expect(throws: CancellationError.self) { try await request.value }
+
+      resume.finish()
+      guard case .status(let status) = try await host.execute(.status) else {
+        Issue.record("Expected store status after compaction")
+        return
+      }
+      #expect(status.snapshotIndex == RaftHost.snapshotInterval)
+      #expect(status.configuration?.readers == [learner.uuidString])
+    }
+  }
+
+  @Test func admissionReservesTheRequestAndSerializesChangesAcrossRestart() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let node = UUID().uuidString
+      let store = UUID().uuidString
+      let learner = UUID()
+      let id = UUID()
+      let change = RaftRequest.changeMembership(.add(learner), requestID: id)
+      let first = try await RaftHost.open(
+        in: path, node: node, cluster: "test", storeID: store, mode: .bootstrap, beforeSnapshotCommit: nil)
+      #expect(try await first.execute(change) == .membershipPending)
+      await first.stop()
+      let restored = try await RaftHost.open(
+        in: path, node: node, cluster: "test", storeID: store, mode: .bootstrap, beforeSnapshotCommit: nil)
+      defer { await restored.stop() }
+      #expect(try await restored.execute(change) == .membershipPending)
+      await #expect(throws: RaftServiceError.requestConflict) {
+        try await restored.execute(.changeMembership(.add(UUID()), requestID: id))
+      }
+      await #expect(throws: RaftServiceError.requestConflict) {
+        try await restored.execute(.delete(key: "different", requestID: id))
+      }
+      await #expect(throws: StoreMembershipError.changeInProgress) {
+        try await restored.execute(.changeMembership(.add(UUID()), requestID: UUID()))
+      }
+      guard case .status(let status) = try await restored.execute(.status) else {
+        Issue.record("Expected store status")
+        return
+      }
+      #expect(status.commitIndex == 1)
+      #expect(status.configuration?.readers == [learner.uuidString])
+    }
+  }
+
+  @Test func completingEntryAndReceiptRecoverTogetherAfterCompaction() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let node = UUID().uuidString
+      let store = UUID().uuidString
+      let learner = UUID()
+      let request = UUID()
+      let change = MembershipChange.drop([learner])
+      let initial = ClusterMembership(
+        voters: [node], oldVoters: nil, readers: [learner.uuidString], retiredVoters: [], operation: nil)
+      let intent = MembershipIntent(
+        id: request, digest: change.digest(store: store), oldVoters: initial.voters, targetVoters: initial.voters,
+        catchUpDeadline: 0)
+      let final = ClusterMembership(
+        voters: [node], oldVoters: nil, readers: [], retiredVoters: [], operation: .completed(intent))
+      let entry = LogEntry(term: 1, membership: final)
+      let state = PersistentState(
+        currentTerm: 1, votedFor: node, log: .sentinel + [entry], commitIndex: 1,
+        logBaseIndex: 0, snapshot: nil, initialMembership: initial)
+      let storage = try await RaftStorage.open(in: path, node: node, cluster: "test", storeID: store)
+      let empty = try await storage.load().state
+      try await storage.persist(state, replacing: empty, snapshot: nil, beforeCommit: nil)
+      await #expect(throws: CancellationError.self) {
+        try await storage.apply(entry, at: 1, beforeCommit: { throw CancellationError() })
+      }
+      #expect(try await storage.receipt(for: request) == nil)
+      #expect(try await storage.load().applied == 0)
+      _ = try await storage.apply(entry, at: 1, beforeCommit: nil)
+      let image = try await storage.makeSnapshot(boundary: .init(index: 1, term: 1, membership: final), onPinned: {})
+      #expect(image.receiptCount == 1)
+      let compacted = PersistentState(
+        currentTerm: 1, votedFor: node, log: [entry], commitIndex: 1, logBaseIndex: 1,
+        snapshot: image.boundary.consensusSnapshot, initialMembership: initial)
+      try await storage.persist(compacted, replacing: state, snapshot: .compact(image), beforeCommit: nil)
+      try await storage.close()
+
+      let host = try await RaftHost.open(
+        in: path, node: node, cluster: "test", storeID: store, mode: .bootstrap, beforeSnapshotCommit: nil)
+      defer { await host.stop() }
+      let replay = try await host.execute(.changeMembership(change, requestID: request))
+      #expect(replay == .applied(RaftWriteResult(requestID: request, index: 1, removed: nil)))
+      await #expect(throws: RaftServiceError.requestConflict) {
+        try await host.execute(.changeMembership(.add(learner), requestID: request))
+      }
+      await #expect(throws: RaftServiceError.requestConflict) {
+        try await host.execute(.delete(key: "any", requestID: request))
+      }
+      if case .status(let status) = try await host.execute(.status) {
+        #expect(status.appliedIndex == 1)
+        #expect(status.snapshotIndex == 1)
+      }
+    }
+  }
+}

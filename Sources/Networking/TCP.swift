@@ -1,24 +1,24 @@
-public import NIOCore
+package import NIOCore
 import NIOPosix
 
-public typealias Listener = NIOAsyncChannel<Connection, Never>
+package typealias Listener = NIOAsyncChannel<Connection, Never>
 
-public protocol TCPFraming: Sendable {
+package protocol TCPFraming: Sendable {
   static var maximumPayloadBytes: UInt32 { get }
   static var connectionLimits: [UInt32: UInt32] { get }
 }
 
-public enum FullSizeFrames: TCPFraming {
-  public static let maximumPayloadBytes = UInt32.max
-  public static let connectionLimits: [UInt32: UInt32] = [:]
+package enum FullSizeFrames: TCPFraming {
+  package static let maximumPayloadBytes = UInt32.max
+  package static let connectionLimits: [UInt32: UInt32] = [:]
 }
 
-public typealias TCP = FramedTCP<FullSizeFrames>
+package typealias TCP = FramedTCP<FullSizeFrames>
 
 /// TCP adapters for the frame codec, using NIO's scoped async I/O and backpressure.
 /// Each connection has one inbound consumer. There is no automatic replay or reconnect.
-public enum FramedTCP<Framing: TCPFraming>: Sendable {
-  public static func connect(unixDomainSocketPath: String, connectTimeout: TimeAmount) async throws -> Connection {
+package enum FramedTCP<Framing: TCPFraming>: Sendable {
+  package static func connect(unixDomainSocketPath: String, connectTimeout: TimeAmount) async throws -> Connection {
     try Task.checkCancellation()
     let connection = try await ClientBootstrap(group: .singletonMultiThreadedEventLoopGroup)
       .connectTimeout(connectTimeout)
@@ -31,7 +31,7 @@ public enum FramedTCP<Framing: TCPFraming>: Sendable {
     return connection
   }
 
-  public static func listen(unixDomainSocketPath: String) async throws -> Listener {
+  package static func listen(unixDomainSocketPath: String) async throws -> Listener {
     try Task.checkCancellation()
     let listener = try await ServerBootstrap(group: .singletonMultiThreadedEventLoopGroup)
       .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
@@ -44,7 +44,7 @@ public enum FramedTCP<Framing: TCPFraming>: Sendable {
   }
 
   /// Opens one connection. Use `executeThenClose` to consume it and release its socket.
-  public static func connect(
+  package static func connect(
     host: String, port: Int,
     connectTimeout: TimeAmount
   ) async throws -> Connection {
@@ -69,7 +69,7 @@ public enum FramedTCP<Framing: TCPFraming>: Sendable {
   /// The caller owns accepted connections: run each in `executeThenClose` and
   /// manage their tasks with structured concurrency. Closing the listener stops
   /// accepting; it does not close connections already handed to the caller.
-  public static func listen(
+  package static func listen(
     host: String, port: Int
   ) async throws -> Listener {
     try Task.checkCancellation()

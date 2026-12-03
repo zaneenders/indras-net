@@ -1,9 +1,16 @@
+import Foundation
 import OrderedCollections
 import RaftCore
 import Testing
 
 enum RaftFixture {
-  static let threeVoters = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [], retiredVoters: [])
+  static let threeVoters = ClusterMembership(
+    voters: ["a", "b", "c"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
+
+  static func intent(from old: OrderedSet<PeerId>, to new: OrderedSet<PeerId>) -> MembershipIntent {
+    MembershipIntent(
+      id: UUID(), digest: Data(repeating: 1, count: 32), oldVoters: old, targetVoters: new, catchUpDeadline: 100)
+  }
 
   static func follower(
     membership: ClusterMembership, term: Term, entries: [LogEntry], commitIndex: LogIndex

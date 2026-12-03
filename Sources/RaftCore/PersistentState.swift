@@ -1,16 +1,16 @@
 import Foundation
 import OrderedCollections
 
-public struct PersistentState: Codable, Equatable, Sendable {
-  public let currentTerm: Term
-  public let votedFor: PeerId?
-  public let log: [LogEntry]
-  public let commitIndex: LogIndex
-  public let logBaseIndex: LogIndex
-  public let snapshot: RaftSnapshot?
-  public let initialMembership: ClusterMembership?
+package struct PersistentState: Codable, Equatable, Sendable {
+  package let currentTerm: Term
+  package let votedFor: PeerId?
+  package let log: [LogEntry]
+  package let commitIndex: LogIndex
+  package let logBaseIndex: LogIndex
+  package let snapshot: RaftSnapshot?
+  package let initialMembership: ClusterMembership?
 
-  public init(
+  package init(
     currentTerm: Term, votedFor: PeerId?, log: [LogEntry], commitIndex: LogIndex,
     logBaseIndex: LogIndex, snapshot: RaftSnapshot?, initialMembership: ClusterMembership?
   ) {
@@ -27,7 +27,7 @@ public struct PersistentState: Codable, Equatable, Sendable {
     case currentTerm, votedFor, log, commitIndex, logBaseIndex, snapshot, initialMembership
   }
 
-  public init(from decoder: any Decoder) throws {
+  package init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     currentTerm = try container.decode(Term.self, forKey: .currentTerm)
     votedFor = try container.decodeIfPresent(PeerId.self, forKey: .votedFor)
@@ -41,7 +41,7 @@ public struct PersistentState: Codable, Equatable, Sendable {
 
 extension PersistentState {
   /// Storage may reuse an unchanged snapshot from a previously validated state.
-  public func validate(node: PeerId, previouslyValidatedSnapshot: RaftSnapshot?) throws {
+  package func validate(node: PeerId, previouslyValidatedSnapshot: RaftSnapshot?) throws {
     try initialMembership?.validate()
     guard initialMembership?.isJoint != true else { throw StateValidationError.invalidState }
     guard !log.isEmpty, logBaseIndex < LogIndex.max - LogIndex(log.count),
@@ -85,13 +85,28 @@ extension PersistentState {
         guard entry.command.isEmpty, entry.request == nil, !entry.isNoOp,
           let previous = configuration
         else { throw StateValidationError.invalidState }
+        if case .catchingUp(let pending) = previous.operation {
+          guard configurationIndex <= commitIndex else { throw StateValidationError.invalidState }
+          switch membership.operation {
+          case .joint(pending) where membership == previous.jointAfterCatchUp: break
+          case .timedOut(pending) where membership.readers == previous.readers: break
+          default: throw StateValidationError.invalidState
+          }
+        } else if !previous.isJoint, let operation = membership.operation {
+          guard operation.intent.oldVoters == previous.voters,
+            operation.intent.id != previous.operation?.intent.id
+          else { throw StateValidationError.invalidState }
+          if case .timedOut = operation { throw StateValidationError.invalidState }
+        }
         if let oldVoters = membership.oldVoters {
           guard !previous.isJoint, oldVoters == previous.voters,
             membership.voters.subtracting(previous.voters).isSubset(of: previous.readers),
             membership.retiredVoters == previous.retiredVoters
           else { throw StateValidationError.invalidState }
         } else if let finalized = previous.finalized {
-          guard membership == finalized, configurationIndex <= commitIndex else { throw StateValidationError.invalidState }
+          guard membership == finalized, configurationIndex <= commitIndex else {
+            throw StateValidationError.invalidState
+          }
         } else {
           guard membership.voters == previous.voters, membership.retiredVoters == previous.retiredVoters else {
             throw StateValidationError.invalidState

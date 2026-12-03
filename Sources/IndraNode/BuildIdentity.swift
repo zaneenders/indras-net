@@ -1,16 +1,16 @@
-public struct BuildIdentity: Codable, Hashable, Sendable {
-  public let commit: String
-  public let isDirty: Bool?
+package struct BuildIdentity: Codable, Hashable, Sendable {
+  package let commit: String
+  package let isDirty: Bool?
 
-  public init(commit: String, isDirty: Bool?) {
+  package init(commit: String, isDirty: Bool?) {
     self.commit = commit
     self.isDirty = isDirty
   }
 
-  public static let current = BuildIdentity(
+  package static let current = BuildIdentity(
     commit: EmbeddedBuildIdentity.fullHash, isDirty: EmbeddedBuildIdentity.isDirty)
 
-  public var summary: String {
+  package var summary: String {
     guard commit != "unknown" else { return "unknown build" }
     let state: String
     switch isDirty {

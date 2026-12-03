@@ -1,9 +1,9 @@
 import Foundation
 
-public typealias Log = [LogEntry]
+package typealias Log = [LogEntry]
 
 extension Log {
-  public static let sentinel: [LogEntry] = [LogEntry(term: 0, command: Data(), request: nil, isNoOp: false)]
+  package static let sentinel: [LogEntry] = [LogEntry(term: 0, command: Data(), request: nil, isNoOp: false)]
 
   var lastLogIndex: LogIndex {
     LogIndex(count - 1)

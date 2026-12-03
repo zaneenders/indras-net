@@ -1,4 +1,4 @@
-public import Distributed
+package import Distributed
 package import Foundation
 import NIOCore
 import NIOPosix
@@ -10,19 +10,19 @@ package protocol FixedActorID {
   static var fixedID: UUID { get }
 }
 
-public final class TCPActorSystem: DistributedActorSystem, Sendable {
-  public typealias ActorID = ActorAddress
-  public typealias InvocationEncoder = CallEncoder
-  public typealias InvocationDecoder = CallDecoder
-  public typealias ResultHandler = Handler
-  public typealias SerializationRequirement = Sendable & Codable
+package final class TCPActorSystem: DistributedActorSystem, Sendable {
+  package typealias ActorID = ActorAddress
+  package typealias InvocationEncoder = CallEncoder
+  package typealias InvocationDecoder = CallDecoder
+  package typealias ResultHandler = Handler
+  package typealias SerializationRequirement = Sendable & Codable
 
-  public let transfers: DataTransfers
-  public let endpoint: ActorEndpoint
+  package let transfers: DataTransfers
+  package let endpoint: ActorEndpoint
   private let registry = Mutex(Registry(actors: [:], fixedIDs: [], shutDown: false))
   private let transport: RPCTransport
 
-  public init(host: String, advertisedHost: String, port: Int, callTimeout: Duration, connectTimeout: Duration)
+  package init(host: String, advertisedHost: String, port: Int, callTimeout: Duration, connectTimeout: Duration)
     async throws
   {
     guard !host.isEmpty, !advertisedHost.isEmpty, (0...65535).contains(port), callTimeout > .zero,
@@ -87,22 +87,22 @@ public final class TCPActorSystem: DistributedActorSystem, Sendable {
     }
   }
 
-  public func assignID<Act>(_ actorType: Act.Type) -> ActorID where Act: DistributedActor, Act.ID == ActorID {
+  package func assignID<Act>(_ actorType: Act.Type) -> ActorID where Act: DistributedActor, Act.ID == ActorID {
     ActorID(endpoint: endpoint, id: (actorType as? any FixedActorID.Type)?.fixedID ?? UUID())
   }
 
-  public func actorReady<Act>(_ actor: Act) where Act: DistributedActor, Act.ID == ActorID {
+  package func actorReady<Act>(_ actor: Act) where Act: DistributedActor, Act.ID == ActorID {
     registry.withLock {
       precondition($0.actors[actor.id] == nil, "An actor ID is already registered")
       $0.actors[actor.id] = WeakActor(actor: actor)
     }
   }
 
-  public func resignID(_ id: ActorID) {
+  package func resignID(_ id: ActorID) {
     registry.withLock { $0.actors[id] = nil }
   }
 
-  public func resolve<Act>(id: ActorID, as actorType: Act.Type) throws -> Act?
+  package func resolve<Act>(id: ActorID, as actorType: Act.Type) throws -> Act?
   where Act: DistributedActor, Act.ID == ActorID {
     let actor = try registry.withLock { state -> (any DistributedActor)? in
       guard !state.shutDown else { throw RPCError.shutDown }
@@ -115,11 +115,11 @@ public final class TCPActorSystem: DistributedActorSystem, Sendable {
     return typed
   }
 
-  public func makeInvocationEncoder() -> InvocationEncoder {
+  package func makeInvocationEncoder() -> InvocationEncoder {
     CallEncoder(encoder: makeJSONEncoder())
   }
 
-  public func remoteCall<Act, Err, Res>(
+  package func remoteCall<Act, Err, Res>(
     on actor: Act, target: RemoteCallTarget, invocation: inout InvocationEncoder,
     throwing: Err.Type, returning: Res.Type
   ) async throws -> Res where Act: DistributedActor, Act.ID == ActorID, Err: Error, Res: SerializationRequirement {
@@ -130,7 +130,7 @@ public final class TCPActorSystem: DistributedActorSystem, Sendable {
     return try makeJSONDecoder().decode(Res.self, from: data)
   }
 
-  public func remoteCallVoid<Act, Err>(
+  package func remoteCallVoid<Act, Err>(
     on actor: Act, target: RemoteCallTarget, invocation: inout InvocationEncoder, throwing: Err.Type
   ) async throws where Act: DistributedActor, Act.ID == ActorID, Err: Error {
     let result = try await call(
@@ -139,7 +139,7 @@ public final class TCPActorSystem: DistributedActorSystem, Sendable {
     guard case .void = result else { throw RPCError.invalidMessage }
   }
 
-  public func close() async {
+  package func close() async {
     registry.withLock { $0.shutDown = true }
     async let closeTransfers: Void = transfers.close()
     await transport.close()
@@ -147,7 +147,7 @@ public final class TCPActorSystem: DistributedActorSystem, Sendable {
   }
 
   /// Closes the system and joins managed work when called outside its callbacks.
-  public func shutdown() async {
+  package func shutdown() async {
     if ManagedActorSystemWork.systemIDs.contains(endpoint.systemID) {
       await close()
       return

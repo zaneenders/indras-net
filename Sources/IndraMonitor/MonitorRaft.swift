@@ -100,10 +100,15 @@ struct MonitorRaftGroup: Sendable {
     self.learners = reference.readers
     self.replicas = voters.union(previousVoters).union(readers).union(byNode.keys).map { peer in
       let membership: Membership?
-      if voters.contains(peer) { membership = .voter }
-      else if previousVoters.contains(peer) { membership = .previousVoter }
-      else if readers.contains(peer) { membership = .learner }
-      else { membership = nil }
+      if voters.contains(peer) {
+        membership = .voter
+      } else if previousVoters.contains(peer) {
+        membership = .previousVoter
+      } else if readers.contains(peer) {
+        membership = .learner
+      } else {
+        membership = nil
+      }
       return Replica(
         id: peer, name: nodes[peer]?.name ?? String(peer.prefix(8)), status: byNode[peer], membership: membership,
         unavailable: Self.unavailable(outcomes[peer]))

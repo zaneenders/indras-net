@@ -1,13 +1,13 @@
 public import Foundation
-public import TCPActorSystem
+package import TCPActorSystem
 
 public struct NodeIdentity: Codable, Hashable, Sendable {
   public let id: UUID
   public let name: String
-  public let endpoint: ActorEndpoint
-  public let build: BuildIdentity?
+  package let endpoint: ActorEndpoint
+  package let build: BuildIdentity?
 
-  var address: PeerAddress { PeerAddress(host: endpoint.host, port: endpoint.port) }
+  public var address: PeerAddress { PeerAddress(host: endpoint.host, port: endpoint.port) }
 
   func validate() throws {
     try address.validate()
@@ -16,22 +16,22 @@ public struct NodeIdentity: Codable, Hashable, Sendable {
   }
 }
 
-public struct Member: Codable, Sendable {
-  public enum State: String, Codable, Sendable { case alive, suspect, unreachable, dead }
-  public let node: NodeIdentity
-  public var state: State
+package struct Member: Codable, Sendable {
+  package enum State: String, Codable, Sendable { case alive, suspect, unreachable, dead }
+  package let node: NodeIdentity
+  package var state: State
 }
 
-public struct NodeStatus: Codable, Sendable {
-  public let node: NodeIdentity
-  public let cluster: String
-  public let members: [Member]
-  public let seeds: [PeerAddress]
-  public let configurationError: String?
-  public let discoveryErrors: [String: String]
+package struct NodeStatus: Codable, Sendable {
+  package let node: NodeIdentity
+  package let cluster: String
+  package let members: [Member]
+  package let seeds: [PeerAddress]
+  package let configurationError: String?
+  package let discoveryErrors: [String: String]
 }
 
-public struct PingResult: Codable, Sendable {
-  public let node: NodeIdentity
-  public let milliseconds: Double
+package struct PingResult: Codable, Sendable {
+  package let node: NodeIdentity
+  package let milliseconds: Double
 }

@@ -48,14 +48,23 @@ private struct JSONAttribute: Codable {
 
   init(from decoder: any Decoder) throws {
     let container = try decoder.singleValueContainer()
-    if container.decodeNil() { value = .null }
-    else if let text = try? container.decode(String.self) { value = .string(text) }
-    else if let flag = try? container.decode(Bool.self) { value = .bool(flag) }
-    else if let integer = try? container.decode(Int64.self) { value = .int64(integer) }
-    else if let integer = try? container.decode(UInt64.self) { value = .uint64(integer) }
-    else if let number = try? container.decode(Double.self) { value = .float64(number) }
-    else if let list = try? container.decode([Self].self) { value = .list(list.map(\.value)) }
-    else { value = .map(try container.decode([String: Self].self).mapValues(\.value)) }
+    if container.decodeNil() {
+      value = .null
+    } else if let text = try? container.decode(String.self) {
+      value = .string(text)
+    } else if let flag = try? container.decode(Bool.self) {
+      value = .bool(flag)
+    } else if let integer = try? container.decode(Int64.self) {
+      value = .int64(integer)
+    } else if let integer = try? container.decode(UInt64.self) {
+      value = .uint64(integer)
+    } else if let number = try? container.decode(Double.self) {
+      value = .float64(number)
+    } else if let list = try? container.decode([Self].self) {
+      value = .list(list.map(\.value))
+    } else {
+      value = .map(try container.decode([String: Self].self).mapValues(\.value))
+    }
   }
 
   func encode(to encoder: any Encoder) throws {

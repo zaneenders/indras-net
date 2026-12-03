@@ -1,4 +1,4 @@
-public import Foundation
+package import Foundation
 import NIOCore
 import Networking
 import SystemPackage
@@ -13,7 +13,7 @@ import Musl
 import Glibc
 #endif
 
-public enum ControlRequest: Codable, Sendable {
+package enum ControlRequest: Codable, Sendable {
   case status
   case monitor
   case services
@@ -24,7 +24,7 @@ public enum ControlRequest: Codable, Sendable {
   case reload
 }
 
-public enum ControlReply: Codable, Sendable {
+package enum ControlReply: Codable, Sendable {
   case status(NodeStatus)
   case monitor(MonitorSnapshot)
   case services([DiscoveredService])
@@ -41,15 +41,15 @@ private enum ControlOpcode: UInt32 {
   case serviceCommandReply = 4
 }
 
-public enum NodeControl: Sendable {
+package enum NodeControl: Sendable {
   package static let commandTimeout: Duration = .seconds(65)
 
-  public static func request(_ request: ControlRequest, socket: String, timeout: Duration) async throws -> ControlReply
+  package static func request(_ request: ControlRequest, socket: String, timeout: Duration) async throws -> ControlReply
   {
     try await exchange(request, socket: socket, timeout: timeout, decodeReply: decodeControlReply)
   }
 
-  public static func query<Value: Codable & Sendable>(
+  package static func query<Value: Codable & Sendable>(
     _ service: String, returning _: Value.Type, socket: String, timeout: Duration
   ) async throws -> [ServiceReport<Value>] {
     try await exchange(.queryService(service), socket: socket, timeout: timeout) { frame in
@@ -61,7 +61,7 @@ public enum NodeControl: Sendable {
     }
   }
 
-  public static func command<Input: Codable & Sendable, Output: Codable & Sendable>(
+  package static func command<Input: Codable & Sendable, Output: Codable & Sendable>(
     _ name: String, input: Input, returning _: Output.Type, socket: String, timeout: Duration
   ) async throws -> Output {
     let payload = try JSONEncoder().encode(input)
@@ -105,7 +105,7 @@ public enum NodeControl: Sendable {
 }
 
 public func runNode(
-  configurationPath: String, socket: String, services: [ServiceInstaller], onReady: @Sendable (NodeStatus) -> Void
+  configurationPath: String, socket: String, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
   let configuration = try await NodeConfiguration.load(path: configurationPath)
   try await withSocketLease(at: socket) {
@@ -119,7 +119,7 @@ public func runNode(
 
 private func runNode(
   configuration: NodeConfiguration, configurationPath: String, socket: String, services: [ServiceInstaller],
-  onReady: @Sendable (NodeStatus) -> Void
+  onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
   let transportTimeout = NodeRuntime.transportTimeoutMilliseconds(configuration: configuration)
   let system = try await TCPActorSystem(
@@ -137,7 +137,7 @@ private func runNode(
         _ = try? await FileSystem.shared.removeItem(at: FilePath(socket), strategy: .sequential, recursively: false)
       }
     }
-    onReady(await runtime.status())
+    onReady(await runtime.identity)
     try await withThrowingTaskGroup(of: Void.self) { tasks in
       tasks.addTask { try await runtime.runMembership() }
       tasks.addTask {

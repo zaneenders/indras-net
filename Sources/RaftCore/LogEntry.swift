@@ -1,13 +1,13 @@
-public import Foundation
+package import Foundation
 
-public struct LogEntry: Codable, Equatable, Sendable {
-  public let term: Term
-  public let command: Data
-  public let request: RequestIdentity?
-  public let isNoOp: Bool
-  public let membership: ClusterMembership?
+package struct LogEntry: Codable, Equatable, Sendable {
+  package let term: Term
+  package let command: Data
+  package let request: RequestIdentity?
+  package let isNoOp: Bool
+  package let membership: ClusterMembership?
 
-  public init(term: Term, command: Data, request: RequestIdentity?, isNoOp: Bool) {
+  package init(term: Term, command: Data, request: RequestIdentity?, isNoOp: Bool) {
     self.term = term
     self.command = command
     self.request = request
@@ -15,7 +15,7 @@ public struct LogEntry: Codable, Equatable, Sendable {
     self.membership = nil
   }
 
-  public init(term: Term, membership: ClusterMembership) {
+  package init(term: Term, membership: ClusterMembership) {
     self.term = term
     self.command = Data()
     self.request = nil
@@ -27,7 +27,7 @@ public struct LogEntry: Codable, Equatable, Sendable {
     case term, command, request, isNoOp, membership
   }
 
-  public init(from decoder: any Decoder) throws {
+  package init(from decoder: any Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     term = try container.decode(Term.self, forKey: .term)
     command = try container.decode(Data.self, forKey: .command)
@@ -36,7 +36,7 @@ public struct LogEntry: Codable, Equatable, Sendable {
     membership = try container.decodeIfPresent(ClusterMembership.self, forKey: .membership)
   }
 
-  public var encodedLength: Int {
+  package var encodedLength: Int {
     14 + command.count + (request.map { 12 + $0.client.utf8.count } ?? 0) + (membership?.encodedLength ?? 0)
   }
 }

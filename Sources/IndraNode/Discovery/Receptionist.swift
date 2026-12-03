@@ -2,7 +2,7 @@ import Distributed
 import Foundation
 import TCPActorSystem
 
-public actor Receptionist {
+package actor Receptionist {
   private static let registrationLimit = 1024
   private let system: TCPActorSystem
   private let cluster: String
@@ -41,7 +41,7 @@ public actor Receptionist {
     return try await run(payload)
   }
 
-  public func registerCommand<Input: Codable & Sendable, Output: Codable & Sendable>(
+  package func registerCommand<Input: Codable & Sendable, Output: Codable & Sendable>(
     _ name: String, run: @escaping @Sendable (Input) async throws -> Output
   ) throws {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
@@ -53,7 +53,7 @@ public actor Receptionist {
     }
   }
 
-  public func register<Act>(_ actor: Act, with key: ServiceKey<Act>) throws {
+  package func register<Act>(_ actor: Act, with key: ServiceKey<Act>) throws {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
     let registration = ServiceRegistration(key: key.name, actorType: String(reflecting: Act.self), address: actor.id)
     try registration.validate(owner: node)
@@ -67,7 +67,7 @@ public actor Receptionist {
     notifyWatchers()
   }
 
-  public func registerQuery<Act, Value: Codable & Sendable>(
+  package func registerQuery<Act, Value: Codable & Sendable>(
     _ actor: Act, with key: ServiceKey<Act>, timeout: Duration,
     sample: @escaping @Sendable (Act, String) async throws -> Value
   ) throws {
@@ -89,19 +89,19 @@ public actor Receptionist {
     }
   }
 
-  public func unregister<Act>(_ actor: Act, from key: ServiceKey<Act>) {
+  package func unregister<Act>(_ actor: Act, from key: ServiceKey<Act>) {
     let registration = ServiceRegistration(key: key.name, actorType: String(reflecting: Act.self), address: actor.id)
     guard local.removeValue(forKey: registration) != nil else { return }
     revision += 1
     notifyWatchers()
   }
 
-  public func lookup<Act>(_ key: ServiceKey<Act>) throws -> [Act] {
+  package func lookup<Act>(_ key: ServiceKey<Act>) throws -> [Act] {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
     return try registrations(for: key).map { try Act.resolve(id: $0.address, using: system) }
   }
 
-  public func watch<Act>(_ key: ServiceKey<Act>) throws -> AsyncStream<[Act]> {
+  package func watch<Act>(_ key: ServiceKey<Act>) throws -> AsyncStream<[Act]> {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
     let id = UUID()
     let (stream, continuation) = AsyncStream<[Act]>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -120,7 +120,7 @@ public actor Receptionist {
     return stream
   }
 
-  public func services() -> [DiscoveredService] {
+  package func services() -> [DiscoveredService] {
     let owned = local.keys.map { DiscoveredService(node: node, registration: $0) }
     let discovered = peers.values.flatMap { peer in
       (peer.snapshot?.registrations ?? []).map {

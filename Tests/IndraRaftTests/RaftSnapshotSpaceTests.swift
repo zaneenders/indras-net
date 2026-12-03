@@ -20,6 +20,69 @@ import Glibc
 #endif
 
 struct RaftSnapshotSpaceTests {
+  enum LocalQuery: CaseIterable, Sendable {
+    case status, log, snapshot
+
+    func snapshotIndex(on host: RaftHost) async throws -> LogIndex? {
+      switch self {
+      case .status:
+        guard case .status(let status) = try await host.execute(.status) else { return nil }
+        return status.snapshotIndex
+      case .log:
+        return try await host.inspectLog(before: nil).compactedThrough
+      case .snapshot:
+        return try await host.inspectSnapshot(cursor: nil)?.index
+      }
+    }
+  }
+
+  @Test(arguments: LocalQuery.allCases)
+  func localQueryTimesOutWhileSnapshotPublicationIsPaused(query: LocalQuery) async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let replica = root.appending("replica")
+      try await FileSystem.shared.createDirectory(
+        at: replica, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+      let source = try await RaftStorage.open(in: root, node: "leader", cluster: "test", storeID: "leader")
+      defer { try? await source.close() }
+      let snapshot = try await Self.snapshotRequest(in: source, index: 2, value: "installed")
+      let (publication, started) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let (release, resume) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let follower = try await RaftHost.open(
+        in: replica, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
+        beforeSnapshotCommit: {
+          started.yield(())
+          try await withDeadline(
+            deadline: .now + .seconds(3), timeoutError: IndraError("Local query timeout stalled snapshot publication")
+          ) {
+            var iterator = release.makeAsyncIterator()
+            _ = await iterator.next()
+          }
+        })
+      defer { await follower.stop() }
+      async let install: InstallSnapshot.Reply = {
+        defer { started.finish() }
+        return try await follower.install(snapshot, now: { .now })
+      }()
+      defer { resume.finish() }
+      var iterator = publication.makeAsyncIterator()
+      try #require(await iterator.next() != nil)
+
+      async let waitingIndex = query.snapshotIndex(on: follower)
+      await #expect(throws: RPCError.timedOut) {
+        try await withDeadline(deadline: .now + .milliseconds(100), timeoutError: RPCError.timedOut) {
+          try await query.snapshotIndex(on: follower)
+        }
+      }
+      resume.finish()
+      let installed = try await install
+      #expect(installed.installed)
+      let publishedIndex = try await waitingIndex
+      #expect(publishedIndex == snapshot.lastIncludedIndex)
+    }
+  }
+
   @Test(arguments: [false, true])
   func handlesDiskExhaustionDuringSnapshotPublication(uncertain: Bool) async throws {
     try await FileSystem.shared.withTemporaryDirectory(
@@ -28,7 +91,7 @@ struct RaftSnapshotSpaceTests {
       let replica = root.appending("replica")
       try await FileSystem.shared.createDirectory(
         at: replica, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
-      let source = try await RaftStorage.open(in: root, node: "leader", cluster: "test")
+      let source = try await RaftStorage.open(in: root, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await source.close() }
       let old = try await Self.snapshotRequest(in: source, index: 1, value: "old")
       let new = try await Self.snapshotRequest(in: source, index: 2, value: "new")
@@ -36,7 +99,8 @@ struct RaftSnapshotSpaceTests {
       let cause = DiskBTreeError.IOFailure.posix(errno: ENOSPC)
       let failure = uncertain ? DiskBTreeError.recoveryRequired(cause: cause) : .io(cause: cause)
       let follower = try await RaftHost.open(
-        in: replica, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: {
+        in: replica, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
+        beforeSnapshotCommit: {
           let attempt = attempts.withLock { count in
             count += 1
             return count
@@ -55,7 +119,9 @@ struct RaftSnapshotSpaceTests {
         return
       }
 
-      await #expect(throws: RaftServiceError.insufficientSnapshotSpace) { try await follower.install(new, now: { now }) }
+      await #expect(throws: RaftServiceError.insufficientSnapshotSpace) {
+        try await follower.install(new, now: { now })
+      }
       #expect(try await follower.inspectSnapshot(cursor: nil) == oldPage)
       #expect(try await snapshotNames(in: replica).count == 1)
       let heartbeat = AppendEntries.Args(
@@ -83,7 +149,8 @@ struct RaftSnapshotSpaceTests {
     ) { _, directory in
       let attempts = Mutex<[ContinuousClock.Instant]>([])
       let host = try await RaftHost.open(
-        in: directory, node: "leader", cluster: "test", mode: .bootstrap, beforeSnapshotCommit: {
+        in: directory, node: "leader", cluster: "test", storeID: "leader", mode: .bootstrap,
+        beforeSnapshotCommit: {
           let count = attempts.withLock { times in
             times.append(.now)
             return times.count
@@ -114,7 +181,8 @@ struct RaftSnapshotSpaceTests {
       let identity = NodeIdentity(id: UUID(), name: "leader", endpoint: system.endpoint, build: nil)
       let receptionist = Receptionist(system: system, cluster: "test", node: identity)
       defer { await receptionist.shutdown() }
-      await host.start(transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test"))
+      await host.start(
+        transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test", storeID: "leader"))
       let deadline = ContinuousClock.now + RaftHost.snapshotRetryDelay + .seconds(5)
       while ContinuousClock.now < deadline {
         if let snapshot = try await host.inspectSnapshot(cursor: nil) {
@@ -135,7 +203,8 @@ struct RaftSnapshotSpaceTests {
   private static func snapshotRequest(in storage: RaftStorage, index: LogIndex, value: String) async throws
     -> InstallSnapshot.Args
   {
-    let membership = ClusterMembership(voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [])
+    let membership = ClusterMembership(
+      voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [], operation: nil)
     let boundary = RaftSnapshotFile.Boundary(index: index, term: 1, membership: membership)
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)

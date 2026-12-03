@@ -1,1 +1,1 @@
-public typealias LogIndex = UInt64
+package typealias LogIndex = UInt64

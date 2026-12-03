@@ -15,7 +15,7 @@ struct Indra: AsyncParsableCommand {
     version: BuildIdentity.current.summary,
     subcommands: [
       Initialize.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self, Ping.self,
-      Join.self, Reload.self, SetuCommand.self, RaftCommand.self
+      Join.self, Reload.self, SetuCommand.self, RaftCommand.self, JobsCommand.self
     ])
 }
 
@@ -29,19 +29,49 @@ struct Initialize: AsyncParsableCommand {
   @Option(help: "Configuration file.") var config: String?
   @Option(help: "Node name.") var name = ProcessInfo.processInfo.hostName
   @Option(help: "Cluster name.") var cluster = "indra"
+  @Option(name: .customLong("store-id"), help: "UUID shared by all clients and replicas of this store.")
+  var storeID: String
+  @Option(help: "Original bootstrap node UUID for a client or joining replica.") var bootstrapNode: String?
+  @Option(help: "Existing absolute directory for a local store replica.") var replicaDirectory: String?
+  @Option(help: "Replica startup mode (bootstrap or join).") var replicaStartup: String?
   @Option(help: "Address to bind.") var listenHost = "127.0.0.1"
   @Option(help: "Address other nodes can reach.") var advertisedHost = "127.0.0.1"
   @Option(help: "TCP port.") var port = 7331
   @Option(help: "Seed host:port; repeat for multiple seeds.") var seed: [String] = []
 
   func run() async throws {
+    guard let storeID = UUID(uuidString: storeID) else { throw ValidationError("Expected a UUID for --store-id") }
+    let hosting: ReplicaHosting
+    switch (replicaDirectory, replicaStartup) {
+    case (nil, nil):
+      hosting = .client(bootstrapNode: try requiredBootstrapNode())
+    case (let directory?, "join"):
+      hosting = .replica(directory: directory, startup: .join(bootstrapNode: try requiredBootstrapNode()))
+    case (let directory?, "bootstrap"):
+      guard bootstrapNode == nil else {
+        throw ValidationError("--bootstrap-node applies only to clients and joining replicas")
+      }
+      hosting = .replica(directory: directory, startup: .bootstrap)
+    case (_?, _?):
+      throw ValidationError("Specify bootstrap or join with --replica-startup")
+    default:
+      throw ValidationError("Specify both --replica-directory and --replica-startup for a replica")
+    }
     let configuration = NodeConfiguration(
-      version: 1, id: UUID(), name: name, cluster: cluster, listenHost: listenHost, advertisedHost: advertisedHost,
+      version: 1, id: UUID(), name: name, cluster: cluster, storeID: storeID, replicaHosting: hosting,
+      listenHost: listenHost, advertisedHost: advertisedHost,
       port: port, seeds: try seed.map { try PeerAddress($0) }, probeIntervalMilliseconds: 3000,
       requestTimeoutMilliseconds: 2000)
     let config = try await NodePaths.configuration(override: config)
     try await configuration.save(path: config, overwrite: false)
     print("Created \(config)")
+  }
+
+  private func requiredBootstrapNode() throws -> UUID {
+    guard let bootstrapNode, let id = UUID(uuidString: bootstrapNode) else {
+      throw ValidationError("Specify the store's original bootstrap node UUID with --bootstrap-node")
+    }
+    return id
   }
 }
 
@@ -51,21 +81,18 @@ struct Daemon: AsyncParsableCommand {
   @Option(help: "Configuration file.") var config: String?
   @Option(help: "Private control socket (or INDRA_SOCKET).") var socket: String?
   @OptionGroup var setu: SetuOptions
-  @OptionGroup var raft: RaftOptions
 
   func run() async throws {
     let config = try await NodePaths.configuration(override: config)
     let socket = try await NodePaths.socket(override: socket)
     let setuServices = try setu.installer().map { [$0] } ?? []
-    let services: [ServiceInstaller] = [HealthService.install, try raft.installer()] + setuServices
+    let services: [ServiceInstaller] = [StoreService.install, HealthService.install] + setuServices
     let signals = await UnixSignalsSequence(trapping: [.sigint, .sigterm])
     do {
       try await withThrowingTaskGroup(of: Void.self) { tasks in
         tasks.addTask {
-          try await runNode(configurationPath: config, socket: socket, services: services) { status in
-            print(
-              "indra \(status.node.name) ready at \(status.node.endpoint.host):\(status.node.endpoint.port); control: \(socket)"
-            )
+          try await runNode(configurationPath: config, socket: socket, services: services) { node in
+            print("indra \(node.name) ready at \(node.address.host):\(node.address.port); control: \(socket)")
           }
         }
         tasks.addTask {

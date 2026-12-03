@@ -92,18 +92,31 @@ struct MonitorRaftInspection {
     switch reply {
     case .log(let page):
       return page.entries.map { entry in
-        let state = entry.index <= page.appliedIndex ? "applied" :
-          entry.index <= page.commitIndex ? "committed" : "uncommitted"
+        let state =
+          entry.index <= page.appliedIndex ? "applied" : entry.index <= page.commitIndex ? "committed" : "uncommitted"
         let operation: String
         switch entry.operation {
         case .put(let key, let value): operation = "put \(String(reflecting: key)) = \(Self.label(value))"
         case .delete(let key): operation = "delete \(String(reflecting: key))"
+        case .batch(let writes, let jobs, let jobIDs):
+          let ids = (jobIDs ?? []).map(\.uuidString)
+          operation =
+            "batch · writes \(writes) · jobs \(jobs)" + (ids.isEmpty ? "" : " · " + ids.joined(separator: ", "))
+        case .job(let summary, _, let action):
+          switch action {
+          case nil, .enqueue: operation = summary
+          case .claim(let worker, let attempt):
+            operation = "\(summary) · worker \(worker)" + (attempt.map { " · attempt \($0)" } ?? "")
+          case .renew(let token), .expire(let token): operation = "\(summary) · token \(token)"
+          case .finish(let token, let outcome): operation = "\(summary) · token \(token) · \(outcome)"
+          }
         case .membership(let config):
-          operation = "membership · \(config.voters.count) voters · \(config.readers.count) learners"
+          operation =
+            "membership · \(config.voters.count) voters · \(config.readers.count) learners"
             + (config.previousVoters.map { " · joint with \($0.count) previous voters" } ?? "")
         case .noOp: operation = "no-op"
         }
-        return "#\(entry.index)  term \(entry.term)  \(state)  \(operation)"
+        return "#\(entry.index)  term \(entry.term)  \(state)  \(operation)" + (entry.result.map { " · \($0)" } ?? "")
       }
     case .snapshot(let page?):
       return page.values.map { "\(String(reflecting: $0.key)) = \(Self.label($0.value))" }
@@ -163,7 +176,8 @@ final class MonitorRaftWrite {
     if pending != nil { return "" }
     switch focus {
     case .key:
-      return key.inserting ? "Enter Continue   Tab Value type   Esc Normal mode" : "i Edit key   Enter Continue   :q Close"
+      return key.inserting
+        ? "Enter Continue   Tab Value type   Esc Normal mode" : "i Edit key   Enter Continue   :q Close"
     case .format:
       return "h/l Choose value type   Enter Continue   Shift+Tab Key"
     case .value where format == .dictionary:
@@ -220,13 +234,13 @@ final class MonitorRaftWrite {
     }
     let field = focus == .key ? key : value
     let fieldBrowsing = editingDictionary ? dictionary.isBrowsing : (focus == .format || !field.inserting)
-    if input == .character(":"), (modifiers.isEmpty || modifiers == .shift), fieldBrowsing {
+    if input == .character(":"), modifiers.isEmpty || modifiers == .shift, fieldBrowsing {
       commandLine = try? TextInput("", capacity: 16)
       dictionary.leaveEditing()
       updateEditorFocus()
       return .redraw
     }
-    if input == .tab, (modifiers.isEmpty || modifiers == .shift) {
+    if input == .tab, modifiers.isEmpty || modifiers == .shift {
       guard !editingDictionary || dictionary.isBrowsing else { return .ignored }
       let next = focus.rawValue + (modifiers == .shift ? -1 : 1)
       selectFocus(Focus.allCases[(next + Focus.allCases.count) % Focus.allCases.count], insert: true)
@@ -326,8 +340,9 @@ struct MonitorRaftAction: Sendable {
         case .inspect(let request):
           outcome = .inspection(try await RaftClient.inspect(request, socket: socket))
         case .put(let command):
-          outcome = .committed(try await RaftClient.put(
-            key: command.key, value: command.value, group: command.group, requestID: command.id, socket: socket))
+          outcome = .committed(
+            try await RaftClient.put(
+              key: command.key, value: command.value, group: command.group, requestID: command.id, socket: socket))
         }
       } catch {
         guard !Task.isCancelled else { return }

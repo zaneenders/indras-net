@@ -54,9 +54,12 @@ struct RecoveryTests {
   }
 
   @Test func durableMembershipRequiresACommittedJointEntryBeforeFinalization() throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
-    let joint = ClusterMembership(voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [])
-    let final = ClusterMembership(voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: ["c"])
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [], operation: nil)
+    let joint = ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: ["a", "b", "c"], readers: [], retiredVoters: [], operation: nil)
+    let final = ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: ["c"], operation: nil)
     let finalEntry = LogEntry(term: 1, membership: final)
     let log = Log.sentinel + [LogEntry(term: 1, membership: joint), finalEntry]
     let persisted = PersistentState(
@@ -80,7 +83,8 @@ struct RecoveryTests {
 
   @Test func durableSnapshotMustMatchTheLogTermAndMembershipAtItsBoundary() throws {
     let membership = RaftFixture.threeVoters
-    let differentMembership = ClusterMembership(voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: [])
+    let differentMembership = ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
     let log = [LogEntry(term: 1, membership: membership)]
     for snapshot in [
       RaftSnapshot(
@@ -101,14 +105,19 @@ struct RecoveryTests {
   }
 
   @Test func restoredSnapshotKeepsRetiredVotersOut() throws {
-    let initial = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [])
-    let joint = ClusterMembership(voters: ["a", "b", "d"], oldVoters: initial.voters, readers: [], retiredVoters: [])
-    let final = ClusterMembership(voters: joint.voters, oldVoters: nil, readers: [], retiredVoters: ["c"])
+    let initial = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["d"], retiredVoters: [], operation: nil)
+    let joint = ClusterMembership(
+      voters: ["a", "b", "d"], oldVoters: initial.voters, readers: [], retiredVoters: [], operation: nil)
+    let final = ClusterMembership(
+      voters: joint.voters, oldVoters: nil, readers: [], retiredVoters: ["c"], operation: nil)
     var voter = RaftFixture.follower(
-      membership: initial, term: 1, entries: [LogEntry(term: 1, membership: joint), LogEntry(term: 1, membership: final)],
+      membership: initial, term: 1,
+      entries: [LogEntry(term: 1, membership: joint), LogEntry(term: 1, membership: final)],
       commitIndex: 2)
-    voter.recordSnapshot(RaftSnapshot(
-      lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: Data(), requests: [], membership: final))
+    voter.recordSnapshot(
+      RaftSnapshot(
+        lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: Data(), requests: [], membership: final))
     voter.compactLog()
     let saved = try JSONDecoder().decode(PersistentState.self, from: JSONEncoder().encode(voter.persistentState))
     try saved.validate(node: "a", previouslyValidatedSnapshot: nil)
@@ -119,7 +128,8 @@ struct RecoveryTests {
     let voteReply = restored.receiveRequestVote("c", vote)
     #expect(voteReply == [.sendRequestVoteReply(to: "c", term: 1, voteGranted: false)])
     let heartbeat = AppendEntries.Args(
-      term: 2, leaderId: "c", prevLogIndex: 2, prevLogTerm: 1, entries: [], leaderCommit: 2, rpcId: 0, traceHeaders: [:])
+      term: 2, leaderId: "c", prevLogIndex: 2, prevLogTerm: 1, entries: [], leaderCommit: 2, rpcId: 0, traceHeaders: [:]
+    )
     let appendReply = restored.receiveAppendEntries("c", heartbeat)
     #expect(appendReply == [.sendAppendEntriesReply(to: "c", term: 1, success: false, compactedPrefix: nil)])
     let snapshot = InstallSnapshot.Args(
@@ -129,13 +139,18 @@ struct RecoveryTests {
     #expect(!accepted)
     #expect(restored.persistentState == saved)
 
-    let missingRetirements = ClusterMembership(voters: final.voters, oldVoters: nil, readers: [], retiredVoters: [])
-    let installed = restored.installSnapshot(RaftSnapshot(
-      lastIncludedIndex: 3, lastIncludedTerm: 1, applicationState: Data(), requests: [],
-      membership: missingRetirements))
+    let missingRetirements = ClusterMembership(
+      voters: final.voters, oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
+    let installed = restored.installSnapshot(
+      RaftSnapshot(
+        lastIncludedIndex: 3, lastIncludedTerm: 1, applicationState: Data(), requests: [],
+        membership: missingRetirements))
     #expect(!installed)
     _ = try RaftFixture.elect(&restored)
-    #expect(throws: MembershipChangeError.invalidConfiguration) { try restored.addReader("c") }
+    #expect(throws: MembershipChangeError.invalidConfiguration) {
+      try restored.beginMembershipChange(
+        RaftFixture.intent(from: final.voters, to: final.voters.union(["c"])), readers: [])
+    }
   }
 
   @Test func snapshotReceiptsAreUniqueAndReferToIncludedEntries() throws {

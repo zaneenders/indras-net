@@ -1,13 +1,13 @@
-public import NIOCore
+package import NIOCore
 
 /// One duplex socket with scoped ownership and a single inbound consumer.
-public final class Connection: Sendable {
+package final class Connection: Sendable {
   private let asyncChannel: NIOAsyncChannel<Frame, Frame>
   private let events: NIOLoopBound<ConnectionEvents>
   private let writes: NIOLoopBound<ConnectionWrites>
 
   /// The underlying NIO channel, for addresses, channel options, and explicit closure.
-  public var channel: any Channel { asyncChannel.channel }
+  package var channel: any Channel { asyncChannel.channel }
 
   init(channel: any Channel) throws {
     let writes = ConnectionWrites()
@@ -30,7 +30,7 @@ public final class Connection: Sendable {
   }
 
   /// Drains queued writer output on success and closes the connection when the scope exits.
-  public func executeThenClose<Result: Sendable>(
+  package func executeThenClose<Result: Sendable>(
     _ body: @Sendable (NIOAsyncChannelInboundStream<Frame>, NIOAsyncChannelOutboundWriter<Frame>) async throws -> Result
   ) async throws -> Result {
     defer { withExtendedLifetime(self) {} }

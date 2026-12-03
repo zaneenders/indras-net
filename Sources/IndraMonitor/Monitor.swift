@@ -157,7 +157,7 @@ struct MonitorModel: Sendable {
     guard tab != next else { return }
     tab = next
     guard next == .raft else { return }
-    if (lastSwimSelection != selectedProcess || (raftGroupID == nil && raftReplicaID == nil)),
+    if lastSwimSelection != selectedProcess || (raftGroupID == nil && raftReplicaID == nil),
       case .responded(let status) = selectedRaftReport
     {
       raftGroupID = status.group
@@ -209,7 +209,8 @@ struct MonitorModel: Sendable {
     precondition(session.consume(pings.updates, at: 3) { [self] result in model.manualPing = result })
     let requests = raftRequests
     let results = raftResults
-    precondition(session.startTask(at: 4) { await MonitorRaftAction.run(socket: socket, requests: requests, results: results) })
+    precondition(
+      session.startTask(at: 4) { await MonitorRaftAction.run(socket: socket, requests: requests, results: results) })
     precondition(session.consume(results, at: 5) { [self] result in receiveRaftAction(result) })
   }
 
@@ -232,7 +233,8 @@ struct MonitorModel: Sendable {
 
   func event(_ event: borrowing ScreenEvent, copyBuffer: inout CopyBuffer) -> ScreenUpdate {
     switch event {
-    case .key(let key, let modifiers) where key == .control(.c)
+    case .key(let key, let modifiers)
+    where key == .control(.c)
       || (key == .character("c") && modifiers.contains(.control)):
       return .quit
     default: break
@@ -349,7 +351,8 @@ struct MonitorModel: Sendable {
       case .character("l"), .character("s"), .character("S"):
         let kind: MonitorRaftInspection.Kind = key == .character("l") ? .log : .snapshot
         guard inspection.kind != kind, inspection.pending == nil else { return .none }
-        inspection = MonitorRaftInspection(kind: kind, group: inspection.group, peer: inspection.peer, name: inspection.name)
+        inspection = MonitorRaftInspection(
+          kind: kind, group: inspection.group, peer: inspection.peer, name: inspection.name)
         inspect(&inspection)
       case .left: inspection.pan(-16)
       case .right: inspection.pan(16)

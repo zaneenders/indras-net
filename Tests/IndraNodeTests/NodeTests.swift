@@ -1,8 +1,10 @@
 import Foundation
 import IndraHealth
+import IndraRaft
 import IndraSetu
 import NIOCore
 import Networking
+import Synchronization
 import TCPActorSystem
 import Testing
 import _NIOFileSystem
@@ -11,6 +13,38 @@ import _NIOFileSystem
 
 @Suite(.timeLimit(.minutes(1)))
 struct NodeTests {
+  @Test func clientInstallerCanReadTheSeededStoreBeforeReadiness() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, store in
+      var replicaConfiguration = makeConfiguration(name: "replica", seeds: [])
+      replicaConfiguration.replicaHosting = .replica(directory: store.string, startup: .bootstrap)
+      let seedGreeting: ServiceInstaller = { context in
+        var batch = StateBatch()
+        batch.put("greeting", value: "Hello")
+        try await context.state.commit(batch, requestID: UUID())
+      }
+      let replica = try await TestDaemon.start(
+        configuration: replicaConfiguration, services: [StoreService.install, seedGreeting])
+      defer { try? await replica.stop() }
+
+      var clientConfiguration = makeConfiguration(name: "client", seeds: [replica.address])
+      clientConfiguration.storeID = replicaConfiguration.storeID
+      clientConfiguration.replicaHosting = .client(bootstrapNode: replica.identity.id)
+      clientConfiguration.probeIntervalMilliseconds = 60_000
+      let installGreeter: ServiceInstaller = { context in
+        let greeting = try #require(try await context.state.value(for: "greeting"))
+        try await context.receptionist.registerCommand("greet") { (name: String) in "\(greeting), \(name)" }
+      }
+      let client = try await TestDaemon.start(
+        configuration: clientConfiguration, services: [StoreService.install, installGreeter])
+      defer { try? await client.stop() }
+      let greeting = try await NodeControl.command(
+        "greet", input: "Indra", returning: String.self, socket: client.socket, timeout: .seconds(3))
+      #expect(greeting == "Hello, Indra")
+    }
+  }
+
   @Test(arguments: ["127.0.0.1", "localhost"])
   func unavailableSeedRetriesAndRestartKeepsStableNodeIdentity(seedHost: String) async throws {
     let reservation = try await TCP.listen(host: "127.0.0.1", port: 0)
@@ -584,6 +618,41 @@ struct NodeTests {
     }
   }
 
+  @Test func cancellationDuringServiceInstallationReleasesTheNodeBeforeReadiness() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let config = root.appending("node.json").string
+      let socket = root.appending("run/control.sock")
+      try await makeConfiguration(name: "installing", seeds: []).save(path: config, overwrite: false)
+      let (installation, entered) = AsyncStream<ActorEndpoint>.makeStream(bufferingPolicy: .bufferingOldest(1))
+      let stopped = Mutex(false)
+      let installer: ServiceInstaller = { context in
+        try await context.onShutdown { stopped.withLock { $0 = true } }
+        entered.yield(context.actorSystem.endpoint)
+        try await Task.sleep(for: .seconds(30))
+      }
+      let node = Task {
+        defer { entered.finish() }
+        try await runNode(configurationPath: config, socket: socket.string, services: [installer]) { _ in
+          Issue.record("A node with an unfinished installer reported readiness")
+        }
+      }
+      defer {
+        node.cancel()
+        _ = await node.result
+      }
+      var events = installation.makeAsyncIterator()
+      let endpoint = try #require(await events.next())
+      #expect(try await FileSystem.shared.info(forFileAt: socket, infoAboutSymbolicLink: true) == nil)
+      node.cancel()
+      do { try await node.value } catch is CancellationError {}
+      #expect(stopped.withLock { $0 })
+      let listener = try await TCP.listen(host: endpoint.host, port: endpoint.port)
+      try await listener.channel.close()
+    }
+  }
+
   @Test func duplicateDaemonCannotRemoveLiveSocketAndIdleClientsDoNotBlockShutdown() async throws {
     let daemon = try await TestDaemon.start(configuration: makeConfiguration(name: "first", seeds: []), services: [])
     do {
@@ -617,7 +686,8 @@ private struct TestDaemon: Sendable {
     let socket = root.appending("run/control.sock").string
     do {
       try await configuration.save(path: config, overwrite: false)
-      let (events, ready) = AsyncThrowingStream<NodeStatus, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
+      let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(
+        bufferingPolicy: .bufferingNewest(1))
       let task = Task {
         do {
           try await runNode(configurationPath: config, socket: socket, services: services) {
@@ -631,8 +701,8 @@ private struct TestDaemon: Sendable {
       }
       do {
         var iterator = events.makeAsyncIterator()
-        let status = try #require(try await iterator.next())
-        return Self(config: config, socket: socket, root: root, identity: status.node, task: task)
+        let identity = try #require(try await iterator.next())
+        return Self(config: config, socket: socket, root: root, identity: identity, task: task)
       } catch {
         task.cancel()
         _ = try? await task.value

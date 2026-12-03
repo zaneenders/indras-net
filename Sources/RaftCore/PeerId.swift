@@ -1,1 +1,1 @@
-public typealias PeerId = String
+package typealias PeerId = String

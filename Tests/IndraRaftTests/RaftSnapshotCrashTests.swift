@@ -25,7 +25,8 @@ struct RaftSnapshotCrashTests {
     ) { _, directory in
       let oldRequest = UUID()
       let newRequest = UUID()
-      let storage = try await RaftStorage.open(in: directory, node: Self.node, cluster: Self.cluster)
+      let storage = try await RaftStorage.open(
+        in: directory, node: Self.node, cluster: Self.cluster, storeID: Self.node)
       let oldFile: RaftSnapshotFile
       do {
         defer { try? await storage.close() }
@@ -38,7 +39,8 @@ struct RaftSnapshotCrashTests {
       let path = directory.string
       try await #require(processExitsWith: .exitCode(42)) {
         [path = path as String, newRequest = newRequest as UUID, afterCommit = afterCommit as Bool] in
-        let storage = try await RaftStorage.open(in: FilePath(path), node: Self.node, cluster: Self.cluster)
+        let storage = try await RaftStorage.open(
+          in: FilePath(path), node: Self.node, cluster: Self.cluster, storeID: Self.node)
         let previous = try await storage.load().state
         let (state, file) = try await Self.sealSnapshot(in: storage, at: 2, request: newRequest, value: "new")
         if afterCommit {
@@ -50,7 +52,8 @@ struct RaftSnapshotCrashTests {
       let filesBeforeRecovery = try await snapshotNames(in: directory)
       #expect(filesBeforeRecovery.count == 2)
       #expect(filesBeforeRecovery.contains(oldFile.image.name))
-      let reopened = try await RaftStorage.open(in: directory, node: Self.node, cluster: Self.cluster)
+      let reopened = try await RaftStorage.open(
+        in: directory, node: Self.node, cluster: Self.cluster, storeID: Self.node)
       defer { try? await reopened.close() }
       let loaded = try await reopened.load()
       let snapshot = try #require(loaded.snapshot)
@@ -79,13 +82,14 @@ struct RaftSnapshotCrashTests {
   private static func sealSnapshot(
     in storage: RaftStorage, at index: LogIndex, request: UUID, value: String
   ) async throws -> (PersistentState, RaftSnapshotFile) {
-    let membership = ClusterMembership(voters: [node], oldVoters: nil, readers: [], retiredVoters: [])
+    let membership = ClusterMembership(voters: [node], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
     let boundary = RaftSnapshotFile.Boundary(index: index, term: 1, membership: membership)
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
     try await writer.write(boundary)
     try await writer.write(RaftSnapshotValue(key: "key", value: .string(value)))
-    let receipt = RaftReceipt(digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil)
+    let receipt = RaftReceipt(
+      digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil, outcome: nil)
     try await writer.write(RaftSnapshotFile.Receipt(id: request, result: receipt))
     let image = try await writer.finish(values: 1, receipts: 1)
     try await storage.sealSnapshotDraft(draft)

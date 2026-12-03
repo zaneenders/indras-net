@@ -62,7 +62,8 @@ struct ClientSubmissionTests {
 
   @Test func payloadLimitIncludesTheRequestIdentityAndLongestMemberID() throws {
     let reader = "longer-reader-id"
-    let membership = ClusterMembership(voters: ["a", "b", "c"], oldVoters: nil, readers: [reader], retiredVoters: [])
+    let membership = ClusterMembership(
+      voters: ["a", "b", "c"], oldVoters: nil, readers: [reader], retiredVoters: [], operation: nil)
     var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
     let identity = RequestIdentity(client: "longer-client-id", requestId: 1)
@@ -91,7 +92,7 @@ struct ClientSubmissionTests {
 
   @Test(arguments: [false, true])
   func retryUsesTheSnapshotReceiptAfterCompaction(restart: Bool) throws {
-    let membership = ClusterMembership(voters: ["a"], oldVoters: nil, readers: [], retiredVoters: [])
+    let membership = ClusterMembership(voters: ["a"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
     var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
     _ = leader.onTimerTick()
     let request = ClientSubmit.Args(requestId: 7, command: Data([1]), traceHeaders: [:])

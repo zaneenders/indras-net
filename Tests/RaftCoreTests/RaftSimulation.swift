@@ -35,7 +35,8 @@ struct RaftSimulation {
   static func empty(voters: [PeerId], seed: UInt64) throws -> Self {
     let state = PersistentState(
       currentTerm: 0, votedFor: nil, log: .sentinel, commitIndex: 0, logBaseIndex: 0, snapshot: nil,
-      initialMembership: ClusterMembership(voters: OrderedSet(voters), oldVoters: nil, readers: [], retiredVoters: []))
+      initialMembership: ClusterMembership(
+        voters: OrderedSet(voters), oldVoters: nil, readers: [], retiredVoters: [], operation: nil))
     return try Self(states: Dictionary(uniqueKeysWithValues: voters.map { ($0, state) }), seed: seed)
   }
 

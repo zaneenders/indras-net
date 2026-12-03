@@ -18,9 +18,8 @@ let package = Package(
   name: "IndrasNet",
   platforms: [.macOS(.v27)],
   products: [
-    .library(name: "Networking", targets: ["Networking"]),
-    .library(name: "TCPActorSystem", targets: ["TCPActorSystem"]),
     .library(name: "IndraNode", targets: ["IndraNode"]),
+    .library(name: "IndraRaft", targets: ["IndraRaft"]),
     .executable(name: "indra", targets: ["IndraCLI"])
   ],
   dependencies: [
@@ -71,6 +70,18 @@ let package = Package(
         .product(name: "ProfileRecorder", package: "swift-profile-recorder")
       ],
       path: "Benchmarks/BTreeBenchmarks",
+      swiftSettings: sharedSwiftSettings
+    ),
+    .executableTarget(
+      name: "IndraDemo",
+      dependencies: [
+        "IndraNode", "IndraRaft",
+        .product(name: "Slate", package: "slate"),
+        .product(name: "ArgumentParser", package: "swift-argument-parser"),
+        .product(name: "UnixSignals", package: "swift-service-lifecycle"),
+        .product(name: "_NIOFileSystem", package: "swift-nio")
+      ],
+      path: "Examples/IndraDemo",
       swiftSettings: sharedSwiftSettings
     ),
     .target(

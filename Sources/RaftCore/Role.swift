@@ -1,4 +1,4 @@
-public enum Role: Equatable, Sendable {
+package enum Role: Equatable, Sendable {
   case follower
   case leader
   case candidate

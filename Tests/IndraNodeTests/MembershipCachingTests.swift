@@ -557,7 +557,7 @@ func withTestRuntime(
 
 private func cacheConfiguration(name: String, port: Int) -> NodeConfiguration {
   NodeConfiguration(
-    version: 1, id: UUID(), name: name, cluster: "cache-tests", listenHost: "127.0.0.1",
-    advertisedHost: "127.0.0.1", port: port, seeds: [], probeIntervalMilliseconds: 100,
-    requestTimeoutMilliseconds: 1000)
+    version: 1, id: UUID(), name: name, cluster: "cache-tests", storeID: UUID(),
+    replicaHosting: .client(bootstrapNode: UUID()), listenHost: "127.0.0.1", advertisedHost: "127.0.0.1",
+    port: port, seeds: [], probeIntervalMilliseconds: 100, requestTimeoutMilliseconds: 1000)
 }

@@ -44,11 +44,54 @@ public struct PeerAddress: Codable, Hashable, Sendable, CustomStringConvertible 
   }
 }
 
+public enum ReplicaHosting: Codable, Sendable, Equatable {
+  case client(bootstrapNode: UUID)
+  case replica(directory: String, startup: ReplicaStartup)
+}
+
+public enum ReplicaStartup: Codable, Sendable, Equatable {
+  case bootstrap
+  case join(bootstrapNode: UUID)
+
+  private enum CodingKeys: CodingKey {
+    case join, bootstrapNode
+  }
+
+  public init(from decoder: any Decoder) throws {
+    let value = try decoder.singleValueContainer()
+    if let mode = try? value.decode(String.self) {
+      guard mode == "bootstrap" else {
+        throw DecodingError.dataCorruptedError(
+          in: value, debugDescription: "Joining replicas require a bootstrapNode UUID")
+      }
+      self = .bootstrap
+    } else {
+      let mode = try decoder.container(keyedBy: CodingKeys.self)
+      let join = try mode.nestedContainer(keyedBy: CodingKeys.self, forKey: .join)
+      self = .join(bootstrapNode: try join.decode(UUID.self, forKey: .bootstrapNode))
+    }
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    switch self {
+    case .bootstrap:
+      var value = encoder.singleValueContainer()
+      try value.encode("bootstrap")
+    case .join(let bootstrapNode):
+      var mode = encoder.container(keyedBy: CodingKeys.self)
+      var join = mode.nestedContainer(keyedBy: CodingKeys.self, forKey: .join)
+      try join.encode(bootstrapNode, forKey: .bootstrapNode)
+    }
+  }
+}
+
 public struct NodeConfiguration: Codable, Sendable, Equatable {
   public var version: Int
   public var id: UUID
   public var name: String
   public var cluster: String
+  public var storeID: UUID
+  public var replicaHosting: ReplicaHosting
   public var listenHost: String
   public var advertisedHost: String
   public var port: Int
@@ -57,13 +100,16 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   public var requestTimeoutMilliseconds: Int
 
   public init(
-    version: Int, id: UUID, name: String, cluster: String, listenHost: String, advertisedHost: String,
+    version: Int, id: UUID, name: String, cluster: String, storeID: UUID, replicaHosting: ReplicaHosting,
+    listenHost: String, advertisedHost: String,
     port: Int, seeds: [PeerAddress], probeIntervalMilliseconds: Int, requestTimeoutMilliseconds: Int
   ) {
     self.version = version
     self.id = id
     self.name = name
     self.cluster = cluster
+    self.storeID = storeID
+    self.replicaHosting = replicaHosting
     self.listenHost = listenHost
     self.advertisedHost = advertisedHost
     self.port = port
@@ -74,6 +120,11 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
 
   public func validate() throws {
     guard version == 1 else { throw IndraError("Unsupported configuration version") }
+    if case .replica(let directory, _) = replicaHosting {
+      guard directory.hasPrefix("/"), !directory.utf8.contains(0) else {
+        throw IndraError("Specify an absolute replica directory")
+      }
+    }
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !cluster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       name.utf8.count <= 128, cluster.utf8.count <= 128
@@ -101,19 +152,20 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
 
   func canReload(_ other: Self) -> Bool {
     version == other.version && id == other.id && cluster == other.cluster && listenHost == other.listenHost
+      && storeID == other.storeID && replicaHosting == other.replicaHosting
       && advertisedHost == other.advertisedHost && port == other.port
       && probeIntervalMilliseconds == other.probeIntervalMilliseconds
       && requestTimeoutMilliseconds == other.requestTimeoutMilliseconds
   }
 }
 
-public enum NodePaths: Sendable {
-  public static func configuration(override: String?) async throws -> String {
+package enum NodePaths: Sendable {
+  package static func configuration(override: String?) async throws -> String {
     if let override { return override }
     return try await base(variable: "XDG_CONFIG_HOME", fallback: "/.config") + "/indra/config.json"
   }
 
-  public static func socket(override: String?) async throws -> String {
+  package static func socket(override: String?) async throws -> String {
     if let override { return override }
     let environment = ProcessInfo.processInfo.environment
     if let configured = environment["INDRA_SOCKET"], configured.hasPrefix("/") { return configured }

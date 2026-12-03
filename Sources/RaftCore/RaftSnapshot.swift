@@ -1,11 +1,11 @@
-public import Foundation
+package import Foundation
 
-public struct AppliedRequest: Codable, Equatable, Sendable {
-  public let identity: RequestIdentity
-  public let index: LogIndex
-  public let result: Data
+package struct AppliedRequest: Codable, Equatable, Sendable {
+  package let identity: RequestIdentity
+  package let index: LogIndex
+  package let result: Data
 
-  public init(identity: RequestIdentity, index: LogIndex, result: Data) {
+  package init(identity: RequestIdentity, index: LogIndex, result: Data) {
     self.identity = identity
     self.index = index
     self.result = result
@@ -13,15 +13,15 @@ public struct AppliedRequest: Codable, Equatable, Sendable {
 }
 
 /// Application state and retry results at one committed log boundary.
-public struct RaftSnapshot: Codable, Equatable, Sendable {
-  public let version: Int
-  public let lastIncludedIndex: LogIndex
-  public let lastIncludedTerm: Term
-  public let applicationState: Data
-  public let requests: [AppliedRequest]
-  public let membership: ClusterMembership?
+package struct RaftSnapshot: Codable, Equatable, Sendable {
+  package let version: Int
+  package let lastIncludedIndex: LogIndex
+  package let lastIncludedTerm: Term
+  package let applicationState: Data
+  package let requests: [AppliedRequest]
+  package let membership: ClusterMembership?
 
-  public init(
+  package init(
     lastIncludedIndex: LogIndex, lastIncludedTerm: Term, applicationState: Data, requests: [AppliedRequest],
     membership: ClusterMembership?
   ) {
@@ -33,7 +33,7 @@ public struct RaftSnapshot: Codable, Equatable, Sendable {
     self.membership = membership
   }
 
-  public func validate() throws {
+  package func validate() throws {
     guard version == 1, lastIncludedIndex > 0, lastIncludedIndex < LogIndex.max, lastIncludedTerm > 0 else {
       throw StateValidationError.invalidState
     }

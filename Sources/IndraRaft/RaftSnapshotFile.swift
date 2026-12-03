@@ -5,7 +5,7 @@ import RaftCore
 import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
-  // The file stores length-prefixed metadata and records followed by two record counts.
+  // Values and receipts come first for inspection. V2 appends job rows before the footer.
   private static let bufferBytes = 64 * 1024
   private static let footerBytes: Int64 = 16
   static let namePrefix = "raft-snapshot-"
@@ -17,7 +17,7 @@ struct RaftSnapshotFile: Sendable {
     let membership: ClusterMembership
 
     init(index: LogIndex, term: Term, membership: ClusterMembership) {
-      self.version = 1
+      self.version = 2
       self.index = index
       self.term = term
       self.membership = membership
@@ -25,14 +25,17 @@ struct RaftSnapshotFile: Sendable {
 
     // RaftCore tracks the boundary. Values and receipts live in the snapshot file.
     var consensusSnapshot: RaftSnapshot {
-      RaftSnapshot(lastIncludedIndex: index, lastIncludedTerm: term, applicationState: Data(), requests: [],
+      RaftSnapshot(
+        lastIncludedIndex: index, lastIncludedTerm: term, applicationState: Data(), requests: [],
         membership: membership)
     }
 
     func validate() throws {
-      guard version == 1 else { throw RaftServiceError.invalidState }
+      guard (1...2).contains(version) else { throw RaftServiceError.invalidState }
       try consensusSnapshot.validate()
     }
+
+    var supportsJobRows: Bool { version >= 2 }
   }
 
   struct Image: Codable, Equatable, Sendable {

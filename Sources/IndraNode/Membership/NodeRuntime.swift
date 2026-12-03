@@ -1,7 +1,7 @@
 import ClusterMembership
 import Foundation
 import SWIM
-public import TCPActorSystem
+package import TCPActorSystem
 
 private enum MembershipWork: Sendable {
   case refreshServices
@@ -21,9 +21,9 @@ private struct Bootstrap: Sendable {
   var waiters: [UUID: CheckedContinuation<PingResult, any Error>]
 }
 
-public actor NodeRuntime {
-  public let system: TCPActorSystem
-  public nonisolated let receptionist: Receptionist
+package actor NodeRuntime {
+  package let system: TCPActorSystem
+  package nonisolated let receptionist: Receptionist
   private let configurationPath: String
   private let peerHistoryPath: String?
   private var peerHistory: PeerHistory
@@ -40,7 +40,9 @@ public actor NodeRuntime {
   private let pendingWork: AsyncStream<MembershipWork>.Continuation
   private var bootstraps: [PeerAddress: Bootstrap] = [:]
   private var bootstrapOffset = 0
+  private var membershipTask: Task<Void, any Error>?
   private var stopped = false
+  private var store: (any StateClient & DurableJobs)?
   private var shutdownTask: Task<Void, Never>?
   private var serviceShutdown: [@Sendable () async -> Void] = []
   private var serviceMembershipChanged = false
@@ -49,7 +51,7 @@ public actor NodeRuntime {
   private var serviceRefreshRequested = false
   private var telemetry = MembershipTelemetry(capacity: 128)
 
-  public init(
+  package init(
     configuration: NodeConfiguration, configurationPath: String, peerHistoryPath: String?, system: TCPActorSystem
   ) {
     self.configuration = configuration
@@ -68,7 +70,7 @@ public actor NodeRuntime {
     (work, pendingWork) = AsyncStream.makeStream(bufferingPolicy: .unbounded)
   }
 
-  public func start(services: [ServiceInstaller]) async throws {
+  package func start(services: [ServiceInstaller]) async throws {
     if let peerHistoryPath {
       do {
         peerHistory = try await PeerHistory.load(
@@ -78,13 +80,29 @@ public actor NodeRuntime {
       }
     }
     try await installBuiltInServices(in: receptionist)
+    guard !services.isEmpty else { return }
+    guard !stopped else { throw IndraError("Node is stopping") }
+    // Installers can await remote services through the receptionist.
+    let membership = startMembership()
     let context = ServiceContext(
       actorSystem: system, receptionist: receptionist, cluster: configuration.cluster,
+      storeID: configuration.storeID, replicaHosting: configuration.replicaHosting,
       configurationPath: configurationPath, started: telemetry.started,
       nodeID: configuration.id, runtime: self)
-    for install in services {
-      try Task.checkCancellation()
-      try await install(context)
+    do {
+      try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        for install in services {
+          try await install(context)
+          try Task.checkCancellation()
+          guard !stopped else { throw IndraError("Node is stopping") }
+        }
+      } onCancel: {
+        membership.cancel()
+      }
+    } catch {
+      await shutdown()
+      throw error
     }
   }
 
@@ -102,11 +120,21 @@ public actor NodeRuntime {
     serviceShutdown.append(action)
   }
 
+  func installStoreClient(_ client: any StateClient & DurableJobs) throws {
+    guard !stopped, store == nil else { throw IndraError("Cannot install another store client") }
+    store = client
+  }
+
+  func storeClient() throws -> any StateClient & DurableJobs {
+    guard !stopped, let store else { throw IndraError("No store client is installed") }
+    return store
+  }
+
   static func transportTimeoutMilliseconds(configuration: NodeConfiguration) -> Int64 {
     Int64(configuration.requestTimeoutMilliseconds) * Int64(1 + SWIM.Settings().lifeguard.maxLocalHealthMultiplier)
   }
 
-  public func status() -> NodeStatus {
+  package func status() -> NodeStatus {
     var members: [Member] = []
     for member in swim.members where member.node != swim.swimNode {
       guard let node = peers[member.node], peers.accepts(node) else { continue }
@@ -123,7 +151,7 @@ public actor NodeRuntime {
       seeds: configuration.seeds, configurationError: configurationError, discoveryErrors: discoveryErrors)
   }
 
-  public func monitor() -> MonitorSnapshot {
+  package func monitor() -> MonitorSnapshot {
     MonitorSnapshot(
       status: status(), uptimeSeconds: telemetry.uptimeSeconds, protocolPeriod: swim.protocolPeriod,
       localHealthMultiplier: swim.localHealthMultiplier,
@@ -133,7 +161,7 @@ public actor NodeRuntime {
       events: Array(telemetry.events), changes: Array(telemetry.changes))
   }
 
-  public func reload() async throws {
+  package func reload() async throws {
     try await reloadConfiguration(addingSeed: nil)
     await updateServices()
   }
@@ -163,7 +191,7 @@ public actor NodeRuntime {
       updated = try await NodeConfiguration.load(path: configurationPath)
       guard configuration.canReload(updated) else {
         throw IndraError(
-          "Identity, cluster, listen/advertised address, port, and SWIM timing changes require a restart")
+          "Identity, store, replica hosting, cluster, address, port, and SWIM timing changes require a restart")
       }
     } catch is CancellationError {
       throw CancellationError()
@@ -187,7 +215,7 @@ public actor NodeRuntime {
     }
   }
 
-  public func join(_ address: PeerAddress) async throws -> PingResult {
+  package func join(_ address: PeerAddress) async throws -> PingResult {
     try address.validate()
     try await reloadConfiguration(addingSeed: address)
     let waiter = UUID()
@@ -206,7 +234,7 @@ public actor NodeRuntime {
     }
   }
 
-  public func ping(_ target: String) async throws -> PingResult {
+  package func ping(_ target: String) async throws -> PingResult {
     if let match = try peers.resolve(target, local: identity, isMember: { swim.status(of: $0.swimNode) != nil }) {
       if match.id == identity.id { return PingResult(node: identity, milliseconds: 0) }
       let result = try await contact(match.address, retryOnDisconnect: true)
@@ -216,7 +244,24 @@ public actor NodeRuntime {
     return try await contact(PeerAddress(target), retryOnDisconnect: true)
   }
 
-  public func runMembership() async throws {
+  package func runMembership() async throws {
+    guard !stopped else { return }
+    let task = startMembership()
+    try await withTaskCancellationHandler {
+      try await task.value
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  private func startMembership() -> Task<Void, any Error> {
+    if let membershipTask { return membershipTask }
+    let task = Task { try await membershipLoop() }
+    membershipTask = task
+    return task
+  }
+
+  private func membershipLoop() async throws {
     let result: Result<Void, any Error>
     do {
       try await withThrowingDiscardingTaskGroup { tasks in
@@ -240,7 +285,7 @@ public actor NodeRuntime {
     try result.get()
   }
 
-  public func shutdown() async {
+  package func shutdown() async {
     if let shutdownTask {
       await shutdownTask.value
       return
@@ -252,13 +297,17 @@ public actor NodeRuntime {
   }
 
   private func stopResources() async {
+    membershipTask?.cancel()
     pendingWork.finish()
+    _ = await membershipTask?.result
+    membershipTask = nil
     _ = await configurationUpdate?.result
     await cancelBootstraps(keepingJoins: false)
     bootstraps.removeAll()
     await savePeerHistory(force: true)
     for action in serviceShutdown.reversed() { await action() }
     serviceShutdown.removeAll()
+    store = nil
     await receptionist.shutdown()
     await system.shutdown()
   }
@@ -340,7 +389,7 @@ public actor NodeRuntime {
     return MembershipReply(version: 1, cluster: configuration.cluster, node: identity, response: response)
   }
 
-  private var identity: NodeIdentity {
+  var identity: NodeIdentity {
     NodeIdentity(id: configuration.id, name: configuration.name, endpoint: system.endpoint, build: .current)
   }
 

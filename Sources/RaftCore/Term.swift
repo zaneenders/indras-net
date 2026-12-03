@@ -1,1 +1,1 @@
-public typealias Term = UInt64
+package typealias Term = UInt64

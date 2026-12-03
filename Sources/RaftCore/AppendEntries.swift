@@ -1,28 +1,28 @@
-public enum AppendEntries: Sendable {
-  public struct CompactedPrefix: Codable, Equatable, Sendable {
-    public let index: LogIndex
-    public let term: Term
+package enum AppendEntries: Sendable {
+  package struct CompactedPrefix: Codable, Equatable, Sendable {
+    package let index: LogIndex
+    package let term: Term
 
-    public init(index: LogIndex, term: Term) {
+    package init(index: LogIndex, term: Term) {
       self.index = index
       self.term = term
     }
   }
 
-  public struct Reply: Codable, Equatable, Sendable {
-    public let term: Term
-    public let success: Bool
-    public let rpcId: UInt64
-    public let compactedPrefix: CompactedPrefix?
+  package struct Reply: Codable, Equatable, Sendable {
+    package let term: Term
+    package let success: Bool
+    package let rpcId: UInt64
+    package let compactedPrefix: CompactedPrefix?
 
-    public enum Action: Equatable, Sendable {
+    package enum Action: Equatable, Sendable {
       case scheduleNext(delay: Duration)
       case sendAppendEntry(to: PeerId, args: Args)
       case apply(entry: LogEntry, atIndex: LogIndex)
       case persist
     }
 
-    public init(term: Term, success: Bool, rpcId: UInt64, compactedPrefix: CompactedPrefix?) {
+    package init(term: Term, success: Bool, rpcId: UInt64, compactedPrefix: CompactedPrefix?) {
       self.term = term
       self.success = success
       self.rpcId = rpcId
@@ -30,17 +30,17 @@ public enum AppendEntries: Sendable {
     }
   }
 
-  public struct Args: Codable, Equatable, Sendable {
-    public let term: Term
-    public let leaderId: PeerId
-    public let prevLogIndex: LogIndex
-    public let prevLogTerm: Term
-    public let entries: [LogEntry]
-    public let leaderCommit: LogIndex
-    public let rpcId: UInt64
-    public let traceHeaders: [String: String]
+  package struct Args: Codable, Equatable, Sendable {
+    package let term: Term
+    package let leaderId: PeerId
+    package let prevLogIndex: LogIndex
+    package let prevLogTerm: Term
+    package let entries: [LogEntry]
+    package let leaderCommit: LogIndex
+    package let rpcId: UInt64
+    package let traceHeaders: [String: String]
 
-    public enum Action: Equatable, Sendable {
+    package enum Action: Equatable, Sendable {
       case sendAppendEntriesReply(
         to: PeerId, term: Term, success: Bool, compactedPrefix: CompactedPrefix?)
       case scheduleNext(delay: Duration)
@@ -48,7 +48,7 @@ public enum AppendEntries: Sendable {
       case persist
     }
 
-    public init(
+    package init(
       term: Term,
       leaderId: PeerId,
       prevLogIndex: LogIndex,
@@ -68,17 +68,17 @@ public enum AppendEntries: Sendable {
       self.rpcId = rpcId
     }
 
-    public static func basePayloadLength(leaderId: PeerId) -> Int {
+    package static func basePayloadLength(leaderId: PeerId) -> Int {
       48 + leaderId.utf8.count
     }
 
-    public func withRPCId(_ rpcId: UInt64, traceHeaders: [String: String]) -> Self {
+    package func withRPCId(_ rpcId: UInt64, traceHeaders: [String: String]) -> Self {
       Self(
         term: term, leaderId: leaderId, prevLogIndex: prevLogIndex, prevLogTerm: prevLogTerm,
         entries: entries, leaderCommit: leaderCommit, rpcId: rpcId, traceHeaders: traceHeaders)
     }
 
-    public var replicatedThrough: LogIndex {
+    package var replicatedThrough: LogIndex {
       prevLogIndex + LogIndex(entries.count)
     }
   }

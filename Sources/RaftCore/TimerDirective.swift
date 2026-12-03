@@ -1,4 +1,4 @@
-public enum TimerDirective: Equatable, Sendable {
+package enum TimerDirective: Equatable, Sendable {
   case apply(entry: LogEntry, atIndex: LogIndex)
   case persist
   case scheduleNext(delay: Duration)

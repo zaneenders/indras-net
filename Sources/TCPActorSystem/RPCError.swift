@@ -1,8 +1,8 @@
-public import Distributed
+package import Distributed
 
-public protocol CodableRPCError: Error, Codable {}
+package protocol CodableRPCError: Error, Codable {}
 
-public enum RPCError: DistributedActorSystemError, Codable, Sendable, Equatable {
+package enum RPCError: DistributedActorSystemError, Codable, Sendable, Equatable {
   case invalidConfiguration
   case shutDown
   case disconnected
@@ -45,7 +45,7 @@ public enum RPCError: DistributedActorSystemError, Codable, Sendable, Equatable 
   }
 }
 
-public struct RemoteActorError: Error, Codable, Sendable, Equatable {
-  public let type: String
-  public let message: String
+package struct RemoteActorError: Error, Codable, Sendable, Equatable {
+  package let type: String
+  package let message: String
 }

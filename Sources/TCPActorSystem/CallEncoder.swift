@@ -1,9 +1,9 @@
-public import Distributed
+package import Distributed
 import Foundation
 
 extension TCPActorSystem {
-  public struct CallEncoder: DistributedTargetInvocationEncoder, Sendable {
-    public typealias SerializationRequirement = TCPActorSystem.SerializationRequirement
+  package struct CallEncoder: DistributedTargetInvocationEncoder, Sendable {
+    package typealias SerializationRequirement = TCPActorSystem.SerializationRequirement
 
     private let encoder: JSONEncoder
     private(set) var arguments: [Data]
@@ -19,25 +19,26 @@ extension TCPActorSystem {
       self.returnTypeName = nil
     }
 
-    public mutating func recordGenericSubstitution<T>(_ type: T.Type) throws {
+    package mutating func recordGenericSubstitution<T>(_ type: T.Type) throws {
       guard let name = _mangledTypeName(type) else {
         throw RPCError.unknownType(String(reflecting: type))
       }
       substitutions.append(name)
     }
 
-    public mutating func recordArgument<Value: SerializationRequirement>(_ argument: RemoteCallArgument<Value>) throws {
+    package mutating func recordArgument<Value: SerializationRequirement>(_ argument: RemoteCallArgument<Value>) throws
+    {
       arguments.append(try encoder.encode(argument.value))
     }
 
-    public mutating func recordErrorType<E: Error>(_ type: E.Type) throws {
+    package mutating func recordErrorType<E: Error>(_ type: E.Type) throws {
       errorTypeName = _mangledTypeName(type)
     }
 
-    public mutating func recordReturnType<R: SerializationRequirement>(_ type: R.Type) throws {
+    package mutating func recordReturnType<R: SerializationRequirement>(_ type: R.Type) throws {
       returnTypeName = _mangledTypeName(type)
     }
 
-    public mutating func doneRecording() throws {}
+    package mutating func doneRecording() throws {}
   }
 }

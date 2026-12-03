@@ -36,9 +36,20 @@ package struct RaftLogPage: Codable, Sendable, Equatable {
 }
 
 package struct RaftLogRecord: Codable, Sendable, Equatable {
+  package enum JobAction: Codable, Sendable, Equatable {
+    case enqueue
+    case claim(worker: UUID, attempt: UInt64?)
+    case renew(token: UInt64)
+    case finish(token: UInt64, outcome: String)
+    case expire(token: UInt64)
+  }
+
   package enum Operation: Codable, Sendable, Equatable {
     case put(key: String, value: RaftValue)
     case delete(key: String)
+    // Keep the v2 job count and text alongside the details so peers can upgrade independently.
+    case batch(writes: Int, jobs: Int, jobIDs: [UUID]?)
+    case job(String, id: UUID?, action: JobAction?)
     case membership(RaftConfigurationStatus)
     case noOp
   }
@@ -46,6 +57,7 @@ package struct RaftLogRecord: Codable, Sendable, Equatable {
   package let index: UInt64
   package let term: UInt64
   package let operation: Operation
+  package let result: String?
 }
 
 package struct RaftSnapshotCursor: Codable, Sendable, Equatable {
@@ -73,6 +85,19 @@ package struct RaftSnapshotValue: Codable, Sendable, Equatable {
 }
 
 package enum RaftClient {
+  package static func changeMembership(_ change: MembershipChange, requestID: UUID, socket: String) async throws
+    -> UInt64
+  {
+    let reply = try await NodeControl.command(
+      RaftForward.commandName,
+      input: RaftForward(peer: nil, group: nil, request: .changeMembership(change, requestID: requestID)),
+      returning: RaftReply.self, socket: socket, timeout: NodeControl.commandTimeout)
+    guard case .applied(let result) = reply, result.requestID == requestID else {
+      throw IndraError("Unexpected daemon response")
+    }
+    return result.index
+  }
+
   package static func inspect(_ request: RaftInspection, socket: String) async throws -> RaftInspectionReply {
     try await NodeControl.command(
       RaftInspection.commandName, input: request, returning: RaftInspectionReply.self, socket: socket,

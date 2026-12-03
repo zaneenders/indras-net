@@ -1,10 +1,10 @@
-public import Distributed
+package import Distributed
 import Foundation
 import Logging
 
 extension TCPActorSystem {
-  public struct CallDecoder: DistributedTargetInvocationDecoder, Sendable {
-    public typealias SerializationRequirement = TCPActorSystem.SerializationRequirement
+  package struct CallDecoder: DistributedTargetInvocationDecoder, Sendable {
+    package typealias SerializationRequirement = TCPActorSystem.SerializationRequirement
 
     private static let logger = Logger(label: "TCPActorSystem.CallDecoder")
     private let message: RemoteInvocation
@@ -19,7 +19,7 @@ extension TCPActorSystem {
       self.argumentsIterator = message.arguments.makeIterator()
     }
 
-    public mutating func decodeGenericSubstitutions() throws -> [Any.Type] {
+    package mutating func decodeGenericSubstitutions() throws -> [Any.Type] {
       Self.logger.trace(#function)
       return try message.substitutions.map { name in
         guard let type = _typeByName(name) else { throw RPCError.unknownType(name) }
@@ -27,17 +27,17 @@ extension TCPActorSystem {
       }
     }
 
-    public mutating func decodeErrorType() throws -> Any.Type? {
+    package mutating func decodeErrorType() throws -> Any.Type? {
       Self.logger.trace("\(#function) \(message.errorTypeName ?? "nil")")
       return message.errorTypeName.flatMap(_typeByName)
     }
 
-    public mutating func decodeReturnType() throws -> Any.Type? {
+    package mutating func decodeReturnType() throws -> Any.Type? {
       Self.logger.trace("\(#function) \(returnTypeName ?? "nil")")
       return returnTypeName.flatMap(_typeByName)
     }
 
-    public mutating func decodeNextArgument<Argument: SerializationRequirement>() throws -> Argument {
+    package mutating func decodeNextArgument<Argument: SerializationRequirement>() throws -> Argument {
       guard let data = argumentsIterator.next() else {
         Self.logger.error("\(#function) ran out of arguments")
         throw RPCError.invalidMessage

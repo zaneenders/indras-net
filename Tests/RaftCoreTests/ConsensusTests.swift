@@ -11,7 +11,7 @@ struct ConsensusTests {
   @Test(arguments: QuorumResponse.allCases)
   func leaderRequiresRecentCorrelatedResponsesFromVoters(response: QuorumResponse) throws {
     let membership = ClusterMembership(
-      voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
+      voters: ["a", "b", "c"], oldVoters: nil, readers: ["reader"], retiredVoters: [], operation: nil)
     var leader = RaftFixture.follower(membership: membership, term: 1, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
     _ = leader.proposeReadBarrier()
@@ -56,7 +56,7 @@ struct ConsensusTests {
 
   @Test func electsWithDistinctCurrentTermVotesFromVoters() {
     let membership = ClusterMembership(
-      voters: ["a", "b", "c", "d", "e"], oldVoters: nil, readers: ["reader"], retiredVoters: [])
+      voters: ["a", "b", "c", "d", "e"], oldVoters: nil, readers: ["reader"], retiredVoters: [], operation: nil)
     var candidate = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
     let vote = RequestVote.Args(term: 1, candidateId: "a", lastLogIndex: 0, lastLogTerm: 0)
     #expect(

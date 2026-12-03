@@ -23,10 +23,10 @@ struct RaftSnapshotTests {
       let followerDirectory = root.appending("follower")
       try await FileSystem.shared.createDirectory(
         at: followerDirectory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
-      let source = try await RaftStorage.open(in: root, node: "leader", cluster: "test")
+      let source = try await RaftStorage.open(in: root, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await source.close() }
       let membership = ClusterMembership(
-        voters: ["leader", "follower", "peer"], oldVoters: nil, readers: [], retiredVoters: [])
+        voters: ["leader", "follower", "peer"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 7, membership: membership)
       let draft = try await source.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
@@ -47,7 +47,7 @@ struct RaftSnapshotTests {
       defer { await receptionist.shutdown() }
       let (publication, publishing) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
       let follower = try await RaftHost.open(
-        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"),
+        in: followerDirectory, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
         beforeSnapshotCommit: {
           publishing.yield(())
           publishing.finish()
@@ -55,7 +55,8 @@ struct RaftSnapshotTests {
           try await Task.sleep(for: .seconds(2))
         })
       defer { await follower.stop() }
-      await follower.start(transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test"))
+      await follower.start(
+        transport: RaftTransport(receptionist: receptionist, system: system, cluster: "test", storeID: "leader"))
       let request = InstallSnapshot.Args(
         term: boundary.term, rpcId: 1, leaderId: "leader", lastIncludedIndex: boundary.index,
         lastIncludedTerm: boundary.term, offset: 0, totalLength: UInt64(image.length), checksum: image.checksum,
@@ -111,7 +112,8 @@ struct RaftSnapshotTests {
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, directory in
       let follower = try await RaftHost.open(
-        in: directory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: nil)
+        in: directory, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
+        beforeSnapshotCommit: nil)
       defer { await follower.stop() }
 
       func chunk(offset: UInt64, length: UInt64) -> InstallSnapshot.Args {
@@ -129,11 +131,15 @@ struct RaftSnapshotTests {
       }
       let start = rejectedAt + RaftHost.snapshotRetryDelay
       #expect(try await follower.install(first, now: { start }).nextOffset == 1)
-      #expect(try await follower.install(
-        chunk(offset: 1, length: 3), now: { start + .seconds(30) }).nextOffset == 2)
+      #expect(
+        try await follower.install(
+          chunk(offset: 1, length: 3), now: { start + .seconds(30) }
+        ).nextOffset == 2)
       #expect(try await follower.install(first, now: { start + .seconds(70) }).nextOffset == 2)
-      #expect(try await follower.install(
-        chunk(offset: 2, length: 3), now: { start + .seconds(90) }).nextOffset == 0)
+      #expect(
+        try await follower.install(
+          chunk(offset: 2, length: 3), now: { start + .seconds(90) }
+        ).nextOffset == 0)
       #expect(try await follower.install(first, now: { start + .seconds(90) }).nextOffset == 1)
     }
   }
@@ -148,13 +154,15 @@ struct RaftSnapshotTests {
         try await FileSystem.shared.createDirectory(
           at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       }
-      let storage = try await RaftStorage.open(in: sourceDirectory, node: "leader", cluster: "test")
+      let storage = try await RaftStorage.open(in: sourceDirectory, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await storage.close() }
       let follower = try await RaftHost.open(
-        in: followerDirectory, node: "follower", cluster: "test", mode: .join("leader"), beforeSnapshotCommit: nil)
+        in: followerDirectory, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
+        beforeSnapshotCommit: nil)
       defer { await follower.stop() }
 
-      let membership = ClusterMembership(voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [])
+      let membership = ClusterMembership(
+        voters: ["leader"], oldVoters: nil, readers: ["follower"], retiredVoters: [], operation: nil)
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 2, membership: membership)
       let draft = try await storage.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
@@ -169,7 +177,7 @@ struct RaftSnapshotTests {
       let cursor = RaftSnapshotCursor(index: boundary.index, byteOffset: writer.offset, recordOffset: valueCount - 1)
       try await writer.write(last)
       let requestID = UUID()
-      let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 1, removed: false)
+      let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 1, removed: false, outcome: nil)
       try await writer.write(RaftSnapshotFile.Receipt(id: requestID, result: receipt))
       let image = try await writer.finish(values: valueCount, receipts: 1)
       try await storage.sealSnapshotDraft(draft)
@@ -210,7 +218,8 @@ struct RaftSnapshotTests {
       await #expect(throws: RaftServiceError.invalidState) { try await follower.inspectSnapshot(cursor: invalid) }
       await follower.stop()
 
-      let reopened = try await RaftStorage.open(in: followerDirectory, node: "follower", cluster: "test")
+      let reopened = try await RaftStorage.open(
+        in: followerDirectory, node: "follower", cluster: "test", storeID: "leader")
       defer { try? await reopened.close() }
       let loaded = try await reopened.load()
       #expect(loaded.state.logBaseIndex == boundary.index)
@@ -228,16 +237,21 @@ struct RaftSnapshotTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, directory in
-      let membership = ClusterMembership(voters: ["leader"], oldVoters: nil, readers: [], retiredVoters: [])
+      let membership = ClusterMembership(
+        voters: ["leader"], oldVoters: nil, readers: [], retiredVoters: [], operation: nil)
       let value = RaftSnapshotValue(key: "key", value: .string("saved"))
       let requestID = UUID()
-      let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 2, removed: nil)
+      let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 2, removed: nil, outcome: nil)
       let encoder = JSONEncoder()
-      let bytes = try encoder.encode(RaftSnapshot(
-        lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: encoder.encode([value]),
-        requests: [AppliedRequest(
-          identity: RequestIdentity(client: requestID.uuidString, requestId: 0), index: 2, result: encoder.encode(receipt))],
-        membership: membership))
+      let bytes = try encoder.encode(
+        RaftSnapshot(
+          lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: encoder.encode([value]),
+          requests: [
+            AppliedRequest(
+              identity: RequestIdentity(client: requestID.uuidString, requestId: 0), index: 2,
+              result: encoder.encode(receipt))
+          ],
+          membership: membership))
       try #require(bytes.count <= 1_024)
       let tree = try await DiskBTree<String, String, LegacyRecord>.create(in: directory)
       try await tree.withWriteTransaction { transaction in
@@ -251,7 +265,7 @@ struct RaftSnapshotTests {
         try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: requestID.uuidString)
       }
 
-      let storage = try await RaftStorage.open(in: directory, node: "leader", cluster: "test")
+      let storage = try await RaftStorage.open(in: directory, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await storage.close() }
       let snapshot = try #require(try await storage.load().snapshot)
       #expect(snapshot.boundary.index == 2)
@@ -261,7 +275,7 @@ struct RaftSnapshotTests {
       }
       #expect(page.values == [value])
       try await storage.close()
-      let reopened = try await RaftStorage.open(in: directory, node: "leader", cluster: "test")
+      let reopened = try await RaftStorage.open(in: directory, node: "leader", cluster: "test", storeID: "leader")
       defer { try? await reopened.close() }
       #expect(try await reopened.load().snapshot?.image == snapshot.image)
       #expect(try await reopened.receipt(for: requestID)?.index == receipt.index)

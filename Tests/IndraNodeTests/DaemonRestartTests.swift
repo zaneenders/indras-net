@@ -102,7 +102,8 @@ struct DaemonProcess: Sendable {
   }
 
   func run<Value: Sendable>(
-    arguments: [String], logName: String, stopWith signal: Signal, _ body: @Sendable (NodeIdentity) async throws -> Value
+    arguments: [String], logName: String, stopWith signal: Signal,
+    _ body: @Sendable (NodeIdentity) async throws -> Value
   ) async throws -> Value {
     let logPath = directory.appending(logName)
     let handle = try await FileSystem.shared.openFile(
@@ -116,7 +117,8 @@ struct DaemonProcess: Sendable {
     var options = PlatformOptions()
     options.teardownSequence = [.gracefulShutDown(toProcessGroup: false, allowedDurationToNextStep: .seconds(2))]
     let result = try await Subprocess.run(
-      .path(.init(executable.string)), arguments: Arguments(
+      .path(.init(executable.string)),
+      arguments: Arguments(
         ["daemon", "--config", config, "--socket", socket] + arguments),
       environment: .inherit, workingDirectory: nil, platformOptions: options, input: .none,
       output: .fileDescriptor(.init(rawValue: log.rawValue), closeAfterSpawningProcess: false),
@@ -154,10 +156,12 @@ struct DaemonProcess: Sendable {
   func waitForJSON<Value: Decodable>(
     _ phase: String, arguments: [String], as type: Value.Type, matching: (Value) -> Bool
   ) async throws -> Value {
-    try await waitFor(phase, sample: { timeout in
-      let data = try await command(arguments + ["--json"], timeout: timeout)
-      return try JSONDecoder().decode(type, from: data)
-    }, matching: matching)
+    try await waitFor(
+      phase,
+      sample: { timeout in
+        let data = try await command(arguments + ["--json"], timeout: timeout)
+        return try JSONDecoder().decode(type, from: data)
+      }, matching: matching)
   }
 
   func waitFor<Value>(

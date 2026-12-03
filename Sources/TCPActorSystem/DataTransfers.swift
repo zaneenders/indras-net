@@ -1,53 +1,53 @@
-public import Foundation
-public import NIOCore
+package import Foundation
+package import NIOCore
 import Networking
 
-public protocol DataSource: Sendable {
+package protocol DataSource: Sendable {
   func read(at offset: Int64, maximumBytes: Int) async throws -> ByteBuffer
   func close() async
 }
 
-public protocol DataSink: Sendable {
+package protocol DataSink: Sendable {
   func write(_ bytes: ByteBuffer, at offset: Int64) async throws
   func commit() async throws
   func abort() async
 }
 
-public enum TransferBody: Sendable {
+package enum TransferBody: Sendable {
   case source(any DataSource)
   case sink(any DataSink)
 }
 
-public struct TransferTicket: Codable, Sendable {
-  public let id: UUID
-  public let endpoint: ActorEndpoint
-  public let byteCount: Int64
+package struct TransferTicket: Codable, Sendable {
+  package let id: UUID
+  package let endpoint: ActorEndpoint
+  package let byteCount: Int64
 }
 
-public struct TransferReceipt: Codable, Sendable, Equatable {
-  public let id: UUID
-  public let byteCount: Int64
-  public let sha256: String
+package struct TransferReceipt: Codable, Sendable, Equatable {
+  package let id: UUID
+  package let byteCount: Int64
+  package let sha256: String
 }
 
-public struct TransferError: Error, CustomStringConvertible, Sendable {
-  public let description: String
+package struct TransferError: Error, CustomStringConvertible, Sendable {
+  package let description: String
 
-  public init(_ description: String) { self.description = description }
+  package init(_ description: String) { self.description = description }
 }
 
 /// A sink published the destination but could not confirm its durability.
-public struct UnconfirmedPublication: Error, CustomStringConvertible, Sendable {
-  public let description: String
-  public init(detail: String) { self.description = "Publication durability unconfirmed: " + detail }
+package struct UnconfirmedPublication: Error, CustomStringConvertible, Sendable {
+  package let description: String
+  package init(detail: String) { self.description = "Publication durability unconfirmed: " + detail }
 }
 
-public struct CommitUnconfirmed: Error, CustomStringConvertible, Sendable {
-  public let expected: TransferReceipt
-  public var description: String { "Commit unconfirmed for transfer \(expected.id)" }
+package struct CommitUnconfirmed: Error, CustomStringConvertible, Sendable {
+  package let expected: TransferReceipt
+  package var description: String { "Commit unconfirmed for transfer \(expected.id)" }
 }
 
-public actor DataTransfers {
+package actor DataTransfers {
   private struct Offer {
     let ticket: TransferTicket
     let peer: ActorEndpoint
@@ -76,7 +76,7 @@ public actor DataTransfers {
   }
 
   /// A service authorizes a peer over RPC. Open storage only when that peer claims the ticket.
-  public func offer(
+  package func offer(
     to peer: ActorEndpoint, byteCount: Int64, open: @escaping @Sendable () async throws -> TransferBody
   ) throws -> TransferTicket {
     guard !stopped else { throw RPCError.shutDown }
@@ -115,9 +115,9 @@ public actor DataTransfers {
     receipts.append(receipt)
   }
 
-  public func receipt(for id: UUID) -> TransferReceipt? { receipts.last { $0.id == id } }
+  package func receipt(for id: UUID) -> TransferReceipt? { receipts.last { $0.id == id } }
 
-  public func transfer(
+  package func transfer(
     _ ticket: TransferTicket, open: @escaping @Sendable () async throws -> TransferBody
   ) async throws -> TransferReceipt {
     try Task.checkCancellation()

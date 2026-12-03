@@ -1,19 +1,19 @@
-public import Distributed
-public import TCPActorSystem
+package import Distributed
+package import TCPActorSystem
 
-public struct ServiceKey<Act>: Hashable, Sendable
+package struct ServiceKey<Act>: Hashable, Sendable
 where Act: DistributedActor, Act.ActorSystem == TCPActorSystem {
-  public let name: String
+  package let name: String
 
-  public init(_ name: String) {
+  package init(_ name: String) {
     self.name = name
   }
 }
 
-public struct ServiceRegistration: Codable, Hashable, Sendable {
-  public let key: String
-  public let actorType: String
-  public let address: ActorAddress
+package struct ServiceRegistration: Codable, Hashable, Sendable {
+  package let key: String
+  package let actorType: String
+  package let address: ActorAddress
 
   func validate(owner: NodeIdentity) throws {
     guard !key.isEmpty, key.utf8.count <= 128,
@@ -23,7 +23,7 @@ public struct ServiceRegistration: Codable, Hashable, Sendable {
   }
 }
 
-public struct DiscoveredService: Codable, Hashable, Sendable {
-  public let node: NodeIdentity
-  public let registration: ServiceRegistration
+package struct DiscoveredService: Codable, Hashable, Sendable {
+  package let node: NodeIdentity
+  package let registration: ServiceRegistration
 }

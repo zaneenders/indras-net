@@ -4,6 +4,7 @@ import Testing
 import _NIOFileSystem
 
 @testable import IndraNode
+@testable import IndraRaft
 
 struct RaftWriteCommandTests {
   @Test func raftWritesRequireARequestIDAndReuseItsReceipt() async throws {
@@ -11,10 +12,12 @@ struct RaftWriteCommandTests {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
+      var configuration = makeConfiguration(name: "raft", seeds: [])
+      configuration.replicaHosting = .replica(directory: root.appending("raft/raft").string, startup: .bootstrap)
       let daemon = try await DaemonProcess(
-        executable: executable, root: root, configuration: makeConfiguration(name: "raft", seeds: []))
-      let put = ["raft", "put", "key", "value"]
-      let delete = ["raft", "delete", "key"]
+        executable: executable, root: root, configuration: configuration)
+      let put = ["store", "put", "key", "value"]
+      let delete = ["store", "delete", "key"]
       let invalidOptions = [([], "Missing expected argument"), (["--request-id", "invalid"], "Expected a UUID")]
       for command in [put, delete] {
         for (options, diagnostic) in invalidOptions {
@@ -32,7 +35,7 @@ struct RaftWriteCommandTests {
       try await FileSystem.shared.createDirectory(
         at: store, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       try await daemon.run(
-        arguments: ["--raft-directory", store.string], logName: "daemon.log", stopWith: .terminate
+        arguments: [], logName: "daemon.log", stopWith: .terminate
       ) { _ in
         let putID = UUID().uuidString
         let deleteID = UUID().uuidString
@@ -45,6 +48,22 @@ struct RaftWriteCommandTests {
           #expect(String(decoding: receipt, as: UTF8.self) == expected)
           #expect(try await daemon.command(command, timeout: .seconds(3)) == receipt)
         }
+        let job = JobSubmission(
+          id: UUID(), queue: "mail", name: "deliver", version: 2, input: Data("42".utf8), notBefore: 0,
+          maximumAttempts: 3, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 100)
+        let result = try await NodeControl.command(
+          RaftStatus.serviceName, input: RaftRequest.jobMutation(.enqueue(job), requestID: UUID()),
+          returning: RaftReply.self, socket: daemon.socket, timeout: .seconds(3))
+        try #require(result == .store(.accepted))
+        let list = try await daemon.command(["jobs", "list", "--queue", "mail"], timeout: .seconds(3))
+        #expect(String(decoding: list, as: UTF8.self).contains("\(job.id)  deliver  2  queued  0"))
+        let detail = try await daemon.command(["jobs", "show", job.id.uuidString], timeout: .seconds(3))
+        struct Detail: Decodable {
+          let job: StoredJob
+          let attempts: [JobAttempt]
+        }
+        let decoded = try JSONDecoder().decode(Detail.self, from: detail)
+        #expect(decoded.job.submission == job && decoded.attempts.isEmpty)
       }
     }
   }

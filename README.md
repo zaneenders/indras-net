@@ -1,5 +1,22 @@
 # IndrasNet
 
+## Local cluster demo
+
+```sh
+# Build the local cluster demo.
+swift build --product IndraDemo
+# Open the live dashboard. Click the controls to create jobs, scale workers, or change voters. Q quits.
+.build/debug/IndraDemo
+# Give alpha four concurrent packing jobs and beta one while gamma serves only Raft.
+.build/debug/IndraDemo live --voter-worker alpha=4 --voter-worker beta=1
+# Run headless and connect the Indra CLI using the printed INDRA_SOCKET.
+.build/debug/IndraDemo start
+# Add a voter that can execute two jobs concurrently, using the demo's INDRA_SOCKET.
+.build/debug/IndraDemo add-voter --slots 2
+```
+
+## Development and daemon commands
+
 ```sh
 # Run tests.
 swift test
@@ -15,16 +32,21 @@ swift run -c release BTreeBenchmarks stress --write-batch-size 8
 swift run -c release BTreeBenchmarks profile lookup --output .build/btree-lookup.swipr
 # Symbolicate the CPU profile for a flame graph.
 swift run -c release swipr-sample-conv --format perf-script --demangle true --output .build/btree-lookup.perf .build/btree-lookup.swipr
-# Create this node's config at $XDG_CONFIG_HOME/indra/config.json or ~/.config/indra/config.json.
-swift run indra init --name alpha --listen-host 0.0.0.0 --advertised-host 192.168.1.10
+# Create the bootstrap replica's private directory.
+mkdir -m 700 /absolute/raft
+# Set a shared store UUID. For a legacy store without an ID, use its original bootstrap node UUID.
+swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup bootstrap --name alpha --listen-host 0.0.0.0 --advertised-host 192.168.1.10
 # Run the foreground daemon.
 swift run indra daemon
 # Install a staged macOS LaunchDaemon plist and archive any existing Indra LaunchAgent.
 ./Scripts/install-launch-daemon.swift ~/.local/state/indra/launchd/com.indras-net.indra.plist
 # Inspect the system-domain Indra service.
 launchctl print system/com.indras-net.indra
-# On another machine, create a unique node with a seed address.
-swift run indra init --name beta --listen-host 0.0.0.0 --advertised-host 192.168.1.11 --seed 192.168.1.10:7331
+# Read the store ID and original bootstrap node UUID on a replica.
+swift run indra store status
+# Prepare the joining replica on another machine.
+mkdir -m 700 /absolute/raft
+swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup join --bootstrap-node BOOTSTRAP_UUID --name beta --listen-host 0.0.0.0 --advertised-host 192.168.1.11 --seed 192.168.1.10:7331
 # Run that machine's daemon in another terminal or under launchd/systemd.
 swift run indra daemon
 # List cluster members and their SWIM states.
@@ -37,27 +59,27 @@ swift run indra --version
 swift run indra services
 # Check daemon uptime and config filesystem free space. Add --json for raw values.
 swift run indra health
-# Create a private store directory.
-mkdir -m 700 /absolute/raft
-# Bootstrap a Raft group and run indra status to get its node UUID.
-swift run indra daemon --raft-directory /absolute/raft
+# Configure a client with the replica's store_id and bootstrap_node values.
+swift run indra init --store-id STORE_UUID --bootstrap-node BOOTSTRAP_UUID --name client --seed 192.168.1.10:7331
 # Commit a value through Raft and reuse the request ID if you retry.
-swift run indra raft put example value --request-id 2D1B90D8-AD1A-4CE3-BD3D-76A8A616EFF3
+swift run indra store put example value --request-id 2D1B90D8-AD1A-4CE3-BD3D-76A8A616EFF3
 # Commit a JSON object as a dictionary.
-swift run indra raft put profile '{"name":"Zane","active":true}' --json --request-id 5C120D32-61DD-47B2-AA24-BA82396C0ADA
+swift run indra store put profile '{"name":"Zane","active":true}' --json --request-id 5C120D32-61DD-47B2-AA24-BA82396C0ADA
 # Read the applied value.
-swift run indra raft get example
-# Inspect the term, commit index, and applied index.
-swift run indra raft status
+swift run indra store get example
 # Remove a key and reuse the request ID if you retry.
-swift run indra raft delete example --request-id 88F94111-19FB-4EC8-B69C-B9A1B21C186A
-# Discover and join the existing Raft group on each eligible peer.
-mkdir -m 700 /absolute/raft
-swift run indra daemon --raft-directory /absolute/raft --raft-join auto
-# Replace a failed voter with a caught-up reader.
-swift run indra raft replace-voter OLD_VOTER_UUID REPLACEMENT_UUID
+swift run indra store delete example --request-id 88F94111-19FB-4EC8-B69C-B9A1B21C186A
+# Admit a replica and wait for its promotion.
+swift run indra store add-node NODE_UUID --request-id ADD_REQUEST_UUID
+# Replace a voter in a single joint change.
+swift run indra store add-node REPLACEMENT_UUID --replace OLD_VOTER_UUID --request-id SWAP_REQUEST_UUID
+# Remove a replica from the store.
+swift run indra store drop-node NODE_UUID --request-id DROP_REQUEST_UUID
+# List jobs in a queue or inspect a job's attempts.
+swift run indra jobs list --queue QUEUE
+swift run indra jobs show JOB_UUID
 # Submit a write to the current leader from any daemon.
-swift run indra raft put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
+swift run indra store put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
 # Click Raft or press Shift+L to compare replicas in the monitor.
 swift run indra monitor
 # Enable file transfers on the node's existing TCP port.
@@ -82,7 +104,7 @@ swift run indra ping beta
 swift run indra join 192.168.1.12:7331
 # Inspect membership and configuration errors as JSON.
 swift run indra status --json
-# Apply config edits; identity, binding, cluster, and SWIM timing changes require a restart.
+# Reload the config. Changes to identity, store, hosting, binding, cluster, or SWIM timing require a restart.
 swift run indra reload
 # Use separate configurations and private socket directories for multiple local nodes.
 swift run indra daemon --config /absolute/path/config.json --socket /absolute/private/run/control.sock

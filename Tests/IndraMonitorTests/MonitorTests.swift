@@ -218,7 +218,8 @@ import Testing
         address: ActorAddress(endpoint: host.endpoint, id: UUID())))
     let progress = RaftStatus(
       node: host.id.uuidString, term: 3, commitIndex: 42, appliedIndex: 41, voters: 1, readers: 0,
-      group: host.id.uuidString, role: "leader", leader: host.id.uuidString, snapshotIndex: 0,
+      group: host.id.uuidString, bootstrapNode: host.id.uuidString, role: "leader", leader: host.id.uuidString,
+      snapshotIndex: 0,
       configuration: nil)
     let report = ServiceReport(node: host, outcome: .responded(metrics: progress))
     let size = TerminalSize(columns: 140, rows: 42)
@@ -245,22 +246,25 @@ import Testing
       endpoint: ActorEndpoint(host: studio.endpoint.host, port: studio.endpoint.port, systemID: UUID()), build: nil)
     let group = tower.id.uuidString
     let roster = RaftConfigurationStatus(
-      voters: [group, studio.id.uuidString, offline.id.uuidString], previousVoters: nil, readers: [learner.id.uuidString])
+      voters: [group, studio.id.uuidString, offline.id.uuidString], previousVoters: nil,
+      readers: [learner.id.uuidString])
     func report(_ node: NodeIdentity, role: String, term: UInt64, commit: UInt64, applied: UInt64, snapshot: UInt64)
       -> ServiceReport<RaftStatus>
     {
       ServiceReport(
         node: node,
-        outcome: .responded(metrics: RaftStatus(
-          node: node.id.uuidString, term: term, commitIndex: commit, appliedIndex: applied, voters: 3, readers: 1,
-          group: group, role: role, leader: group, snapshotIndex: snapshot, configuration: roster)))
+        outcome: .responded(
+          metrics: RaftStatus(
+            node: node.id.uuidString, term: term, commitIndex: commit, appliedIndex: applied, voters: 3, readers: 1,
+            group: group, bootstrapNode: group, role: role, leader: group, snapshotIndex: snapshot,
+            configuration: roster)))
     }
     let reports = [
       report(tower, role: "leader", term: 7, commit: 200, applied: 200, snapshot: 120),
       report(studio, role: "follower", term: 7, commit: 180, applied: 140, snapshot: 60),
       report(learner, role: "follower", term: 7, commit: 130, applied: 120, snapshot: 60),
       report(previousStudio, role: "follower", term: 99, commit: 900, applied: 900, snapshot: 800),
-      ServiceReport(node: offline, outcome: .unreachable),
+      ServiceReport(node: offline, outcome: .unreachable)
     ]
     let screen = MonitorScreen(socket: nil)
     screen.model.apply(reading(status: snapshot, uptime: 10, inbound: 0, outbound: 0, services: [], raft: reports))
@@ -297,15 +301,17 @@ import Testing
     {
       ServiceReport(
         node: node,
-        outcome: .responded(metrics: RaftStatus(
-          node: node.id.uuidString, term: term, commitIndex: 8, appliedIndex: 8, voters: 1, readers: 0,
-          group: group.id.uuidString, role: role, leader: role == "leader" ? node.id.uuidString : nil,
-          snapshotIndex: 0, configuration: nil)))
+        outcome: .responded(
+          metrics: RaftStatus(
+            node: node.id.uuidString, term: term, commitIndex: 8, appliedIndex: 8, voters: 1, readers: 0,
+            group: group.id.uuidString, bootstrapNode: group.id.uuidString, role: role,
+            leader: role == "leader" ? node.id.uuidString : nil,
+            snapshotIndex: 0, configuration: nil)))
     }
     let reports = [
       report(tower, group: tower, role: "leader", term: 6),
       report(studio, group: tower, role: "candidate", term: 7),
-      report(pi, group: pi, role: "leader", term: 2),
+      report(pi, group: pi, role: "leader", term: 2)
     ]
     let screen = MonitorScreen(socket: nil)
     let size = TerminalSize(columns: 80, rows: 24)
@@ -490,7 +496,7 @@ import Testing
     let id = peer.id.uuidString
     let leader = RaftStatus(
       node: id, term: 1, commitIndex: 2, appliedIndex: 2, voters: 1, readers: 0,
-      group: id, role: "leader", leader: id, snapshotIndex: 0, configuration: nil)
+      group: id, bootstrapNode: id, role: "leader", leader: id, snapshotIndex: 0, configuration: nil)
     let screen = MonitorScreen(socket: nil)
     screen.model.apply(
       reading(

@@ -1,6 +1,7 @@
 import Distributed
 import Foundation
 import NIOCore
+import Synchronization
 import TCPActorSystem
 import Testing
 
@@ -8,6 +9,30 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct ReceptionistTests {
+  @Test func failedInstallerPropagatesItsErrorAfterCleanup() async throws {
+    enum InstallationError: Error, Equatable { case failed }
+    let system = try await TCPActorSystem(
+      host: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0, callTimeout: .seconds(2), connectTimeout: .seconds(1))
+    let runtime = NodeRuntime(
+      configuration: makeConfiguration(name: "failed-install", seeds: []), configurationPath: "/unused",
+      peerHistoryPath: nil, system: system)
+    defer { await runtime.shutdown() }
+
+    let cleanup = Mutex<[String]>([])
+    let first: ServiceInstaller = { context in
+      try await context.onShutdown { cleanup.withLock { $0.append("first") } }
+    }
+    let second: ServiceInstaller = { context in
+      try await context.onShutdown { cleanup.withLock { $0.append("second") } }
+      throw InstallationError.failed
+    }
+    await #expect(throws: InstallationError.failed) { try await runtime.start(services: [first, second]) }
+    #expect(cleanup.withLock { $0 } == ["second", "first"])
+    await #expect(throws: IndraError.self) {
+      try await runtime.receptionist.lookup(ServiceKey<MembershipService>(MembershipService.serviceName))
+    }
+  }
+
   @Test func startupCanRetryAfterFreeingRoomForBothBuiltInServices() async throws {
     let system = try await TCPActorSystem(
       host: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0,

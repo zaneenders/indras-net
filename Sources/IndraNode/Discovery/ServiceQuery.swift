@@ -1,8 +1,8 @@
 import Distributed
 import TCPActorSystem
 
-public struct ServiceReport<Value: Codable & Sendable>: Codable, Sendable {
-  public enum Outcome: Codable, Sendable {
+package struct ServiceReport<Value: Codable & Sendable>: Codable, Sendable {
+  package enum Outcome: Codable, Sendable {
     case responded(metrics: Value)
     case timedOut
     case unreachable
@@ -10,8 +10,8 @@ public struct ServiceReport<Value: Codable & Sendable>: Codable, Sendable {
     case failed(message: String)
   }
 
-  public let node: NodeIdentity
-  public let outcome: Outcome
+  package let node: NodeIdentity
+  package let outcome: Outcome
 }
 
 func collectReports<Act, Value: Codable & Sendable>(
