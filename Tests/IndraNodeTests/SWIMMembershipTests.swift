@@ -4,7 +4,7 @@ import Networking
 import TCPActorSystem
 import Testing
 
-@testable import IndraNode
+@testable import IndraRuntime
 @testable import TCPActorSystem
 
 @Suite(.timeLimit(.minutes(1)))

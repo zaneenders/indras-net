@@ -1,6 +1,6 @@
 import BTree
 import Foundation
-import IndraNode
+import IndraRuntime
 
 extension RaftStorage {
   static let maximumQueueDepth = 4_096

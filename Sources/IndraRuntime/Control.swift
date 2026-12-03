@@ -104,20 +104,20 @@ package enum NodeControl: Sendable {
   }
 }
 
-public func runNode(
+package func serveNode(
   configurationPath: String, socket: String, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
   let configuration = try await NodeConfiguration.load(path: configurationPath)
   try await withSocketLease(at: socket) {
     let config = try await absolutePath(FilePath(configurationPath))
     try await StagingJournal(parent: config.removingLastComponent()).recover()
-    try await runNode(
+    try await serveNode(
       configuration: configuration, configurationPath: configurationPath, socket: socket,
       services: services, onReady: onReady)
   }
 }
 
-private func runNode(
+private func serveNode(
   configuration: NodeConfiguration, configurationPath: String, socket: String, services: [ServiceInstaller],
   onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {

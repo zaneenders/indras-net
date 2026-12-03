@@ -1,7 +1,7 @@
 import BTree
 import Crypto
 import Foundation
-import IndraNode
+import IndraRuntime
 import RaftCore
 import TCPActorSystem
 import _NIOFileSystem

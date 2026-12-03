@@ -1,5 +1,5 @@
 import Foundation
-import IndraNode
+import IndraRuntime
 import NIOCore
 import OrderedCollections
 import RaftCore

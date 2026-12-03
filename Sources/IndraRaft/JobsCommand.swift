@@ -1,6 +1,6 @@
 package import ArgumentParser
 import Foundation
-import IndraNode
+import IndraRuntime
 
 package struct JobsCommand: AsyncParsableCommand {
   package static let configuration = CommandConfiguration(

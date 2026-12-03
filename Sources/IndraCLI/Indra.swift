@@ -86,7 +86,7 @@ struct Daemon: AsyncParsableCommand {
     let config = try await NodePaths.configuration(override: config)
     let socket = try await NodePaths.socket(override: socket)
     let setuServices = try setu.installer().map { [$0] } ?? []
-    let services: [ServiceInstaller] = [StoreService.install, HealthService.install] + setuServices
+    let services: [ServiceInstaller] = [HealthService.install] + setuServices
     let signals = await UnixSignalsSequence(trapping: [.sigint, .sigterm])
     do {
       try await withThrowingTaskGroup(of: Void.self) { tasks in

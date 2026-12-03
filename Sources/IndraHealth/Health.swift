@@ -1,5 +1,5 @@
 package import Distributed
-package import IndraNode
+package import IndraRuntime
 import SystemPackage
 package import TCPActorSystem
 import _NIOFileSystem

@@ -3,7 +3,7 @@ import NIOCore
 import TCPActorSystem
 import Testing
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 @Suite(.timeLimit(.minutes(1)))
 struct MonitoringTests {

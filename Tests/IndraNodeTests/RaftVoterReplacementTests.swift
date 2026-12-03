@@ -3,8 +3,8 @@ import Subprocess
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
 @testable import IndraRaft
+@testable import IndraRuntime
 
 @Suite(.timeLimit(.minutes(1)))
 struct RaftVoterReplacementTests {

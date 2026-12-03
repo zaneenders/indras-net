@@ -5,7 +5,7 @@ import Networking
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 @testable import TCPActorSystem
 
 @Suite(.timeLimit(.minutes(1)))

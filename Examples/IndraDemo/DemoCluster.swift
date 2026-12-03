@@ -243,7 +243,7 @@ actor DemoCluster {
   ) async throws -> NodeIdentity {
     try checkActive()
     guard let workerServices else { throw IndraError("The demo cluster has not started") }
-    let installers = [StoreService.install] + services + (worker.map { workerServices($0.name, $0.slots) } ?? [])
+    let installers = services + (worker.map { workerServices($0.name, $0.slots) } ?? [])
     let fileSystem = FileSystem.shared
     try await fileSystem.createDirectory(
       at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)

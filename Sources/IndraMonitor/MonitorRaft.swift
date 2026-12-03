@@ -1,6 +1,6 @@
 import Foundation
-import IndraNode
 import IndraRaft
+import IndraRuntime
 
 struct MonitorRaftGroup: Sendable {
   enum Membership: String, Sendable {

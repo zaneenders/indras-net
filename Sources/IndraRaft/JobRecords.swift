@@ -1,5 +1,5 @@
 import Foundation
-import IndraNode
+import IndraRuntime
 
 struct StoreCondition: Codable, Equatable, Sendable {
   let key: String

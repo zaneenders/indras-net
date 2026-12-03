@@ -1,5 +1,5 @@
 import Foundation
-import IndraNode
+import IndraRuntime
 import OrderedCollections
 import RaftCore
 import Synchronization
@@ -643,7 +643,7 @@ struct RaftForwardingTests {
       let (contexts, installed) = AsyncStream<ServiceContext>.makeStream(bufferingPolicy: .bufferingNewest(1))
       let task = Task {
         do {
-          try await runNode(
+          try await serveNode(
             configurationPath: configurationPath, socket: socket,
             services: [
               RaftService.installer(beforeSnapshotReply: beforeSnapshotReply),

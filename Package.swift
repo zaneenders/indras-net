@@ -19,7 +19,6 @@ let package = Package(
   platforms: [.macOS(.v27)],
   products: [
     .library(name: "IndraNode", targets: ["IndraNode"]),
-    .library(name: "IndraRaft", targets: ["IndraRaft"]),
     .executable(name: "indra", targets: ["IndraCLI"])
   ],
   dependencies: [
@@ -86,6 +85,11 @@ let package = Package(
     ),
     .target(
       name: "IndraNode",
+      dependencies: ["IndraRaft", "IndraRuntime"],
+      swiftSettings: sharedSwiftSettings
+    ),
+    .target(
+      name: "IndraRuntime",
       dependencies: [
         "Networking", "TCPActorSystem",
         .product(name: "SWIM", package: "swift-cluster-membership"),
@@ -120,7 +124,7 @@ let package = Package(
     .target(
       name: "IndraRaft",
       dependencies: [
-        "BTree", "IndraNode", "RaftCore", "TCPActorSystem",
+        "BTree", "IndraRuntime", "RaftCore", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -134,7 +138,7 @@ let package = Package(
     .testTarget(
       name: "IndraRaftTests",
       dependencies: [
-        "BTree", "IndraNode", "IndraRaft", "RaftCore", "TCPActorSystem",
+        "BTree", "IndraRuntime", "IndraRaft", "RaftCore", "TCPActorSystem",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "OrderedCollections", package: "swift-collections"),
         .product(name: "_NIOFileSystem", package: "swift-nio")
@@ -144,7 +148,7 @@ let package = Package(
     .target(
       name: "IndraHealth",
       dependencies: [
-        "IndraNode", "TCPActorSystem",
+        "IndraRuntime", "TCPActorSystem",
         .product(name: "SystemPackage", package: "swift-system"),
         .product(name: "_NIOFileSystem", package: "swift-nio")
       ],
@@ -153,7 +157,7 @@ let package = Package(
     .target(
       name: "IndraSetu",
       dependencies: [
-        "IndraNode", "TCPActorSystem",
+        "IndraRuntime", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "_NIOFileSystem", package: "swift-nio")
@@ -162,13 +166,13 @@ let package = Package(
     ),
     .target(
       name: "IndraMonitor",
-      dependencies: ["BTree", "IndraNode", "IndraRaft", "TCPActorSystem", .product(name: "Slate", package: "slate")],
+      dependencies: ["BTree", "IndraRaft", "IndraRuntime", "TCPActorSystem", .product(name: "Slate", package: "slate")],
       swiftSettings: sharedSwiftSettings
     ),
     .testTarget(
       name: "IndraMonitorTests",
       dependencies: [
-        "IndraMonitor", "IndraNode", "IndraRaft", "TCPActorSystem", .product(name: "Slate", package: "slate")
+        "IndraMonitor", "IndraRaft", "IndraRuntime", "TCPActorSystem", .product(name: "Slate", package: "slate")
       ],
       swiftSettings: sharedSwiftSettings
     ),
@@ -176,7 +180,7 @@ let package = Package(
     .testTarget(
       name: "IndraNodeTests",
       dependencies: [
-        "IndraNode", "IndraHealth", "IndraRaft", "IndraSetu", "TCPActorSystem", "Networking",
+        "IndraNode", "IndraHealth", "IndraRaft", "IndraRuntime", "IndraSetu", "TCPActorSystem", "Networking",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "Subprocess", package: "swift-subprocess"),
         .product(name: "SystemPackage", package: "swift-system"),

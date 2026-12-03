@@ -6,7 +6,7 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 #if canImport(System)
 import System

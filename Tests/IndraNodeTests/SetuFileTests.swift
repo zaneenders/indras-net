@@ -3,7 +3,7 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 @testable import IndraSetu
 
 #if canImport(Darwin)

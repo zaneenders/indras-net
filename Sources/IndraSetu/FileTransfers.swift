@@ -1,6 +1,6 @@
 import Distributed
 package import Foundation
-import IndraNode
+import IndraRuntime
 package import TCPActorSystem
 import _NIOFileSystem
 

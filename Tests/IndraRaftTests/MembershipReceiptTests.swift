@@ -4,8 +4,8 @@ import RaftCore
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
 @testable import IndraRaft
+@testable import IndraRuntime
 
 struct MembershipReceiptTests {
   @Test func membershipReceiptPollingCancelsWhileCompactionIsPaused() async throws {

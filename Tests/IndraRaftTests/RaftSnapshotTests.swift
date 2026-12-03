@@ -7,8 +7,8 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
 @testable import IndraRaft
+@testable import IndraRuntime
 
 struct RaftSnapshotTests {
   enum SnapshotContact: CaseIterable, Sendable {

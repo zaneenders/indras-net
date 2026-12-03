@@ -1,7 +1,7 @@
 import BTree
 import Distributed
 import Foundation
-import IndraNode
+import IndraRuntime
 import RaftCore
 import Synchronization
 import TCPActorSystem

@@ -4,8 +4,8 @@ import TCPActorSystem
 import Testing
 
 @testable import IndraMonitor
-@testable import IndraNode
 @testable import IndraRaft
+@testable import IndraRuntime
 
 @MainActor struct MonitorTests {
   @Test func dictionaryFormAcceptsPrettyJSONAndKeepsTheRetryID() throws {

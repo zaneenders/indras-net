@@ -1,5 +1,5 @@
 import Foundation
-import IndraNode
+import IndraRuntime
 import Synchronization
 import TCPActorSystem
 import Testing

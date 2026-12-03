@@ -4,8 +4,8 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
 @testable import IndraRaft
+@testable import IndraRuntime
 
 struct JobSubmissionReplayTests {
   private enum Example: JobDefinition {

@@ -1,5 +1,5 @@
 package import Foundation
-import IndraNode
+import IndraRuntime
 import RaftCore
 
 package struct RaftInspection: Codable, Sendable, Equatable {

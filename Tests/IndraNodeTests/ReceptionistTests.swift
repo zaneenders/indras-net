@@ -5,7 +5,7 @@ import Synchronization
 import TCPActorSystem
 import Testing
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 @Suite(.timeLimit(.minutes(1)))
 struct ReceptionistTests {

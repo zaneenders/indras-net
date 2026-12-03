@@ -1,6 +1,6 @@
 import Distributed
 import Foundation
-public import IndraNode
+package import IndraRuntime
 import NIOCore
 import RaftCore
 import TCPActorSystem
@@ -19,9 +19,9 @@ struct RaftForward: Codable, Sendable {
   let request: RaftRequest
 }
 
-public enum StoreService: Sendable {
+package enum StoreService: Sendable {
   package static let maximumWorkerSlots = 128
-  public static let install: ServiceInstaller = RaftService.installer(beforeSnapshotReply: nil)
+  package static let install: ServiceInstaller = RaftService.installer(beforeSnapshotReply: nil)
 }
 
 distributed actor RaftService {

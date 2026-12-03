@@ -5,7 +5,7 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 @Suite(.timeLimit(.minutes(1)))
 struct PeerHistoryTests {

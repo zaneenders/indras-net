@@ -1,6 +1,6 @@
 package import ArgumentParser
 import Foundation
-package import IndraNode
+package import IndraRuntime
 import TCPActorSystem
 import _NIOFileSystem
 

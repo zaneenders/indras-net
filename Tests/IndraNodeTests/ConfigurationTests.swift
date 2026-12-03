@@ -2,7 +2,7 @@ import Foundation
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 struct ConfigurationTests {
   @Test func addressesSupportIPv6AndRejectWildcards() throws {

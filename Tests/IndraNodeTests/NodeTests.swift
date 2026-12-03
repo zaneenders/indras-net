@@ -1,6 +1,6 @@
 import Foundation
 import IndraHealth
-import IndraRaft
+import IndraNode
 import IndraSetu
 import NIOCore
 import Networking
@@ -9,7 +9,7 @@ import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
-@testable import IndraNode
+@testable import IndraRuntime
 
 @Suite(.timeLimit(.minutes(1)))
 struct NodeTests {
@@ -24,8 +24,7 @@ struct NodeTests {
         batch.put("greeting", value: "Hello")
         try await context.state.commit(batch, requestID: UUID())
       }
-      let replica = try await TestDaemon.start(
-        configuration: replicaConfiguration, services: [StoreService.install, seedGreeting])
+      let replica = try await TestDaemon.start(configuration: replicaConfiguration, services: [seedGreeting])
       defer { try? await replica.stop() }
 
       var clientConfiguration = makeConfiguration(name: "client", seeds: [replica.address])
@@ -36,8 +35,7 @@ struct NodeTests {
         let greeting = try #require(try await context.state.value(for: "greeting"))
         try await context.receptionist.registerCommand("greet") { (name: String) in "\(greeting), \(name)" }
       }
-      let client = try await TestDaemon.start(
-        configuration: clientConfiguration, services: [StoreService.install, installGreeter])
+      let client = try await TestDaemon.start(configuration: clientConfiguration, services: [installGreeter])
       defer { try? await client.stop() }
       let greeting = try await NodeControl.command(
         "greet", input: "Indra", returning: String.self, socket: client.socket, timeout: .seconds(3))
