@@ -37,6 +37,8 @@ struct MonitorView: Block {
             MonitorLine(text: "PgUp/PgDn page  ←→ pan  l/S view  R reload  Esc back", style: MonitorPalette.muted)
           case .write(let write):
             raftWrite(write)
+          case .membership(let edit):
+            raftMembership(edit)
           }
         } else if model.tab == .raft {
           raftDashboard
@@ -91,7 +93,8 @@ struct MonitorView: Block {
     guard model.raftGroup != nil else { return "Q quit" }
     let group = (model.raftGroups?.count ?? 0) > 1 ? "←→ group  " : ""
     let write = model.canWriteRaftGroup ? "W write  " : ""
-    return "↑↓ replica  \(group)l log  S snapshot  \(write)Q quit"
+    let membership = model.membershipEditor == nil ? "" : "M membership  "
+    return "↑↓ replica  \(group)l log  S snap  \(write)\(membership)Q quit"
   }
   private var activityHeight: Int { size.rows >= 32 ? 10 : 6 }
   // These capacities bound list construction to the space left by the fixed sections.
@@ -112,9 +115,10 @@ struct MonitorView: Block {
       }.frame(width: .fill, height: .fixed(1), alignment: .topLeading)
       if let status = model.status {
         let role = model.tab == .raft && model.isRaftClient ? " / Raft client" : ""
+        let worker = model.isWorker(status.node) ? " / Job worker" : ""
         MonitorLine(
           text:
-            "\(status.cluster) / \(status.node.name) / \(address(status.node))\(role)",
+            "\(status.cluster) / \(status.node.name) / \(address(status.node))\(role)\(worker)",
           style: MonitorPalette.muted)
         MonitorLine(
           text: "Daemon \(status.node.build?.summary ?? "unknown build")   Client \(BuildIdentity.current.summary)",
@@ -214,6 +218,7 @@ struct MonitorView: Block {
     ]
     let registrations = model.selectedNodeServices
     var summary = [address(node), "Build: \(node.build?.summary ?? "unknown")"]
+    if model.isWorker(node) { summary.append("Jobs: worker") }
     if case .responded(let status) = model.selectedRaftReport {
       summary.append("Raft: \(status.role) / term \(status.term) / voters \(status.voters)")
       summary.append("Commit \(status.commitIndex) / applied \(status.appliedIndex)")
@@ -359,10 +364,10 @@ struct MonitorView: Block {
   }
 
   private func raftDetail(_ replica: MonitorRaftGroup.Replica, in group: MonitorRaftGroup) -> some Block {
+    let role = replica.membership == nil ? replica.role : replica.status?.role ?? replica.role
     var content = [
       MonitorLine(
-        text: [replica.membership?.rawValue, replica.status?.role ?? replica.role].compactMap { $0 }
-          .joined(separator: " / "),
+        text: [replica.membership?.rawValue, role].compactMap { $0 }.joined(separator: " / "),
         style: replica.status == nil ? MonitorPalette.warning : MonitorPalette.normal)
     ]
     if let status = replica.status {
@@ -482,6 +487,52 @@ struct MonitorView: Block {
         }
       }.frame(width: .fill, height: .fill, alignment: .topLeading)
     }.frame(width: .fill, height: .fill, alignment: .topLeading)
+  }
+
+  private func raftMembership(_ edit: MonitorRaftMembership) -> some Block {
+    var rows = [MonitorLine(text: edit.node.uuidString, style: MonitorPalette.muted)]
+    func add(_ text: String, style: Style) {
+      rows.append(MonitorLine(text: text, style: style))
+    }
+    switch edit.phase {
+    case .choose:
+      if edit.canRemove { add("D  Remove from Raft", style: MonitorPalette.normal) }
+      if edit.canConfigureWorker {
+        add("O  Make worker-only", style: MonitorPalette.normal)
+      } else if edit.node == model.status?.node.id {
+        add("Worker-only setup needs a registered job handler.", style: MonitorPalette.muted)
+      } else {
+        add("For worker-only setup, open this node’s local monitor.", style: MonitorPalette.muted)
+      }
+      add("Esc back", style: MonitorPalette.muted)
+    case .confirm(let change):
+      switch change {
+      case .remove:
+        add("Remove \(edit.name) from Raft?", style: MonitorPalette.warning)
+      case .workerOnly:
+        add("Make \(edit.name) a worker-only node?", style: MonitorPalette.warning)
+        add("Restart the daemon after saving the client config.", style: MonitorPalette.normal)
+      }
+      if let voters = edit.votersAfter {
+        let remaining = voters == 1 ? "1 voter" : "\(voters) voters"
+        add("This leaves \(remaining). The voter ID will be retired.", style: MonitorPalette.warning)
+      }
+      add("Enter confirm  Esc cancel", style: MonitorPalette.muted)
+    case .pending:
+      add("Waiting for the Raft membership change…", style: MonitorPalette.warning)
+    case .failed(_, let message):
+      add(message, style: MonitorPalette.bad)
+      add("Enter retry with the same request ID  Esc back", style: MonitorPalette.muted)
+    case .removed(let index):
+      add("Removal committed at index \(index).", style: MonitorPalette.good)
+      add("Esc back", style: MonitorPalette.muted)
+    case .workerConfigured:
+      add("Worker-only configuration saved.", style: MonitorPalette.good)
+      add("Restart the daemon to apply it.", style: MonitorPalette.normal)
+      add("Esc back", style: MonitorPalette.muted)
+    }
+    return MonitorPanel(title: edit.title) { lines(rows) }
+      .frame(width: .fill, height: .fill, alignment: .topLeading)
   }
 
   private func writeFormat(_ format: MonitorRaftWrite.Format, form: MonitorRaftWrite) -> some Block {

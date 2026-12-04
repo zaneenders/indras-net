@@ -1,11 +1,38 @@
 import Foundation
-import IndraRuntime
 import IndraRaft
+import IndraRuntime
 import Slate
 
 enum MonitorRaftOverlay {
   case inspection(MonitorRaftInspection)
   case write(MonitorRaftWrite)
+  case membership(MonitorRaftMembership)
+}
+
+struct MonitorRaftMembership {
+  enum Change {
+    case remove, workerOnly
+  }
+
+  enum Phase {
+    case choose
+    case confirm(Change)
+    case pending(Change, UUID)
+    case failed(Change, String)
+    case removed(UInt64)
+    case workerConfigured
+  }
+
+  let group: RaftStoreIdentity
+  let node: UUID
+  let name: String
+  let canRemove: Bool
+  let canConfigureWorker: Bool
+  let votersAfter: Int?
+  var requestID: UUID?
+  var phase = Phase.choose
+
+  var title: String { "MEMBERSHIP / \(name)" }
 }
 
 struct MonitorRaftInspection {
@@ -315,12 +342,15 @@ struct MonitorRaftAction: Sendable {
   enum Operation: Sendable {
     case inspect(RaftInspection)
     case put(MonitorRaftWrite.Command)
+    case remove(group: RaftStoreIdentity, node: UUID, requestID: UUID)
+    case configureWorkerOnly(RaftWorkerOnly)
   }
 
   struct Result: Sendable {
     enum Outcome: Sendable {
       case inspection(RaftInspectionReply)
       case committed(UInt64)
+      case workerConfigured
       case failure(String)
     }
 
@@ -344,6 +374,12 @@ struct MonitorRaftAction: Sendable {
           outcome = .committed(
             try await RaftClient.put(
               key: command.key, value: command.value, group: command.group, requestID: command.id, socket: socket))
+        case .remove(let group, let node, let requestID):
+          outcome = .committed(
+            try await RaftClient.changeMembership(.drop([node]), group: group, requestID: requestID, socket: socket))
+        case .configureWorkerOnly(let request):
+          try await RaftClient.configureWorkerOnly(request, socket: socket)
+          outcome = .workerConfigured
         }
       } catch {
         guard !Task.isCancelled else { return }

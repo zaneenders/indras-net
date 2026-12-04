@@ -335,6 +335,68 @@ import Testing
     #expect(try render(screen.model, size: size).contains("Leader pi / term 2"))
   }
 
+  @Test func membershipControlsRequireConfirmationAndOnlyConfigureTheLocalWorker() throws {
+    let status = fixtureStatus(process: UUID())
+    let local = status.node
+    let peer = status.members[0].node
+    let id = peer.id.uuidString
+    let roster = RaftConfigurationStatus(voters: [id, local.id.uuidString], previousVoters: nil, readers: [])
+    let reports = [peer, local].map { node in
+      ServiceReport(
+        node: node,
+        outcome: .responded(
+          metrics: RaftStatus(
+            node: node.id.uuidString, term: 1, commitIndex: 2, appliedIndex: 2, voters: 2, readers: 0,
+            group: id, bootstrapNode: id, role: node.id == peer.id ? "leader" : "follower",
+            leader: id, snapshotIndex: 0, configuration: roster)))
+    }
+    let workers = [local, peer].map { node in
+      DiscoveredService(
+        node: node,
+        registration: ServiceRegistration(
+          key: "indra.jobs.worker", actorType: "Worker", address: ActorAddress(endpoint: node.endpoint, id: UUID())))
+    }
+    let screen = MonitorScreen(socket: nil)
+    screen.model.apply(
+      reading(status: status, uptime: 10, inbound: 0, outbound: 0, services: workers, raft: reports))
+    var copyBuffer = CopyBuffer()
+    func press(_ key: InputKey) -> ScreenUpdate {
+      screen.event(.key(key, modifiers: []), copyBuffer: &copyBuffer)
+    }
+
+    #expect(press(.character("L")) == .redraw)
+    #expect(press(.character("m")) == .redraw)
+    #expect(press(.enter) == .none)
+    #expect(press(.character("o")) == .none)
+    #expect(press(.character("d")) == .redraw)
+    guard case .membership(let removal) = screen.raftOverlay, case .confirm(.remove) = removal.phase else {
+      Issue.record("Expected a confirmation for the selected peer")
+      return
+    }
+    #expect(removal.node == peer.id)
+    #expect(press(.escape) == .redraw)
+    #expect(screen.raftOverlay == nil)
+
+    #expect(press(.down) == .redraw)
+    #expect(press(.character("m")) == .redraw)
+    #expect(press(.character("o")) == .redraw)
+    guard case .membership(let configuration) = screen.raftOverlay,
+      case .confirm(.workerOnly) = configuration.phase
+    else {
+      Issue.record("Expected a worker-only confirmation for the local daemon")
+      return
+    }
+    #expect(configuration.node == local.id)
+    #expect(configuration.votersAfter == 1)
+    #expect(press(.enter) == .redraw)
+    #expect(press(.enter) == .none)
+    guard case .membership(let pending) = screen.raftOverlay, case .pending(.workerOnly, _) = pending.phase else {
+      Issue.record("Expected one submitted configuration change")
+      return
+    }
+    #expect(pending.requestID != nil)
+  }
+
   @Test func tabsClickAndSwitchWithTheKeyboardWhileTheWriteFormKeepsTabForFields() throws {
     let screen = monitorWithRaftLeader()
     let size = TerminalSize(columns: 60, rows: 22)

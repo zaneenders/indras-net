@@ -73,7 +73,7 @@ actor DemoCluster {
         let node = try await launchReplica(name: name, slots: voterSlots[name] ?? 0, root: root)
         if node.id != bootstrapID {
           try await waitForReplica(node.id, socket: bootstrapSocket)
-          _ = try await RaftClient.changeMembership(.add(node.id), requestID: UUID(), socket: bootstrapSocket)
+          _ = try await RaftClient.changeMembership(.add(node.id), group: nil, requestID: UUID(), socket: bootstrapSocket)
         }
       }
       for _ in 0..<2 { _ = try await launchWorker(in: root) }
@@ -191,7 +191,7 @@ actor DemoCluster {
     try checkActive()
     let index: UInt64
     do {
-      index = try await RaftClient.changeMembership(mutation, requestID: change.id, socket: socket)
+      index = try await RaftClient.changeMembership(mutation, group: nil, requestID: change.id, socket: socket)
     } catch StoreMembershipError.timedOut {
       pending = nil
       throw StoreMembershipError.timedOut

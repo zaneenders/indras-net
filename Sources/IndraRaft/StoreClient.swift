@@ -19,6 +19,7 @@ struct WorkerDefinition: Codable, Sendable {
 }
 
 distributed actor JobWorkerService {
+  static let serviceName = "indra.jobs.worker"
   typealias ActorSystem = TCPActorSystem
   let definition: WorkerDefinition
 
@@ -49,11 +50,14 @@ actor StoreClient: DurableJobs, StateClient {
     self.workerID = context.nodeID
   }
 
-  static func install(in context: ServiceContext, transport: RaftTransport) async throws {
+  static func install(in context: ServiceContext, transport: RaftTransport) async throws -> StoreClient {
     let client = StoreClient(context: context, transport: transport)
     try await context.onShutdown { await client.stop() }
     try await context.installStoreClient(client)
+    return client
   }
+
+  var hasJobHandlers: Bool { !stopped && !workers.isEmpty }
 
   private func stop() async {
     stopped = true
@@ -145,8 +149,8 @@ actor StoreClient: DurableJobs, StateClient {
     registrations[capability] = maxConcurrent
     let definition = WorkerDefinition(storeID: transport.storeID, capability: capability, maxConcurrent: maxConcurrent)
     let service = JobWorkerService(actorSystem: system, definition: definition)
-    let name = "indra.jobs.worker.\(queue).\(Job.name).v\(Job.version)"
-    let key = ServiceKey<JobWorkerService>(name.utf8.count <= 128 ? name : "indra.jobs.worker")
+    let name = "\(JobWorkerService.serviceName).\(queue).\(Job.name).v\(Job.version)"
+    let key = ServiceKey<JobWorkerService>(name.utf8.count <= 128 ? name : JobWorkerService.serviceName)
     do {
       try await receptionist.register(service, with: key)
       guard !stopped else {

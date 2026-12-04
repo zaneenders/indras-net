@@ -91,14 +91,22 @@ package enum RaftClient {
       socket: socket, timeout: .seconds(1))
   }
 
-  package static func changeMembership(_ change: MembershipChange, requestID: UUID, socket: String) async throws
+  package static func changeMembership(
+    _ change: MembershipChange, group: RaftStoreIdentity?, requestID: UUID, socket: String
+  ) async throws
     -> UInt64
   {
     let reply = try await NodeControl.command(
       RaftForward.commandName,
-      input: RaftForward(peer: nil, group: nil, request: .changeMembership(change, requestID: requestID)),
+      input: RaftForward(peer: nil, group: group, request: .changeMembership(change, requestID: requestID)),
       returning: RaftReply.self, socket: socket, timeout: NodeControl.commandTimeout)
     return try reply.writeResult(for: requestID).index
+  }
+
+  package static func configureWorkerOnly(_ request: RaftWorkerOnly, socket: String) async throws {
+    _ = try await NodeControl.command(
+      RaftWorkerOnly.commandName, input: request, returning: RaftWorkerOnly.Reply.self,
+      socket: socket, timeout: NodeControl.commandTimeout)
   }
 
   package static func inspect(_ request: RaftInspection, socket: String) async throws -> RaftInspectionReply {

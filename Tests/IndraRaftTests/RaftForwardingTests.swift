@@ -720,7 +720,7 @@ struct RaftForwardingTests {
       defer { await host.stop() }
       for _ in 0..<2 {
         await #expect(throws: StoreMembershipError.timedOut) {
-          try await RaftClient.changeMembership(change, requestID: request, socket: host.socket)
+          try await RaftClient.changeMembership(change, group: nil, requestID: request, socket: host.socket)
         }
       }
       #expect(try await host.raftStatus().configuration?.readers == [learner.uuidString])
@@ -731,8 +731,8 @@ struct RaftForwardingTests {
       defer { await replica.stop() }
       try await host.waitForRaft(on: replica.node)
       let fresh = UUID()
-      let index = try await RaftClient.changeMembership(change, requestID: fresh, socket: host.socket)
-      #expect(try await RaftClient.changeMembership(change, requestID: fresh, socket: host.socket) == index)
+      let index = try await RaftClient.changeMembership(change, group: nil, requestID: fresh, socket: host.socket)
+      #expect(try await RaftClient.changeMembership(change, group: nil, requestID: fresh, socket: host.socket) == index)
       #expect(try await host.raftStatus().configuration?.voters == [peer, learner.uuidString].sorted())
     }
   }
@@ -1000,6 +1000,88 @@ extension RaftForwardingTests {
     typealias Output = String
     static let name = "echo"
     static let version: UInt32 = 1
+  }
+
+  @Test func workerOnlyConversionRetiresTheVoterAndPersistsClientHosting() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let storeID = UUID()
+      let bootstrapNode = UUID()
+      let leaderDirectory = root.appending("leader-store")
+      let workerDirectory = root.appending("worker-store")
+      for directory in [leaderDirectory, workerDirectory] {
+        try await FileSystem.shared.createDirectory(
+          at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+      }
+      let leader = try await Daemon.start(
+        name: "leader", id: bootstrapNode, root: root, seeds: [], storeID: storeID,
+        hosting: .replica(directory: leaderDirectory.string, startup: .bootstrap), hooks: nil)
+      defer { await leader.stop() }
+      let worker = try await Daemon.start(
+        name: "worker", id: UUID(), root: root, seeds: [leader.address], storeID: storeID,
+        hosting: .replica(directory: workerDirectory.string, startup: .join(bootstrapNode: bootstrapNode)), hooks: nil)
+      defer { await worker.stop() }
+      let group = try await RaftClient.configuredStore(socket: worker.socket)
+      try await leader.waitForRaft(on: worker.node)
+      _ = try await RaftClient.changeMembership(
+        .add(worker.node.id), group: group, requestID: UUID(), socket: leader.socket)
+
+      let request = RaftWorkerOnly(group: group, node: worker.node.id, requestID: UUID())
+      await #expect(throws: IndraError.self) {
+        try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
+      }
+      #expect(try await leader.raftStatus().configuration?.voters.count == 2)
+      let jobs = try await worker.context.jobs
+      try await jobs.register(Echo.self, queue: "work", maxConcurrent: 1) { input, _ in input }
+
+      let config = worker.context.configurationPath
+      var expected = try await NodeConfiguration.load(path: config)
+      expected.replicaHosting = .client(bootstrapNode: bootstrapNode)
+      try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
+      try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
+      #expect(try await NodeConfiguration.load(path: config) == expected)
+      #expect(try await leader.raftStatus().configuration?.voters == [bootstrapNode.uuidString])
+      #expect(try await FileSystem.shared.info(forFileAt: workerDirectory.appending("pages")) != nil)
+
+      let leaderJobs = try await leader.context.jobs
+      try await leaderJobs.register(Echo.self, queue: "other", maxConcurrent: 1) { input, _ in input }
+      let lastVoter = RaftWorkerOnly(group: group, node: leader.node.id, requestID: UUID())
+      await #expect(throws: IndraError.self) {
+        try await RaftClient.configureWorkerOnly(lastVoter, socket: leader.socket)
+      }
+      let leaderConfig = try await NodeConfiguration.load(path: leader.context.configurationPath)
+      #expect(leaderConfig.replicaHosting == .replica(directory: leaderDirectory.string, startup: .bootstrap))
+
+      await worker.stop()
+      let restarted = try await Daemon.launch(configurationPath: config, socket: worker.socket, hooks: nil)
+      defer { await restarted.stop() }
+      let restartedJobs = try await restarted.context.jobs
+      try await restartedJobs.register(Echo.self, queue: "work", maxConcurrent: 1) { input, _ in input }
+      #expect(restarted.node.id == worker.node.id)
+      let replicas = try await restarted.context.receptionist.lookup(RaftService.key)
+      #expect(replicas.allSatisfy { $0.id.endpoint != restarted.node.endpoint })
+      let reply = try await NodeControl.request(.services, socket: restarted.socket, timeout: .seconds(3))
+      guard case .services(let services) = reply else {
+        Issue.record("Expected service registrations for the restarted node")
+        return
+      }
+      #expect(services.contains { $0.node.id == worker.node.id && StoreService.isWorkerService($0.registration.key) })
+
+      let job = JobID<Echo>(UUID())
+      let options = JobOptions(
+        queue: "work", notBefore: .distantPast, maximumAttempts: 1,
+        initialRetryDelay: .zero, maximumRetryDelay: .zero)
+      var batch = StateBatch()
+      try batch.enqueue(job, input: "worker-only", options: options)
+      try await leader.context.state.commit(batch, requestID: UUID())
+      let deadline = ContinuousClock.now + .seconds(5)
+      repeat {
+        if case .succeeded("worker-only", attempts: 1) = try await leaderJobs.status(job) { return }
+        try await Task.sleep(for: .milliseconds(50))
+      } while ContinuousClock.now < deadline
+      Issue.record("The restarted worker did not complete the job")
+    }
   }
 
   @Test(.timeLimit(.minutes(2)))

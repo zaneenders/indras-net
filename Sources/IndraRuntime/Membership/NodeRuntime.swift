@@ -167,6 +167,30 @@ package actor NodeRuntime {
   }
 
   private func reloadConfiguration(addingSeed seed: PeerAddress?) async throws {
+    try await updateConfiguration { runtime in
+      try await runtime.applyConfiguration(addingSeed: seed)
+    }
+  }
+
+  func stageReplicaClient(bootstrapNode: UUID) async throws {
+    try await updateConfiguration { runtime in
+      var updated = try await NodeConfiguration.load(path: runtime.configurationPath)
+      let onDiskHosting = updated.replicaHosting
+      let client = ReplicaHosting.client(bootstrapNode: bootstrapNode)
+      updated.replicaHosting = runtime.configuration.replicaHosting
+      guard runtime.configuration.canReload(updated),
+        onDiskHosting == updated.replicaHosting || onDiskHosting == client
+      else { throw IndraError("The configuration changed on disk. Check it before retrying.") }
+      guard !runtime.stopped else { throw IndraError("Node is stopping") }
+      guard onDiskHosting != client else { return }
+      updated.replicaHosting = client
+      try await updated.save(path: runtime.configurationPath, overwrite: true)
+    }
+  }
+
+  private func updateConfiguration(
+    _ operation: @escaping @Sendable (isolated NodeRuntime) async throws -> Void
+  ) async throws {
     try Task.checkCancellation()
     guard !stopped else { throw IndraError("Node is stopping") }
     let previous = configurationUpdate
@@ -174,7 +198,7 @@ package actor NodeRuntime {
     let update = Task {
       _ = await previous?.result
       try Task.checkCancellation()
-      try await applyConfiguration(addingSeed: seed)
+      try await operation(self)
     }
     configurationUpdate = update
     try await withTaskCancellationHandler {

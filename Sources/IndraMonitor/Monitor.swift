@@ -143,6 +143,12 @@ struct MonitorModel: Sendable {
     }
   }
 
+  func isWorker(_ node: NodeIdentity) -> Bool {
+    services?.contains {
+      $0.node.id == node.id && $0.node.endpoint == node.endpoint && StoreService.isWorkerService($0.registration.key)
+    } == true
+  }
+
   var selectedRaftReport: ServiceReport<RaftStatus>.Outcome? {
     guard let node = serviceNode else { return nil }
     return raft?.first { $0.node.id == node.id && $0.node.endpoint == node.endpoint }?.outcome
@@ -160,6 +166,25 @@ struct MonitorModel: Sendable {
 
   var selectedRaftReplicaIndex: Int {
     raftGroup?.replicas.firstIndex { $0.id == raftReplicaID } ?? 0
+  }
+
+  var selectedRaftReplica: MonitorRaftGroup.Replica? {
+    raftGroup?.replicas[selectedRaftReplicaIndex]
+  }
+
+  var membershipEditor: MonitorRaftMembership? {
+    guard error == nil, canWriteRaftGroup, let group = raftGroup, let configuration = group.configuration,
+      configuration.previousVoters == nil,
+      let replica = selectedRaftReplica, let id = UUID(uuidString: replica.id)
+    else { return nil }
+    let votersAfter = replica.membership == .voter ? configuration.voters.count - 1 : nil
+    guard votersAfter != 0 else { return nil }
+    let canRemove = replica.membership == .voter || replica.membership == .learner
+    let canConfigureWorker = replica.status != nil && (status?.node).map { $0.id == id && isWorker($0) } == true
+    guard canRemove || canConfigureWorker else { return nil }
+    return MonitorRaftMembership(
+      group: group.id, node: id, name: replica.name, canRemove: canRemove, canConfigureWorker: canConfigureWorker,
+      votersAfter: votersAfter)
   }
 
   mutating func selectTab(_ next: MonitorTab) {
@@ -284,6 +309,9 @@ struct MonitorModel: Sendable {
           let write = try? MonitorRaftWrite(group: group.id, name: group.name)
         else { return .none }
         raftOverlay = .write(write)
+      case .character("m"), .character("M"):
+        guard model.tab == .raft, let membership = model.membershipEditor else { return .none }
+        raftOverlay = .membership(membership)
       case .enter:
         guard model.tab == .swim else { return .none }
         model.showDetails.toggle()
@@ -372,7 +400,45 @@ struct MonitorModel: Sendable {
       raftOverlay = .inspection(inspection)
     case .write(let write):
       return raftWriteEvent(event, write: write, copyBuffer: &copyBuffer)
+    case .membership(let membership):
+      switch event {
+      case .key(let key, let modifiers) where modifiers.withoutLocks.isEmpty || modifiers.withoutLocks == .shift:
+        return raftMembershipEvent(key, edit: membership)
+      default: return .none
+      }
     }
+    return .redraw
+  }
+
+  private func raftMembershipEvent(_ key: InputKey, edit: MonitorRaftMembership) -> ScreenUpdate {
+    var edit = edit
+    if case .pending = edit.phase { return .none }
+    if key == .escape {
+      raftOverlay = nil
+      return .redraw
+    }
+    switch (edit.phase, key) {
+    case (.choose, .character("d")), (.choose, .character("D")):
+      guard edit.canRemove else { return .none }
+      edit.phase = .confirm(.remove)
+    case (.choose, .character("o")), (.choose, .character("O")):
+      guard edit.canConfigureWorker else { return .none }
+      edit.phase = .confirm(.workerOnly)
+    case (.confirm(let change), .enter), (.failed(let change, _), .enter):
+      let requestID = edit.requestID ?? UUID()
+      edit.requestID = requestID
+      let operation: MonitorRaftAction.Operation =
+        switch change {
+        case .remove: .remove(group: edit.group, node: edit.node, requestID: requestID)
+        case .workerOnly:
+          .configureWorkerOnly(RaftWorkerOnly(group: edit.group, node: edit.node, requestID: requestID))
+        }
+      let action = MonitorRaftAction(id: UUID(), operation: operation)
+      edit.phase =
+        raftRequests.publish(action) == .accepted ? .pending(change, action.id) : .failed(change, "Raft is busy.")
+    default: return .none
+    }
+    raftOverlay = .membership(edit)
     return .redraw
   }
 
@@ -420,7 +486,7 @@ struct MonitorModel: Sendable {
       switch result.outcome {
       case .inspection(let reply): inspection.receive(reply)
       case .failure(let message): inspection.failure = message
-      case .committed: break
+      case .committed, .workerConfigured: break
       }
       raftOverlay = .inspection(inspection)
     case .write(let write) where write.pending == result.id:
@@ -428,8 +494,17 @@ struct MonitorModel: Sendable {
       switch result.outcome {
       case .committed(let index): write.committed = index
       case .failure(let message): write.failure = message
-      case .inspection: break
+      case .inspection, .workerConfigured: break
       }
+    case .membership(var membership):
+      guard case .pending(let change, let id) = membership.phase, id == result.id else { return }
+      switch result.outcome {
+      case .committed(let index): membership.phase = .removed(index)
+      case .workerConfigured: membership.phase = .workerConfigured
+      case .failure(let message): membership.phase = .failed(change, message)
+      case .inspection: return
+      }
+      raftOverlay = .membership(membership)
     default: break
     }
   }

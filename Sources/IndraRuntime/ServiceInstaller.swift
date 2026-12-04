@@ -27,6 +27,10 @@ public struct ServiceContext: Sendable {
     try await runtime.installStoreClient(client)
   }
 
+  package func stageReplicaClient(bootstrapNode: UUID) async throws {
+    try await runtime.stageReplicaClient(bootstrapNode: bootstrapNode)
+  }
+
   package func onShutdown(_ action: @escaping @Sendable () async -> Void) async throws {
     try await runtime.addServiceShutdown(action)
   }

@@ -14,10 +14,12 @@ struct MonitorRaftGroup: Sendable {
     let name: String
     let status: RaftStatus?
     let membership: Membership?
+    let hasKnownMembership: Bool
     let unavailable: String
 
     var role: String {
       guard let status else { return unavailable }
+      if hasKnownMembership, membership == nil { return "nonmember" }
       if membership == .learner, status.role == "follower" { return "learner" }
       return status.role
     }
@@ -114,7 +116,7 @@ struct MonitorRaftGroup: Sendable {
       }
       return Replica(
         id: peer, name: nodes[peer]?.name ?? String(peer.prefix(8)), status: byNode[peer], membership: membership,
-        unavailable: Self.unavailable(outcomes[peer]))
+        hasKnownMembership: configuration != nil, unavailable: Self.unavailable(outcomes[peer]))
     }.sorted { left, right in
       let first = leader?.node
       if (left.id == first) != (right.id == first) { return left.id == first }

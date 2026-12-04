@@ -1,5 +1,5 @@
 import Distributed
-import Foundation
+package import Foundation
 package import IndraRuntime
 import NIOCore
 import RaftCore
@@ -35,9 +35,28 @@ struct RaftForward: Codable, Sendable {
   let request: RaftRequest
 }
 
+package struct RaftWorkerOnly: Codable, Sendable {
+  static let commandName = "indra.raft.worker-only.v1"
+  enum Reply: String, Codable, Sendable { case restartRequired }
+
+  let group: RaftStoreIdentity
+  let node: UUID
+  let requestID: UUID
+
+  package init(group: RaftStoreIdentity, node: UUID, requestID: UUID) {
+    self.group = group
+    self.node = node
+    self.requestID = requestID
+  }
+}
+
 package enum StoreService: Sendable {
   package static let maximumWorkerSlots = 128
   package static let install: ServiceInstaller = RaftService.installer(hooks: nil)
+
+  package static func isWorkerService(_ key: String) -> Bool {
+    key == JobWorkerService.serviceName || key.hasPrefix(JobWorkerService.serviceName + ".")
+  }
 }
 
 distributed actor RaftService {
@@ -72,7 +91,7 @@ distributed actor RaftService {
           cluster: context.cluster, storeID: context.storeID.uuidString, bootstrapNode: bootstrapNode.uuidString)
         try transport.pin(identity)
       }
-      try await StoreClient.install(in: context, transport: transport)
+      let client = try await StoreClient.install(in: context, transport: transport)
       try await context.receptionist.registerQuery(for: key, timeout: .milliseconds(800)) { service, cluster in
         try await service.status(cluster: cluster)
       }
@@ -100,7 +119,34 @@ distributed actor RaftService {
       try await activate(
         directory: FilePath(directory), mode: mode, context: context, transport: transport,
         hooks: hooks)
+      try await context.receptionist.registerCommand(RaftWorkerOnly.commandName) { (command: RaftWorkerOnly) in
+        try await configureWorkerOnly(command, context: context, client: client, transport: transport)
+      }
     }
+  }
+
+  private static func configureWorkerOnly(
+    _ command: RaftWorkerOnly, context: ServiceContext, client: StoreClient, transport: RaftTransport
+  ) async throws -> RaftWorkerOnly.Reply {
+    guard command.node == context.nodeID, command.group == transport.configuredStore,
+      let bootstrapNode = UUID(uuidString: command.group.bootstrapNode)
+    else { throw RaftServiceError.wrongReplica }
+    guard await client.hasJobHandlers else { throw IndraError("This daemon has no registered job handlers") }
+    guard
+      case .status(let status) = try await transport.forward(
+        RaftForward(peer: nil, group: command.group, request: .status), until: nil),
+      let configuration = status.configuration
+    else { throw RaftServiceError.invalidState }
+    guard configuration.previousVoters == nil else { throw StoreMembershipError.changeInProgress }
+    let id = command.node.uuidString
+    if configuration.voters.contains(id) || configuration.readers.contains(id) {
+      let request = RaftRequest.changeMembership(.drop([command.node]), requestID: command.requestID)
+      let reply = try await transport.forward(
+        RaftForward(peer: nil, group: command.group, request: request), until: nil)
+      _ = try reply.writeResult(for: command.requestID)
+    }
+    try await context.stageReplicaClient(bootstrapNode: bootstrapNode)
+    return .restartRequired
   }
 
   private static func activate(
