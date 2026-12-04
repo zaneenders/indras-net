@@ -21,7 +21,7 @@ struct NodeTests {
       replicaConfiguration.replicaHosting = .replica(directory: store.string, startup: .bootstrap)
       let seedGreeting: ServiceInstaller = { context in
         var batch = StateBatch()
-        batch.put("greeting", value: "Hello")
+        batch.put("greeting", value: .string("Hello"))
         try await context.state.commit(batch, requestID: UUID())
       }
       let replica = try await TestDaemon.start(configuration: replicaConfiguration, services: [seedGreeting])
@@ -32,7 +32,9 @@ struct NodeTests {
       clientConfiguration.replicaHosting = .client(bootstrapNode: replica.identity.id)
       clientConfiguration.probeIntervalMilliseconds = 60_000
       let installGreeter: ServiceInstaller = { context in
-        let greeting = try #require(try await context.state.value(for: "greeting"))
+        guard case .string(let greeting) = try await context.state.value(for: "greeting") else {
+          throw IndraError("Expected a greeting string")
+        }
         try await context.receptionist.registerCommand("greet") { (name: String) in "\(greeting), \(name)" }
       }
       let client = try await TestDaemon.start(configuration: clientConfiguration, services: [installGreeter])

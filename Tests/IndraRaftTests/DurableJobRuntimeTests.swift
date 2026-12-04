@@ -317,13 +317,69 @@ struct DurableJobRuntimeTests {
     }
   }
 
+  @Test func conditionalDocumentUpdateMovesIndexEntryAtomically() async throws {
+    try await withNode { _, context in
+      let state = try await context.state
+      let recordKey = "records/id/1"
+      let firstIndex = "records/by-group/a/1"
+      let nextIndex = "records/by-group/b/1"
+      let competingIndex = "records/by-group/c/1"
+      let original = StateValue.document([
+        "group": .string("a"), "label": .string("Café"), "revision": .uint64(1)
+      ])
+      let updated = StateValue.document([
+        "group": .string("b"), "label": .string("Updated"), "revision": .uint64(2)
+      ])
+      var create = StateBatch()
+      create.require(recordKey, equals: nil)
+      create.put(recordKey, value: original)
+      create.put(firstIndex, value: .string(recordKey))
+      try await state.commit(create, requestID: UUID())
+      #expect(
+        try await state.values(for: [recordKey, firstIndex]) == [recordKey: original, firstIndex: .string(recordKey)])
+
+      var edit = StateBatch()
+      // A second client may encode the same text with a decomposed accent.
+      edit.require(
+        recordKey,
+        equals: .document([
+          "revision": .uint64(1), "label": .string("Cafe\u{301}"), "group": .string("a")
+        ]))
+      edit.put(recordKey, value: updated)
+      edit.delete(firstIndex)
+      edit.put(nextIndex, value: .string(recordKey))
+      let editID = UUID()
+      try await state.commit(edit, requestID: editID)
+      try await state.commit(edit, requestID: editID)
+
+      var competing = StateBatch()
+      competing.require(recordKey, equals: original)
+      competing.put(recordKey, value: .document(["group": .string("c"), "revision": .uint64(2)]))
+      competing.delete(firstIndex)
+      competing.put(competingIndex, value: .string(recordKey))
+      await #expect(throws: StateWriteError.conditionFailed) {
+        try await state.commit(competing, requestID: UUID())
+      }
+      #expect(try await state.value(for: recordKey) == updated)
+      #expect(
+        try await state.values(for: [recordKey, firstIndex, nextIndex, competingIndex])
+          == [recordKey: updated, nextIndex: .string(recordKey)])
+      let page = try await state.scan(in: "records/"..<"records0", after: nil, limit: 10)
+      #expect(
+        page.entries == [
+          StateEntry(key: nextIndex, value: .string(recordKey)), StateEntry(key: recordKey, value: updated)
+        ])
+      #expect(page.nextCursor == nil)
+    }
+  }
+
   @Test func largeStateBatchAndConsistentPagesThroughTheClient() async throws {
     try await withNode { _, context in
       let state = try await context.state
       let body = String(repeating: "\u{0000}", count: 65_536)
       var batch = StateBatch()
       batch.require("b", equals: nil)
-      for key in ["a", "b", "c", "d", "e"] { batch.put(key, value: key == "b" ? body : key) }
+      for key in ["a", "b", "c", "d", "e"] { batch.put(key, value: .string(key == "b" ? body : key)) }
       let id = UUID()
       try await state.commit(batch, requestID: id)
       let range = "b"..<"e"
@@ -340,8 +396,8 @@ struct DurableJobRuntimeTests {
         try await state.scan(in: "c"..<"z", after: cursor, limit: 2)
       }
       var edit = StateBatch()
-      edit.require("b", equals: body)
-      edit.put("b", value: "edited")
+      edit.require("b", equals: .string(body))
+      edit.put("b", value: .string("edited"))
       edit.delete("c")
       try await state.commit(edit, requestID: UUID())
       await #expect(throws: StateReadError.snapshotChanged) {
@@ -351,7 +407,7 @@ struct DurableJobRuntimeTests {
 
       for key in ["large/1", "large/2", "large/3"] {
         var write = StateBatch()
-        write.put(key, value: body)
+        write.put(key, value: .string(body))
         try await state.commit(write, requestID: UUID())
       }
       let all = "large/"..<"large0"
@@ -407,14 +463,14 @@ struct DurableJobRuntimeTests {
       let ids = texts.map { _ in JobID<Echo>(UUID()) }
       var batch = StateBatch()
       batch.require("inserted", equals: nil)
-      batch.put("inserted", value: "yes")
+      batch.put("inserted", value: .string("yes"))
       try batch.enqueue(first, input: "retry", options: options)
       try batch.enqueue(exhausted, input: "exhaust", options: options)
       try batch.enqueue(otherVersion, input: "unused", options: options)
       let requestID = UUID()
       try await state.commit(batch, requestID: requestID)
       try await state.commit(batch, requestID: requestID)
-      #expect(try await state.value(for: "inserted") == "yes")
+      #expect(try await state.value(for: "inserted") == .string("yes"))
       for (id, text) in zip(ids, texts) {
         try await submit(id, input: text, options: options, requestID: UUID(), to: state)
       }

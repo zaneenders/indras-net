@@ -51,7 +51,7 @@ struct JobSubmissionReplayTests {
     func batch(value: String) -> StateBatch {
       var batch = jobBatch
       batch.require("ticket", equals: nil)
-      batch.put("ticket", value: value)
+      batch.put("ticket", value: .string(value))
       return batch
     }
   }
@@ -96,13 +96,13 @@ struct JobSubmissionReplayTests {
         let reencoded = try JobSubmission(jobOnlyID, input: decodedInput, options: options)
         #expect(reencoded.input != saved[0].submission.input)
         let changed = SavedRequest(requestID: saved[0].requestID, submission: reencoded)
-        await #expect(throws: RaftServiceError.requestConflict) {
+        await #expect(throws: StateWriteError.requestConflict) {
           try await state.commit(changed.jobBatch, requestID: changed.requestID)
         }
-        await #expect(throws: RaftServiceError.requestConflict) {
+        await #expect(throws: StateWriteError.requestConflict) {
           try await state.commit(saved[1].batch(value: "changed"), requestID: saved[1].requestID)
         }
-        #expect(try await state.value(for: "ticket") == "created")
+        #expect(try await state.value(for: "ticket") == .string("created"))
       }
 
       let storage = try await RaftStorage.open(

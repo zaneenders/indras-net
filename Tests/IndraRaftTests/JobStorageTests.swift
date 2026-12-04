@@ -107,9 +107,7 @@ struct JobStorageTests {
         conditions: batch.conditions,
         writes: [.delete(key: "ticket")], jobs: [other])
       let failedID = UUID()
-      #expect(
-        try await recovered.execute(.commitBatch(failed, requestID: failedID))
-          == .store(.rejected("State condition failed")))
+      #expect(try await recovered.execute(.commitBatch(failed, requestID: failedID)) == .store(.conditionFailed))
       #expect(try await recovered.execute(.get(key: "ticket")) == .value(.string("submitted")))
       #expect(try await recovered.execute(.jobStatus(other.id)) == .job(nil, []))
       let duplicate = StoreBatch(conditions: [], writes: [.delete(key: "ticket")], jobs: [other, job])
@@ -122,9 +120,7 @@ struct JobStorageTests {
         try await recovered.execute(.commitBatch(failed, requestID: requestID))
       }
       _ = try await recovered.execute(.delete(key: "ticket", requestID: UUID()))
-      #expect(
-        try await recovered.execute(.commitBatch(failed, requestID: failedID))
-          == .store(.rejected("State condition failed")))
+      #expect(try await recovered.execute(.commitBatch(failed, requestID: failedID)) == .store(.conditionFailed))
     }
   }
 

@@ -74,13 +74,11 @@ actor StoreClient: DurableJobs, StateClient {
       RaftForward(peer: nil, group: transport.configuredStore, request: request), until: deadline)
   }
 
-  func value(for key: String) async throws -> String? {
+  func value(for key: String) async throws -> StateValue? {
     guard case .value(let value) = try await request(.get(key: key), until: nil) else {
       throw RaftServiceError.invalidState
     }
-    guard let value else { return nil }
-    guard case .string(let text) = value else { throw IndraError("The stored value is a document") }
-    return text
+    return value
   }
 
   func values(for keys: [String]) async throws -> [String: StateValue] {
@@ -99,15 +97,22 @@ actor StoreClient: DurableJobs, StateClient {
 
   func commit(_ batch: StateBatch, requestID: UUID) async throws {
     let wire = StoreBatch(
-      conditions: batch.conditions.map { StoreCondition(key: $0.key, equals: $0.equals.map(RaftValue.string)) },
+      conditions: batch.conditions.map { StoreCondition(key: $0.key, equals: $0.equals) },
       writes: batch.writes.map {
         switch $0 {
-        case .put(let key, let text): .put(key: key, value: .string(text))
+        case .put(let key, let value): .put(key: key, value: value)
         case .delete(let key): .delete(key: key)
         }
       }, jobs: batch.jobs)
-    switch try await request(.commitBatch(wire, requestID: requestID), until: nil) {
+    let reply: RaftReply
+    do {
+      reply = try await request(.commitBatch(wire, requestID: requestID), until: nil)
+    } catch RaftServiceError.requestConflict {
+      throw StateWriteError.requestConflict
+    }
+    switch reply {
     case .store(.accepted): return
+    case .store(.conditionFailed): throw StateWriteError.conditionFailed
     case .store(.rejected(let code)): throw IndraError(code)
     default: throw RaftServiceError.invalidState
     }

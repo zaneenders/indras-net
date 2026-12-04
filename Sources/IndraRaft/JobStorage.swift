@@ -146,9 +146,9 @@ extension RaftStorage {
           else { throw RaftServiceError.invalidState }
           let decoder = JSONDecoder()
           guard try decoder.decode(RaftValue.self, from: lhs) == decoder.decode(RaftValue.self, from: rhs)
-          else { return .rejected("State condition failed") }
+          else { return .conditionFailed }
         }
-      case (nil, .some), (.value, nil): return .rejected("State condition failed")
+      case (nil, .some), (.value, nil): return .conditionFailed
       default: throw RaftServiceError.invalidState
       }
     }

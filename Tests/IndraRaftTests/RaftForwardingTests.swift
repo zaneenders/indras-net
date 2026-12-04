@@ -154,8 +154,8 @@ struct RaftForwardingTests {
       let client = try await beta.context.state
       let body = String(repeating: "n", count: 65_536)
       var batch = StateBatch()
-      batch.put("note/1", value: body)
-      batch.put("note/2", value: body)
+      batch.put("note/1", value: .string(body))
+      batch.put("note/2", value: .string(body))
       let batchID = UUID()
       try await client.commit(batch, requestID: batchID)
       let range = "note/"..<"note0"
@@ -774,7 +774,7 @@ struct RaftForwardingTests {
       try await joiner.waitForRaft(on: original.node)
       let state = try await joiner.context.state
       var batch = StateBatch()
-      batch.put("message", value: "saved")
+      batch.put("message", value: .string("saved"))
       try await state.commit(batch, requestID: UUID())
       #expect(try await original.forward(.get(key: "message"), to: nil) == .value(.string("saved")))
       let independent = try await other.raftStatus().store
@@ -841,7 +841,7 @@ struct RaftForwardingTests {
       defer { await restored.stop() }
       try await restarted.waitForRaft(on: restored.node)
       #expect(try await restarted.forward(request, to: nil) == receipt)
-      #expect(try await state.value(for: "message") == "saved")
+      #expect(try await state.value(for: "message") == .string("saved"))
       #expect(try await other.raftStatus().commitIndex == 0)
     }
   }
@@ -1129,7 +1129,7 @@ extension RaftForwardingTests {
       }
       var batch = StateBatch()
       batch.require("message", equals: nil)
-      batch.put("message", value: "sent")
+      batch.put("message", value: .string("sent"))
       try batch.enqueue(abandoned, input: "recover", options: options)
       try batch.enqueue(delayed, input: "later", options: delayedOptions)
       let requestID = UUID()
@@ -1147,7 +1147,7 @@ extension RaftForwardingTests {
       let offline = try #require(replicas.first { $0.node.id != leader.node.id && $0.node.id != original.node.id })
       let newState = try await leader.context.state
       try await newState.commit(batch, requestID: requestID)
-      #expect(try await newState.value(for: "message") == "sent")
+      #expect(try await newState.value(for: "message") == .string("sent"))
       await offline.stop()
       let newJobs = try await leader.context.jobs
       let invocations = Mutex<[UUID: UInt32]>([:])

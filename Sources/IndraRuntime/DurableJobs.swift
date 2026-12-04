@@ -64,8 +64,13 @@ public protocol DurableJobs: Sendable {
   ) async throws
 }
 
+public enum StateWriteError: Error, Equatable, Sendable {
+  case conditionFailed
+  case requestConflict
+}
+
 public protocol StateClient: Sendable {
-  func value(for key: String) async throws -> String?
+  func value(for key: String) async throws -> StateValue?
   /// Reads up to 100 keys from one committed snapshot. Missing keys are omitted. Oversized replies throw `batchTooLarge`.
   func values(for keys: [String]) async throws -> [String: StateValue]
   /// Reads a half-open key range in ascending order. A later state write invalidates the cursor.
@@ -76,21 +81,21 @@ public protocol StateClient: Sendable {
 
 public struct StateBatch: Sendable {
   package enum Write: Sendable {
-    case put(String, String)
+    case put(String, StateValue)
     case delete(String)
   }
 
-  package private(set) var conditions: [(key: String, equals: String?)] = []
+  package private(set) var conditions: [(key: String, equals: StateValue?)] = []
   package private(set) var writes: [Write] = []
   package private(set) var jobs: [JobSubmission] = []
 
   public init() {}
 
-  public mutating func require(_ key: String, equals value: String?) {
+  public mutating func require(_ key: String, equals value: StateValue?) {
     conditions.append((key, value))
   }
 
-  public mutating func put(_ key: String, value: String) {
+  public mutating func put(_ key: String, value: StateValue) {
     writes.append(.put(key, value))
   }
 

@@ -376,7 +376,7 @@ actor RaftHost {
       switch outcome {
       case .accepted: "accepted"
       case .claimed: "claimed"
-      case .rejected: "rejected"
+      case .conditionFailed, .rejected: "rejected"
       case .stale: "stale"
       case .membershipTimedOut, nil: nil
       }

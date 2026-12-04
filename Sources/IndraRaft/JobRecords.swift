@@ -91,6 +91,7 @@ struct ClaimedJob: Codable, Equatable, Sendable {
 enum StoreOutcome: Codable, Equatable, Sendable {
   case accepted
   case claimed(ClaimedJob)
+  case conditionFailed
   case rejected(String)
   case stale
   case membershipTimedOut

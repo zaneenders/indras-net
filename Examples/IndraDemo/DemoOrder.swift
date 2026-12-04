@@ -47,7 +47,7 @@ actor DemoOrders {
         initialRetryDelay: .seconds(1), maximumRetryDelay: .seconds(4)))
     var batch = StateBatch()
     batch.require(order.key, equals: nil)
-    batch.put(order.key, value: "accepted")
+    batch.put(order.key, value: .string("accepted"))
     batch.enqueue(job)
     let submission = Submission(order: order, batch: batch, requestID: UUID())
     orders.append(order)
@@ -110,10 +110,15 @@ actor DemoOrders {
   func show(in context: ServiceContext) async throws -> String {
     guard let submission = lastSubmission else { return "No orders yet." }
     let order = submission.order
-    let value = try await context.state.value(for: order.key)
+    let status: String
+    switch try await context.state.value(for: order.key) {
+    case .string(let value): status = value
+    case nil: status = "absent"
+    case .document: throw IndraError("Expected a string for the order status")
+    }
     let state = try await describe(order, in: context.jobs)
     return """
-      \(order.name)  key=\(order.key)  state=\(value ?? "absent")  request=\(submission.requestID)
+      \(order.name)  key=\(order.key)  state=\(status)  request=\(submission.requestID)
       Job  id=\(order.job.rawValue)  \(state)
       """
   }
