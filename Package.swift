@@ -91,7 +91,7 @@ let package = Package(
     .target(
       name: "IndraRuntime",
       dependencies: [
-        "Networking", "TCPActorSystem",
+        "BTree", "Networking", "TCPActorSystem",
         .product(name: "SWIM", package: "swift-cluster-membership"),
         .product(name: "ClusterMembership", package: "swift-cluster-membership"),
         .product(name: "NIOCore", package: "swift-nio"),

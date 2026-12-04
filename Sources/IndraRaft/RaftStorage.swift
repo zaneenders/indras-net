@@ -46,10 +46,13 @@ enum RaftServiceError: CodableRPCError, CustomStringConvertible, Equatable {
   }
 }
 
-enum RaftMutation: Codable, Sendable {
-  case put(key: String, value: RaftValue)
+typealias RaftMutation = StoreMutation<RaftValue>
+typealias LoggedMutation = StoreMutation<ValueReference>
+
+enum StoreMutation<Value: Codable & Equatable & Sendable>: Codable, Sendable {
+  case put(key: String, value: Value)
   case delete(key: String)
-  case batch(StoreBatch)
+  case batch(MutationBatch<Value>)
   case job(JobMutation)
 
   func encode() throws -> Data {
@@ -98,23 +101,20 @@ struct RaftStorage: Sendable {
   }
 
   enum Record: DiskBTreeValue {
-    static let diskSchemaID = "indras:raft-service:v2"
+    static let diskSchemaID = "indras:raft-service:v3"
 
     case header(Header)
     case log(LogEntry)
     case retiredVoter
     case applied(LogIndex)
-    case value(RaftValue)
+    case value(ValueReference)
+    case body(Data)
+    case bodyUses(count: Int, length: Int)
     case receipt(RaftReceipt)
     case job(JobRow)
 
     var appliedIndex: LogIndex? {
       if case .applied(let index) = self { return index }
-      return nil
-    }
-
-    var storedValue: RaftValue? {
-      if case .value(let value) = self { return value }
       return nil
     }
 
@@ -168,10 +168,13 @@ struct RaftStorage: Sendable {
   func load() async throws -> (state: PersistentState, applied: LogIndex, snapshot: RaftSnapshotFile?) {
     let (state, applied, snapshot) = try await tree.withReadSnapshot { view in
       let applied = try Self.readApplied(try await view.value(for: "meta", sortKey: "applied"))
+      let generation = try Self.readApplied(try await view.value(for: "meta", sortKey: "stateGeneration"))
+      guard generation <= applied else { throw RaftServiceError.invalidState }
       let header: Header
       switch try await view.value(for: "meta", sortKey: "raft") {
       case nil:
-        let first = try await view.scan(partition: "log", after: nil, limit: 1)
+        let first = try await view.scan(
+          partition: "log", range: nil, after: nil, limit: 1, byteLimit: Self.readPageBytes)
         guard applied == 0, first.entries.isEmpty else { throw RaftServiceError.invalidState }
         header = Header(
           node: node, cluster: cluster, storeID: storeID, term: 0, votedFor: nil, commitIndex: 0, lastIndex: 0,
@@ -185,6 +188,8 @@ struct RaftStorage: Sendable {
       }
 
       let base = header.baseIndex
+      guard header.initialMembership.map(ReplicationLimits.supports) != false else { throw RaftServiceError.invalidState }
+      let available = ReplicationLimits.availableEntryBytes(for: [node])
       guard base <= applied, applied <= header.commitIndex, header.commitIndex <= header.lastIndex,
         header.lastIndex < LogIndex.max
       else { throw RaftServiceError.invalidState }
@@ -206,12 +211,14 @@ struct RaftStorage: Sendable {
       // Physical cleanup can be interrupted and resumed across process exits.
       var after = base == 0 ? nil : Self.logKey(base)
       repeat {
-        let page = try await view.scan(partition: "log", after: after, limit: 128)
+        let page = try await view.scan(
+          partition: "log", range: nil, after: after, limit: 128, byteLimit: Self.readPageBytes)
         for record in page.entries {
           let index = base + LogIndex(log.count)
           guard index <= header.lastIndex, record.sortKey == Self.logKey(index),
             case .log(let entry) = record.value
           else { throw RaftServiceError.invalidState }
+          try ReplicationLimits.validateStoredEntry(entry, availableBytes: available)
           log.append(entry)
         }
         after = page.nextAfter
@@ -220,14 +227,15 @@ struct RaftStorage: Sendable {
       let state = PersistentState(
         currentTerm: header.term, votedFor: header.votedFor, log: log, commitIndex: header.commitIndex,
         logBaseIndex: base, snapshot: file?.boundary.consensusSnapshot, initialMembership: header.initialMembership)
-      try state.validate(node: node, previouslyValidatedSnapshot: nil)
+      try state.validate(previouslyValidatedSnapshot: nil)
       var retired = Set(header.initialMembership?.retiredVoters ?? [])
       for entry in log.prefix(Int(applied - base) + 1) {
         if let membership = entry.membership { retired.formUnion(membership.retiredVoters) }
       }
       var cursor: String?
       repeat {
-        let page = try await view.scan(partition: "retiredVoter", after: cursor, limit: 128)
+        let page = try await view.scan(
+          partition: "retiredVoter", range: nil, after: cursor, limit: 128, byteLimit: Self.readPageBytes)
         for row in page.entries {
           guard case .retiredVoter = row.value, retired.remove(row.sortKey) != nil else {
             throw RaftServiceError.invalidState
@@ -243,10 +251,11 @@ struct RaftStorage: Sendable {
   }
 
   func persist(
-    _ state: PersistentState, replacing previous: PersistentState, snapshot: SnapshotUpdate?,
+    _ state: PersistentState, replacing previous: PersistentState, bodies: ValueBodies, snapshot: SnapshotUpdate?,
     beforeCommit: (@Sendable () async throws -> Void)?
   ) async throws {
-    try state.validate(node: node, previouslyValidatedSnapshot: previous.snapshot)
+    try state.validate(previouslyValidatedSnapshot: previous.snapshot)
+    let available = ReplicationLimits.availableEntryBytes(for: [node])
     let base = state.logBaseIndex
     let priorBase = previous.logBaseIndex
     let last = base + LogIndex(state.log.count - 1)
@@ -285,6 +294,7 @@ struct RaftStorage: Sendable {
         throw RaftServiceError.invalidState
       }
       if previous.initialMembership == nil, let initial = state.initialMembership {
+        guard ReplicationLimits.supports(initial) else { throw RaftServiceError.invalidState }
         for peer in initial.retiredVoters {
           try await transaction.updateValue(.retiredVoter, for: "retiredVoter", sortKey: peer)
         }
@@ -299,17 +309,29 @@ struct RaftStorage: Sendable {
           throw RaftServiceError.invalidState
         }
       }
+      var released: [ValueReference] = []
       if last < priorLast {
         for index in (last + 1)...priorLast {
-          try await transaction.removeValue(for: "log", sortKey: Self.logKey(index))
+          if case .log(let old) = try await transaction.removeValue(for: "log", sortKey: Self.logKey(index)) {
+            released.append(contentsOf: try LoggedMutation.references(in: old))
+          }
         }
       }
       for index in (base + 1)..<(last + 1) {
         let entry = state.log[Int(index - base)]
         if index > priorLast || previous.log[Int(index - priorBase)] != entry {
-          try await transaction.updateValue(.log(entry), for: "log", sortKey: Self.logKey(index))
+          try ReplicationLimits.validateStoredEntry(entry, availableBytes: available)
+          for reference in try LoggedMutation.references(in: entry) {
+            try await Self.retain(reference, bodies: bodies, in: &transaction)
+          }
+          if case .log(let old) = try await transaction.updateValue(
+            .log(entry), for: "log", sortKey: Self.logKey(index))
+          {
+            released.append(contentsOf: try LoggedMutation.references(in: old))
+          }
         }
       }
+      for reference in released { try await Self.release(reference, in: &transaction) }
       let header = Header(
         node: node, cluster: cluster, storeID: storeID, term: state.currentTerm, votedFor: state.votedFor,
         commitIndex: state.commitIndex, lastIndex: last, baseIndex: base, initialMembership: state.initialMembership,
@@ -326,9 +348,12 @@ struct RaftStorage: Sendable {
         header.baseIndex > 0
       else { return false }
       let boundary = Self.logKey(header.baseIndex)
-      let page = try await transaction.scan(partition: "log", after: nil, limit: 8)
+      let page = try await transaction.scan(
+        partition: "log", range: nil, after: nil, limit: 8, byteLimit: Self.readPageBytes)
       for entry in page.entries {
         guard entry.sortKey <= boundary else { return false }
+        guard case .log(let old) = entry.value else { throw RaftServiceError.invalidState }
+        for reference in try LoggedMutation.references(in: old) { try await Self.release(reference, in: &transaction) }
         try await transaction.removeValue(for: "log", sortKey: entry.sortKey)
       }
       return page.nextAfter != nil
@@ -338,8 +363,12 @@ struct RaftStorage: Sendable {
   private static func clear(_ partition: String, in transaction: inout Tree.WriteTransaction) async throws {
     var after: String?
     repeat {
-      let page = try await transaction.scan(partition: partition, after: after, limit: 128)
-      for entry in page.entries { try await transaction.removeValue(for: partition, sortKey: entry.sortKey) }
+      let page = try await transaction.scan(
+        partition: partition, range: nil, after: after, limit: 128, byteLimit: Self.readPageBytes)
+      for entry in page.entries {
+        if case .value(let reference) = entry.value { try await release(reference, in: &transaction) }
+        try await transaction.removeValue(for: partition, sortKey: entry.sortKey)
+      }
       after = page.nextAfter
     } while after != nil
   }
@@ -360,7 +389,8 @@ struct RaftStorage: Sendable {
         var count = 0
         let retired = boundary.membership.retiredVoters
         repeat {
-          let page = try await view.scan(partition: "retiredVoter", after: cursor, limit: 128)
+          let page = try await view.scan(
+            partition: "retiredVoter", range: nil, after: cursor, limit: 128, byteLimit: Self.readPageBytes)
           for row in page.entries {
             guard case .retiredVoter = row.value, count < retired.count, retired[count] == row.sortKey else {
               throw RaftServiceError.invalidState
@@ -376,16 +406,18 @@ struct RaftStorage: Sendable {
         var receipts = 0
         var after: String?
         repeat {
-          let page = try await view.scan(partition: "data", after: after, limit: 128)
+          let page = try await view.scan(
+            partition: "data", range: nil, after: after, limit: 128, byteLimit: Self.readPageBytes)
           for record in page.entries {
-            guard let value = record.value.storedValue else { throw RaftServiceError.invalidState }
+            let value = try await Self.readValue(record.value, in: view)
             try await writer.write(RaftSnapshotValue(key: record.sortKey, value: value))
             values += 1
           }
           after = page.nextAfter
         } while after != nil
         repeat {
-          let page = try await view.scan(partition: "request", after: after, limit: 128)
+          let page = try await view.scan(
+            partition: "request", range: nil, after: after, limit: 128, byteLimit: Self.readPageBytes)
           for record in page.entries {
             guard let id = UUID(uuidString: record.sortKey), let receipt = record.value.storedReceipt else {
               throw RaftServiceError.invalidState
@@ -397,7 +429,8 @@ struct RaftStorage: Sendable {
         } while after != nil
         for partition in JobPartition.allCases {
           repeat {
-            let page = try await view.scan(partition: partition.rawValue, after: after, limit: 128)
+            let page = try await view.scan(
+              partition: partition.rawValue, range: nil, after: after, limit: 128, byteLimit: Self.readPageBytes)
             for entry in page.entries {
               guard case .job(let row) = entry.value else { throw RaftServiceError.invalidState }
               try await writer.write(JobSnapshotRow(partition: partition, key: entry.sortKey, row: row))
@@ -405,10 +438,12 @@ struct RaftStorage: Sendable {
             after = page.nextAfter
           } while after != nil
         }
-        let image = try await writer.finish(values: values, receipts: receipts)
+        let generation = try Self.readApplied(try await view.value(for: "meta", sortKey: "stateGeneration"))
+        let image = try await writer.finish(values: values, receipts: receipts, stateGeneration: generation)
         try await sealSnapshotDraft(draft)
         return RaftSnapshotFile(
-          image: image, boundary: boundary, valueCount: values, receiptCount: receipts, entriesOffset: entriesOffset)
+          image: image, boundary: boundary, stateGeneration: generation, valueCount: values, receiptCount: receipts,
+          entriesOffset: entriesOffset)
       } catch {
         await discardSnapshotDraft(draft)
         throw error
@@ -425,13 +460,18 @@ struct RaftStorage: Sendable {
     for peer in snapshot.boundary.membership.retiredVoters {
       try await transaction.updateValue(.retiredVoter, for: "retiredVoter", sortKey: peer)
     }
+    try await transaction.updateValue(.applied(snapshot.stateGeneration), for: "meta", sortKey: "stateGeneration")
     try await Self.clear("data", in: &transaction)
     try await Self.clear("request", in: &transaction)
     for partition in JobPartition.allCases { try await Self.clear(partition.rawValue, in: &transaction) }
     for _ in 0..<snapshot.valueCount {
       let record = try await reader.read(RaftSnapshotValue.self)
-      try Self.validateSnapshotRecord(.value(record.value), partition: "data", key: record.key)
-      guard try await transaction.updateValue(.value(record.value), for: "data", sortKey: record.key) == nil else {
+      let bytes = try ValueReference.encode(record.value)
+      let reference = ValueReference(bytes: bytes)
+      try Self.validateSnapshotRecord(.value(reference), partition: "data", key: record.key)
+      guard reference.length <= ReplicationLimits.maximumPayloadBytes,
+        try await Self.setValue(reference, for: record.key, bodies: [reference: bytes], in: &transaction) == false
+      else {
         throw RaftServiceError.invalidState
       }
     }
@@ -439,6 +479,7 @@ struct RaftStorage: Sendable {
       let record = try await reader.read(RaftSnapshotFile.Receipt.self)
       let receipt = record.result
       let key = record.id.uuidString
+      try Self.validateSnapshotRecord(.receipt(receipt), partition: "request", key: key)
       guard receipt.index > 0, receipt.index <= snapshot.boundary.index, receipt.digest.count == 32,
         try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: key) == nil
       else { throw RaftServiceError.invalidState }
@@ -455,7 +496,11 @@ struct RaftStorage: Sendable {
 
   private static func validateSnapshotRecord(_ record: Record, partition: String, key: String) throws {
     do {
-      try Tree.validateRecord(record, for: partition, sortKey: key)
+      if case .value = record {
+        try Tree.validateRecord(record, for: partition, sortKey: key)
+      } else {
+        try Tree.validateInlineRecord(record, for: partition, sortKey: key)
+      }
     } catch {
       throw RaftServiceError.invalidState
     }
@@ -549,21 +594,22 @@ struct RaftStorage: Sendable {
     directory.appending(RaftSnapshotFile.namePrefix + id.uuidString)
   }
 
-  static func validate(_ mutation: RaftMutation, entry: LogEntry, at index: LogIndex) throws {
+  static func validate(_ mutation: LoggedMutation, entry: LogEntry, at index: LogIndex) throws {
     switch mutation {
     case .put(let key, let value):
       try Tree.validateRecord(.value(value), for: "data", sortKey: key)
     case .delete(let key):
-      try Tree.validateRecord(.value(.string("")), for: "data", sortKey: key)
+      try Tree.validateRecord(.retiredVoter, for: "data", sortKey: key)
     case .batch(let batch):
       for submission in batch.jobs { try validateSubmission(submission) }
       for condition in batch.conditions {
-        try Tree.validateRecord(.value(condition.equals ?? .string("")), for: "data", sortKey: condition.key)
+        try Tree.validateRecord(
+          condition.equals.map(Record.value) ?? .retiredVoter, for: "data", sortKey: condition.key)
       }
       for write in batch.writes {
         switch write {
         case .put(let key, let value): try Tree.validateRecord(.value(value), for: "data", sortKey: key)
-        case .delete(let key): try Tree.validateRecord(.value(.string("")), for: "data", sortKey: key)
+        case .delete(let key): try Tree.validateRecord(.retiredVoter, for: "data", sortKey: key)
         }
       }
     case .job(.enqueue(let job)): try validateSubmission(job)
@@ -616,19 +662,26 @@ struct RaftStorage: Sendable {
           receipt = prior
         } else {
           guard index > applied else { throw RaftServiceError.invalidState }
-          let mutation = try JSONDecoder().decode(RaftMutation.self, from: entry.command)
+          let mutation = try JSONDecoder().decode(LoggedMutation.self, from: entry.command)
           var removed: Bool?
           var outcome: StoreOutcome?
+          let stateChanged: Bool
           switch mutation {
           case .put(let key, let value):
-            try await transaction.updateValue(.value(value), for: "data", sortKey: key)
-            removed = nil
+            try await Self.setValue(value, for: key, bodies: [:], in: &transaction)
+            stateChanged = true
           case .delete(let key):
-            removed = try await transaction.removeValue(for: "data", sortKey: key) != nil
+            removed = try await Self.setValue(nil, for: key, bodies: [:], in: &transaction)
+            stateChanged = removed == true
           case .batch(let batch):
             outcome = try await Self.apply(batch, in: &transaction)
+            stateChanged = outcome == .accepted && !batch.writes.isEmpty
           case .job(let mutation):
             outcome = try await Self.apply(mutation, in: &transaction)
+            stateChanged = false
+          }
+          if stateChanged {
+            try await transaction.updateValue(.applied(index), for: "meta", sortKey: "stateGeneration")
           }
           let result = RaftReceipt(
             digest: Data(SHA256.hash(data: entry.command)), index: index, removed: removed, outcome: outcome)
@@ -650,9 +703,10 @@ struct RaftStorage: Sendable {
   }
 
   func value(for key: String) async throws -> RaftValue? {
-    guard let record = try await tree.value(for: "data", sortKey: key) else { return nil }
-    guard let value = record.storedValue else { throw RaftServiceError.invalidState }
-    return value
+    try await tree.withReadSnapshot { view in
+      guard let record = try await view.value(for: "data", sortKey: key) else { return nil }
+      return try await Self.readValue(record, in: view)
+    }
   }
 
   func receipt(for id: UUID) async throws -> RaftReceipt? {
@@ -661,7 +715,7 @@ struct RaftStorage: Sendable {
     return receipt
   }
 
-  private static func readApplied(_ record: Record?) throws -> LogIndex {
+  static func readApplied(_ record: Record?) throws -> LogIndex {
     guard let record else { return 0 }
     guard let index = record.appliedIndex, index < LogIndex.max else { throw RaftServiceError.invalidState }
     return index

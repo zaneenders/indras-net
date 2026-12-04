@@ -64,21 +64,22 @@ extension RaftStorage {
   // Check derived records before accepting the command. A later claim must fit even if its input
   // approaches the B-tree's single-record limit.
   static func validateSubmission(_ job: JobSubmission) throws {
-    try Tree.validateRecord(.job(.submission(job)), for: JobPartition.submission.rawValue, sortKey: job.id.uuidString)
-    try Tree.validateRecord(
+    try Tree.validateInlineRecord(
+      .job(.submission(job)), for: JobPartition.submission.rawValue, sortKey: job.id.uuidString)
+    try Tree.validateInlineRecord(
       .job(.ready(id: job.id, eligibleAt: .max)), for: JobPartition.jobReady.rawValue,
       sortKey: readyKey(job, date: .max))
     let claim = ClaimedJob(
       jobID: job.id, input: job.input, attempt: .max, token: .max, expiresAt: .max, attemptDeadline: .max)
     let receipt = RaftReceipt(
       digest: Data(repeating: 0, count: 32), index: .max, removed: nil, outcome: .claimed(claim))
-    try Tree.validateRecord(.receipt(receipt), for: "request", sortKey: job.id.uuidString)
+    try Tree.validateInlineRecord(.receipt(receipt), for: "request", sortKey: job.id.uuidString)
   }
 
   static func validateFinish(_ id: UUID, outcome: AttemptOutcome) throws {
     let attempt = JobAttempt(
       jobID: id, number: .max, workerID: id, startedAt: .max, finishedAt: .max, outcome: outcome)
-    try Tree.validateRecord(
+    try Tree.validateInlineRecord(
       .job(.attempt(attempt)), for: JobPartition.jobAttempt.rawValue, sortKey: id.uuidString + numberKey(.max))
   }
 
@@ -130,10 +131,26 @@ extension RaftStorage {
     try await write(.state(attempts: attempts, state: .queued(eligibleAt: date)), .jobState, key: key, in: &transaction)
   }
 
-  static func apply(_ batch: StoreBatch, in transaction: inout Tree.WriteTransaction) async throws -> StoreOutcome {
+  static func apply(_ batch: MutationBatch<ValueReference>, in transaction: inout Tree.WriteTransaction) async throws
+    -> StoreOutcome
+  {
     for condition in batch.conditions {
       let current = try await transaction.value(for: "data", sortKey: condition.key)
-      guard current?.storedValue == condition.equals else { return .rejected("State condition failed") }
+      switch (current, condition.equals) {
+      case (nil, nil): break
+      case (.value(let actual), let expected?):
+        if actual != expected {
+          // StateValue equality includes canonically equivalent Unicode strings.
+          guard case .body(let lhs) = try await transaction.value(for: "body", sortKey: actual.key),
+            case .body(let rhs) = try await transaction.value(for: "body", sortKey: expected.key)
+          else { throw RaftServiceError.invalidState }
+          let decoder = JSONDecoder()
+          guard try decoder.decode(RaftValue.self, from: lhs) == decoder.decode(RaftValue.self, from: rhs)
+          else { return .rejected("State condition failed") }
+        }
+      case (nil, .some), (.value, nil): return .rejected("State condition failed")
+      default: throw RaftServiceError.invalidState
+      }
     }
     var queueCounts: [String: Int] = [:]
     var ids = Set<UUID>()
@@ -154,8 +171,8 @@ extension RaftStorage {
 
     for write in batch.writes {
       switch write {
-      case .put(let key, let value): try await transaction.updateValue(.value(value), for: "data", sortKey: key)
-      case .delete(let key): try await transaction.removeValue(for: "data", sortKey: key)
+      case .put(let key, let value): try await setValue(value, for: key, bodies: [:], in: &transaction)
+      case .delete(let key): try await setValue(nil, for: key, bodies: [:], in: &transaction)
       }
     }
     for job in batch.jobs {
@@ -174,7 +191,7 @@ extension RaftStorage {
     let id: UUID
     switch mutation {
     case .enqueue(let job):
-      return try await apply(StoreBatch(conditions: [], writes: [], jobs: [job]), in: &transaction)
+      return try await apply(MutationBatch(conditions: [], writes: [], jobs: [job]), in: &transaction)
     case .claim(let jobID, _, _, _, _, _),
       .renew(let jobID, _, _), .finish(let jobID, _, _, _), .expire(let jobID, _, _, _):
       id = jobID
@@ -307,8 +324,8 @@ extension RaftStorage {
     let prefix = Self.component(queue)
     return try await tree.withReadSnapshot { view in
       let page = try await view.scan(
-        partition: JobPartition.queueJob.rawValue,
-        after: prefix + (after?.uuidString ?? ""), limit: limit)
+        partition: JobPartition.queueJob.rawValue, range: nil,
+        after: prefix + (after?.uuidString ?? ""), limit: limit, byteLimit: .max)
       var jobs: [StoredJob] = []
       for entry in page.entries {
         guard entry.sortKey.hasPrefix(prefix) else { break }
@@ -324,7 +341,8 @@ extension RaftStorage {
     let prefix = id.uuidString
     return try await tree.withReadSnapshot { view in
       let page = try await view.scan(
-        partition: JobPartition.jobAttempt.rawValue, after: prefix, limit: Int(Self.retainedAttempts))
+        partition: JobPartition.jobAttempt.rawValue, range: nil, after: prefix, limit: Int(Self.retainedAttempts),
+        byteLimit: .max)
       var attempts: [JobAttempt] = []
       for entry in page.entries {
         guard entry.sortKey.hasPrefix(prefix) else { break }
@@ -338,7 +356,8 @@ extension RaftStorage {
   func nextReady(queue: String, name: String, version: UInt32) async throws -> StoredJob? {
     let prefix = Self.capability(queue: queue, name: name, version: version)
     return try await tree.withReadSnapshot { view in
-      let page = try await view.scan(partition: JobPartition.jobReady.rawValue, after: prefix, limit: 1)
+      let page = try await view.scan(
+        partition: JobPartition.jobReady.rawValue, range: nil, after: prefix, limit: 1, byteLimit: .max)
       guard let entry = page.entries.first, entry.sortKey.hasPrefix(prefix) else { return nil }
       guard case .job(.ready(let id, let date)) = entry.value, let job = try await Self.job(id, in: view),
         job.submission.queue == queue, job.submission.name == name, job.submission.version == version,
@@ -351,7 +370,8 @@ extension RaftStorage {
   func nextReadyDeadline(after time: UnixMilliseconds) async throws -> UnixMilliseconds? {
     try await tree.withReadSnapshot { view in
       let page = try await view.scan(
-        partition: JobPartition.jobWake.rawValue, after: Self.timeKey(time) + "~", limit: 1)
+        partition: JobPartition.jobWake.rawValue, range: nil, after: Self.timeKey(time) + "~", limit: 1, byteLimit: .max
+      )
       guard let entry = page.entries.first else { return nil }
       guard case .job(.ready(_, let date)) = entry.value else { throw RaftServiceError.invalidState }
       return date
@@ -360,7 +380,8 @@ extension RaftStorage {
 
   func expiringLeases(through time: UnixMilliseconds, limit: Int) async throws -> [JobExpiry] {
     try await tree.withReadSnapshot { view in
-      let page = try await view.scan(partition: JobPartition.jobLease.rawValue, after: nil, limit: limit)
+      let page = try await view.scan(
+        partition: JobPartition.jobLease.rawValue, range: nil, after: nil, limit: limit, byteLimit: .max)
       var leases: [JobExpiry] = []
       for entry in page.entries {
         guard case .job(.expiry(let expiry)) = entry.value else { throw RaftServiceError.invalidState }

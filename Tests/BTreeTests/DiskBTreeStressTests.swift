@@ -141,7 +141,7 @@ struct DiskBTreeStressTests {
 
       let reopened = try await IntegerStore.open(in: path)
       try await reopened.withReadSnapshot { snapshot in
-        let page = try await snapshot.scan(partition: 0, after: nil, limit: keys.count)
+        let page = try await snapshot.scan(partition: 0, range: nil, after: nil, limit: keys.count, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == keys)
         #expect(page.entries.map(\.value) == keys)
         #expect(page.nextAfter == nil)
@@ -191,7 +191,8 @@ struct DiskBTreeStressTests {
         var cursor: Int?
         for offset in stride(from: 0, to: max(1, expected.count), by: limit) {
           let window = expected.dropFirst(offset).prefix(limit)
-          let page = try await snapshot.scan(partition: partition, after: cursor, limit: limit)
+          let page = try await snapshot.scan(
+            partition: partition, range: nil, after: cursor, limit: limit, byteLimit: .max)
           try #require(page.entries.map(\.sortKey) == window.map(\.key))
           try #require(page.entries.map(\.value) == window.map(\.value))
           let next = offset + limit < expected.count ? window.last?.key : nil

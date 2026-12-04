@@ -31,6 +31,7 @@ struct RaftSimulation {
   private var random: DeliveryRandomNumberGenerator
   var partition: Set<PeerId> = []
   var blockedLinks: [PeerId: Set<PeerId>] = [:]
+  var appendBatchSize: Int?
 
   static func empty(voters: [PeerId], seed: UInt64) throws -> Self {
     let state = PersistentState(
@@ -45,7 +46,7 @@ struct RaftSimulation {
     random = DeliveryRandomNumberGenerator(state: seed)
     for peer in peers {
       let state = try #require(states[peer])
-      try state.validate(node: peer, previouslyValidatedSnapshot: nil)
+      try state.validate(previouslyValidatedSnapshot: nil)
       try #require(state.logBaseIndex == 0)
       try checkLogMatching(state, on: peer)
       durable[peer] = state
@@ -159,7 +160,8 @@ struct RaftSimulation {
         case .scheduleNext: break
         }
       }
-    case .append(let request):
+    case .append(let offered):
+      let request = appendBatchSize.map(offered.prefix) ?? offered
       try step(target) {
         $0.receiveAppendEntries(source, request)
       } handle: { cluster, action in
@@ -225,7 +227,7 @@ struct RaftSimulation {
   private mutating func persist(_ peer: PeerId) throws {
     let previous = try #require(durable[peer])
     let state = try #require(nodes[peer]?.persistentState)
-    try state.validate(node: peer, previouslyValidatedSnapshot: nil)
+    try state.validate(previouslyValidatedSnapshot: nil)
     try #require(state.currentTerm >= previous.currentTerm)
     try #require(state.commitIndex >= previous.commitIndex)
     let committedCount = Int(previous.commitIndex) + 1

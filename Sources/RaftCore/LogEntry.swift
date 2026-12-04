@@ -35,8 +35,4 @@ package struct LogEntry: Codable, Equatable, Sendable {
     isNoOp = try container.decodeIfPresent(Bool.self, forKey: .isNoOp) ?? false
     membership = try container.decodeIfPresent(ClusterMembership.self, forKey: .membership)
   }
-
-  package var encodedLength: Int {
-    14 + command.count + (request.map { 12 + $0.client.utf8.count } ?? 0) + (membership?.encodedLength ?? 0)
-  }
 }

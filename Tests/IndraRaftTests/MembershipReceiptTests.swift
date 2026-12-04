@@ -8,6 +8,24 @@ import _NIOFileSystem
 @testable import IndraRuntime
 
 struct MembershipReceiptTests {
+  @Test(arguments: [0, 31, 32, 33])
+  func indraChecksMembershipDigestLengthBeforeReplication(_ length: Int) throws {
+    let intent = MembershipIntent(
+      id: UUID(), digest: Data(repeating: 1, count: length), oldVoters: ["a"], targetVoters: ["a", "b"],
+      catchUpDeadline: 100)
+    let membership = ClusterMembership(
+      voters: ["a"], oldVoters: nil, readers: ["b"], retiredVoters: [], operation: .catchingUp(intent))
+    try membership.validate()
+    let request = AppendEntries.Args(
+      term: 1, leaderId: "a", prevLogIndex: 0, prevLogTerm: 0, entries: [LogEntry(term: 1, membership: membership)],
+      leaderCommit: 0, rpcId: 1, traceHeaders: [:])
+    if length == 32 {
+      #expect(try BodyReplication(request).request.arguments == request)
+    } else {
+      #expect(throws: RaftServiceError.invalidState) { try BodyReplication(request) }
+    }
+  }
+
   @Test func membershipReceiptPollingCancelsWhileCompactionIsPaused() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
@@ -135,7 +153,7 @@ struct MembershipReceiptTests {
         rotating = next
         if rotation.isMultiple(of: 10) {
           let state = leader.persistentState
-          try await storage.persist(state, replacing: previous, snapshot: nil, beforeCommit: nil)
+          try await storage.persist(state, replacing: previous, bodies: [:], snapshot: nil, beforeCommit: nil)
           for index in (previous.commitIndex + 1)...state.commitIndex {
             let entry = try #require(leader.entry(at: index))
             #expect((entry.membership?.retiredVoters.count ?? 0) <= 1)
@@ -146,7 +164,7 @@ struct MembershipReceiptTests {
           leader.recordSnapshot(image.boundary.consensusSnapshot)
           leader.compactLog()
           previous = leader.persistentState
-          try await storage.persist(previous, replacing: state, snapshot: .compact(image), beforeCommit: nil)
+          try await storage.persist(previous, replacing: state, bodies: [:], snapshot: .compact(image), beforeCommit: nil)
         }
       }
       try await storage.close()
@@ -183,7 +201,7 @@ struct MembershipReceiptTests {
         logBaseIndex: 0, snapshot: nil, initialMembership: initial)
       let storage = try await RaftStorage.open(in: path, node: node, cluster: "test", storeID: store)
       let empty = try await storage.load().state
-      try await storage.persist(state, replacing: empty, snapshot: nil, beforeCommit: nil)
+      try await storage.persist(state, replacing: empty, bodies: [:], snapshot: nil, beforeCommit: nil)
       await #expect(throws: CancellationError.self) {
         try await storage.apply(entry, at: 1, beforeCommit: { throw CancellationError() })
       }
@@ -195,7 +213,7 @@ struct MembershipReceiptTests {
       let compacted = PersistentState(
         currentTerm: 1, votedFor: node, log: [entry], commitIndex: 1, logBaseIndex: 1,
         snapshot: image.boundary.consensusSnapshot, initialMembership: initial)
-      try await storage.persist(compacted, replacing: state, snapshot: .compact(image), beforeCommit: nil)
+      try await storage.persist(compacted, replacing: state, bodies: [:], snapshot: .compact(image), beforeCommit: nil)
       try await storage.close()
 
       let host = try await RaftHost.open(

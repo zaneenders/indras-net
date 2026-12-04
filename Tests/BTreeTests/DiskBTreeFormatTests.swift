@@ -27,10 +27,10 @@ struct DiskBTreeFormatTests {
 
       let database = try await Store.open(in: path)
       try await database.withWriteTransaction { store in
-        let first = try await store.scan(partition: "p", after: nil, limit: 1)
+        let first = try await store.scan(partition: "p", range: nil, after: nil, limit: 1, byteLimit: .max)
         #expect(first.entries.map(\.value) == ["committed"])
         #expect(first.nextAfter == 1)
-        let second = try await store.scan(partition: "p", after: first.nextAfter, limit: 1)
+        let second = try await store.scan(partition: "p", range: nil, after: first.nextAfter, limit: 1, byteLimit: .max)
         #expect(second.entries.map(\.value) == ["neighbor"])
         #expect(second.nextAfter == nil)
       }
@@ -54,7 +54,7 @@ struct DiskBTreeFormatTests {
 
       let database = try await Store.open(in: path)
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: 1)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: 1, byteLimit: .max)
         #expect(page.entries.isEmpty)
         let previous = try await store.updateValue("committed", for: "p", sortKey: 2)
         #expect(previous == nil)
@@ -265,7 +265,7 @@ struct DiskBTreeFormatTests {
       try await DiskBTreeFixture.writeStore(pages: [page], root: 0, schema: Store.persistedSchema, in: directory)
       let database = try await Store.open(in: path)
       let result = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "\u{e9}", after: nil, limit: 1)
+        try await snapshot.scan(partition: "\u{e9}", range: nil, after: nil, limit: 1, byteLimit: .max)
       }
       let entry = try #require(result.entries.first)
       #expect(entry.value.utf8.elementsEqual(expectedBytes))
@@ -289,7 +289,7 @@ struct DiskBTreeFormatTests {
       let database = try await Store.open(in: path)
       await #expect {
         _ = try await database.withReadSnapshot { snapshot in
-          try await snapshot.scan(partition: "p", after: nil, limit: 1)
+          try await snapshot.scan(partition: "p", range: nil, after: nil, limit: 1, byteLimit: .max)
         }
       } throws: {
         DiskBTreeFixture.corruption(in: $0) == .invalidPage(pageID: 0)

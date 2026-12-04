@@ -44,31 +44,49 @@ struct DiskTreeReader<Partition: DiskBTreeKey, SortKey: DiskBTreeKey, Value: Dis
   func value(for partition: Partition, sortKey: SortKey) async throws(DiskBTreeError) -> Value? {
     let key = Key(partition: partition, sortKey: sortKey)
     let (leaf, path) = try await lookupLeaf(for: key)
-    return try leaf.value(for: key).map { record throws(DiskBTreeError) in try decode(record, path: path) }
+    guard let record = leaf.value(for: key) else { return nil }
+    return try await decode(record, path: path).value
   }
 
-  func decode(_ record: DiskRecord, path: [Ancestor]) throws(DiskBTreeError) -> Value {
+  func decode(_ record: DiskRecord, path: [Ancestor]) async throws(DiskBTreeError) -> (value: Value, pages: [Int64]) {
     guard let id = path.last?.child.id ?? view.rootPageID else { throw .corruptStore(cause: .invalidManifest) }
-    return try record.decoded(as: Value.self, at: id)
+    switch record.payload {
+    case .inline(let bytes):
+      return try (DiskRecord.decoded(bytes, as: Value.self, at: id), [])
+    case .overflow(let first, let count):
+      let chain = try await DiskOverflow.load(first: first, count: count, from: view)
+      return try (DiskRecord.decoded(chain.bytes, as: Value.self, at: id), chain.pages)
+    }
   }
 
-  func scan(partition: Partition, after: SortKey?, limit: Int) async throws(DiskBTreeError) -> ScanPage {
+  func scan(partition: Partition, range: Range<SortKey>?, after: SortKey?, limit: Int, byteLimit: Int)
+    async throws(DiskBTreeError) -> ScanPage
+  {
     guard limit > 0 else { throw .invalidScanLimit(limit) }
+    guard byteLimit > 0 else { throw .invalidScanLimit(byteLimit) }
     guard let rootPageID = view.rootPageID else { return ScanPage(entries: [], nextAfter: nil) }
     let startKey = after.map { Key(partition: partition, sortKey: $0) }
+    let lowerBound = range.map { Key(partition: partition, sortKey: $0.lowerBound) }
     let isAtOrAfterStart: (Key) -> Bool = { key in
-      if let startKey { return key > startKey }
+      if let startKey, key <= startKey { return false }
+      if let lowerBound { return key >= lowerBound }
       return key.partition >= partition
     }
     var path: [Ancestor] = []
     var leaf = try await descend(from: .root(rootPageID), where: isAtOrAfterStart, onto: &path)
     var start = leaf.partitioningIndex(where: isAtOrAfterStart)
     var entries: [ScanPage.Entry] = []
+    var bytes = 0
     while true {
       for entry in leaf.entries[start...] {
-        guard entry.key.partition == partition else { return ScanPage(entries: entries, nextAfter: nil) }
-        if entries.count == limit { return ScanPage(entries: entries, nextAfter: entries.last?.sortKey) }
-        entries.append(.init(sortKey: entry.key.sortKey, value: try decode(entry.value, path: path)))
+        guard entry.key.partition == partition, range?.contains(entry.key.sortKey) ?? true
+        else { return ScanPage(entries: entries, nextAfter: nil) }
+        let size = entry.value.encodedValueSize + entry.value.key.count
+        if entries.count == limit || (!entries.isEmpty && size > byteLimit - bytes) {
+          return ScanPage(entries: entries, nextAfter: entries.last?.sortKey)
+        }
+        bytes += size
+        entries.append(.init(sortKey: entry.key.sortKey, value: try await decode(entry.value, path: path).value))
       }
       guard let next = try await nextLeaf(in: partition, onto: &path) else {
         return ScanPage(entries: entries, nextAfter: nil)

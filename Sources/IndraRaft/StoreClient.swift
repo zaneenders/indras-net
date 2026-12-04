@@ -79,6 +79,20 @@ actor StoreClient: DurableJobs, StateClient {
     return text
   }
 
+  func values(for keys: [String]) async throws -> [String: StateValue] {
+    guard case .values(let values) = try await request(.values(keys), until: nil) else {
+      throw RaftServiceError.invalidState
+    }
+    return values
+  }
+
+  func scan(in range: Range<String>, after cursor: StateCursor?, limit: Int) async throws -> StatePage {
+    guard case .page(let page) = try await request(.scan(range, after: cursor, limit: limit), until: nil) else {
+      throw RaftServiceError.invalidState
+    }
+    return page
+  }
+
   func commit(_ batch: StateBatch, requestID: UUID) async throws {
     let wire = StoreBatch(
       conditions: batch.conditions.map { StoreCondition(key: $0.key, equals: $0.equals.map(RaftValue.string)) },

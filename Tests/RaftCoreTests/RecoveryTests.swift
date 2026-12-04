@@ -65,19 +65,19 @@ struct RecoveryTests {
     let persisted = PersistentState(
       currentTerm: 1, votedFor: "a", log: log, commitIndex: 1, logBaseIndex: 0, snapshot: nil,
       initialMembership: initial)
-    try persisted.validate(node: "a", previouslyValidatedSnapshot: nil)
+    try persisted.validate(previouslyValidatedSnapshot: nil)
 
     let prematureFinal = PersistentState(
       currentTerm: 1, votedFor: "a", log: log, commitIndex: 0, logBaseIndex: 0, snapshot: nil,
       initialMembership: initial)
     #expect(throws: StateValidationError.invalidState) {
-      try prematureFinal.validate(node: "a", previouslyValidatedSnapshot: nil)
+      try prematureFinal.validate(previouslyValidatedSnapshot: nil)
     }
     let skippedJoint = PersistentState(
       currentTerm: 1, votedFor: "a", log: .sentinel + [finalEntry], commitIndex: 1, logBaseIndex: 0, snapshot: nil,
       initialMembership: initial)
     #expect(throws: StateValidationError.invalidState) {
-      try skippedJoint.validate(node: "a", previouslyValidatedSnapshot: nil)
+      try skippedJoint.validate(previouslyValidatedSnapshot: nil)
     }
   }
 
@@ -99,7 +99,7 @@ struct RecoveryTests {
         initialMembership: membership)
       try snapshot.validate()
       #expect(throws: StateValidationError.invalidState) {
-        try state.validate(node: "a", previouslyValidatedSnapshot: nil)
+        try state.validate(previouslyValidatedSnapshot: nil)
       }
     }
   }
@@ -120,7 +120,7 @@ struct RecoveryTests {
         lastIncludedIndex: 2, lastIncludedTerm: 1, applicationState: Data(), requests: [], membership: final))
     voter.compactLog()
     let saved = try JSONDecoder().decode(PersistentState.self, from: JSONEncoder().encode(voter.persistentState))
-    try saved.validate(node: "a", previouslyValidatedSnapshot: nil)
+    try saved.validate(previouslyValidatedSnapshot: nil)
     var restored = RaftFixture.restore(id: "a", state: saved, lastApplied: saved.commitIndex)
     #expect(restored.committedMembership.retiredVoters == ["c"])
 

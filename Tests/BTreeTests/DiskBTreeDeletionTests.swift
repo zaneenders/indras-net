@@ -64,7 +64,7 @@ struct DiskBTreeDeletionTests {
           #expect(missing == nil)
         }
         try await database.withWriteTransaction { store in
-          let page = try await store.scan(partition: partition, after: nil, limit: .max)
+          let page = try await store.scan(partition: partition, range: nil, after: nil, limit: .max, byteLimit: .max)
           #expect(page.entries.map(\.sortKey) == expected)
           #expect(page.entries.map(\.value) == expected.map { payload + String($0) })
           #expect(page.nextAfter == nil)
@@ -232,7 +232,7 @@ struct DiskBTreeDeletionTests {
       #expect(recoveredRoot == originalRoot)
 
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: .max)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == [10, 20])
         let removed = try await store.removeValue(for: "p", sortKey: 10)
         #expect(removed == "first")

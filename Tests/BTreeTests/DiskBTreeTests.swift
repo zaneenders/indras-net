@@ -16,13 +16,13 @@ struct DiskBTreeTests {
       let database = try await Store.create(in: path)
       try await database.withReadSnapshot { snapshot in
         _ = await #expect(throws: DiskBTreeError.invalidScanLimit(limit)) {
-          _ = try await snapshot.scan(partition: "p", after: nil, limit: limit)
+          _ = try await snapshot.scan(partition: "p", range: nil, after: nil, limit: limit, byteLimit: .max)
         }
       }
       try await database.withWriteTransaction { transaction in
         try await transaction.updateValue("first", for: "p", sortKey: 1)
         _ = await #expect(throws: DiskBTreeError.invalidScanLimit(limit)) {
-          _ = try await transaction.scan(partition: "p", after: nil, limit: limit)
+          _ = try await transaction.scan(partition: "p", range: nil, after: nil, limit: limit, byteLimit: .max)
         }
       }
     }
@@ -51,7 +51,7 @@ struct DiskBTreeTests {
       }
 
       try await reopened.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: 2)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: 2, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == [1])
         #expect(page.entries.map(\.value) == ["replacement"])
         #expect(page.nextAfter == nil)
@@ -92,12 +92,12 @@ struct DiskBTreeTests {
     }
   }
 
-  @Test func fillsAPageWithTwoMaximumRecordsAndRejectsOneMoreBytePerRecord() async throws {
+  @Test func fillsAPageWithTwoMaximumInlineRecords() async throws {
     let encoder = CBOREncoder()
     let keyBytes = try encoder.encode(DiskKey(partition: "p", sortKey: 1)).count
     let sample = String(repeating: "x", count: 1_900)
     let overhead = try encoder.encode(sample).count - sample.utf8.count
-    let maximumValue = String(repeating: "x", count: DiskPageFormat.recordLimit - 4 - keyBytes - overhead)
+    let maximumValue = String(repeating: "x", count: DiskPageFormat.inlineLimit - 4 - keyBytes - overhead)
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { directory, path in
@@ -105,18 +105,12 @@ struct DiskBTreeTests {
       try await database.withWriteTransaction { store in
         try await store.updateValue(maximumValue, for: "p", sortKey: 1)
         try await store.updateValue(maximumValue, for: "p", sortKey: 2)
-        await #expect {
-          try await store.updateValue(maximumValue + "x", for: "p", sortKey: 1)
-        } throws: {
-          guard case DiskBTreeError.recordTooLarge(let count, let limit) = $0 else { return false }
-          return limit == DiskPageFormat.recordLimit && count == limit + 1
-        }
         let value = try await store.value(for: "p", sortKey: 1)
         #expect(value == maximumValue)
       }
 
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: 2)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: 2, byteLimit: .max)
         #expect(page.entries.map(\.value) == [maximumValue, maximumValue])
         #expect(page.nextAfter == nil)
       }
@@ -126,6 +120,38 @@ struct DiskBTreeTests {
         try await file.info().size
       }
       #expect(fileSize == 2 * 4_096)
+    }
+  }
+
+  @Test func overflowValuesPublishAtomicallyAndCanBeReplacedOrRemoved() async throws {
+    let first = String(repeating: "é文", count: 16_384)
+    let second = String(repeating: "next", count: 32_768)
+    let oversized = String(repeating: "x", count: DiskPageFormat.recordLimit)
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let tree = try await Store.create(in: path)
+      try await tree.withWriteTransaction { txn in
+        _ = try await txn.updateValue(first, for: "p", sortKey: 1)
+      }
+      try await tree.withReadSnapshot { pinned in
+        await #expect(throws: DiskBTreeError.cancelled) {
+          try await tree.withWriteTransaction { txn in
+            try await txn.updateValue(second, for: "p", sortKey: 1)
+            throw DiskBTreeError.cancelled
+          }
+        }
+        #expect(try await tree.value(for: "p", sortKey: 1) == first)
+        try await tree.withWriteTransaction { txn in
+          #expect(try await txn.updateValue(second, for: "p", sortKey: 1) == first)
+          await #expect(throws: DiskBTreeError.self) { try await txn.updateValue(oversized, for: "p", sortKey: 1) }
+          #expect(try await txn.removeValue(for: "p", sortKey: 1) == second)
+          try await txn.updateValue("end", for: "p", sortKey: 1)
+        }
+        #expect(try await pinned.value(for: "p", sortKey: 1) == first)
+      }
+      let reopened = try await Store.open(in: path)
+      #expect(try await reopened.value(for: "p", sortKey: 1) == "end")
     }
   }
 
@@ -174,7 +200,7 @@ struct DiskBTreeTests {
         #expect(previous == "middle")
       }
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: 3)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: 3, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == [1, 2, 3])
         #expect(page.entries.map(\.value) == [large, large, large])
         #expect(page.nextAfter == nil)
@@ -200,7 +226,7 @@ struct DiskBTreeTests {
         }
         try await store.updateValue(payload + "archive", for: archive, sortKey: 10)
         try await store.updateValue(payload + "sent", for: sent, sortKey: 10)
-        let page = try await store.scan(partition: inbox, after: nil, limit: 5)
+        let page = try await store.scan(partition: inbox, range: nil, after: nil, limit: 5, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == [10, 20, 30, 40, 50])
         return page.nextAfter
       }
@@ -220,10 +246,10 @@ struct DiskBTreeTests {
       }
 
       try await reopened.withWriteTransaction { store in
-        let next = try await store.scan(partition: inbox, after: cursor, limit: 5)
+        let next = try await store.scan(partition: inbox, range: nil, after: cursor, limit: 5, byteLimit: .max)
         #expect(next.entries.map(\.sortKey) == [55, 60, 70, 80, 90])
         #expect(next.nextAfter == 90)
-        let last = try await store.scan(partition: inbox, after: next.nextAfter, limit: 5)
+        let last = try await store.scan(partition: inbox, range: nil, after: next.nextAfter, limit: 5, byteLimit: .max)
         #expect(last.entries.map(\.sortKey) == [100, 110, 120])
         #expect(last.nextAfter == nil)
         let archiveValue = try await store.value(for: archive, sortKey: 10)
@@ -247,7 +273,7 @@ struct DiskBTreeTests {
         model = try await database.withWriteTransaction { store in
           for partition in partitions {
             let expected = (committed[partition] ?? [:]).sorted { $0.key < $1.key }
-            let page = try await store.scan(partition: partition, after: nil, limit: .max)
+            let page = try await store.scan(partition: partition, range: nil, after: nil, limit: .max, byteLimit: .max)
             #expect(page.entries.map(\.sortKey) == expected.map(\.key))
             #expect(page.entries.map(\.value) == expected.map(\.value))
             #expect(page.nextAfter == nil)
@@ -273,7 +299,8 @@ struct DiskBTreeTests {
               let cursor = key - 1
               let ordered = working[partition, default: [:]].filter { $0.key > cursor }.sorted { $0.key < $1.key }
               let expected = ordered.prefix(4)
-              let page = try await store.scan(partition: partition, after: cursor, limit: 4)
+              let page = try await store.scan(
+                partition: partition, range: nil, after: cursor, limit: 4, byteLimit: .max)
               #expect(page.entries.map(\.sortKey) == expected.map(\.key))
               #expect(page.entries.map(\.value) == expected.map(\.value))
               #expect(page.nextAfter == (ordered.count > 4 ? expected.last?.key : nil))

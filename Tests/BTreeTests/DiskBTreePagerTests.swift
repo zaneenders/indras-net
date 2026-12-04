@@ -30,7 +30,7 @@ struct DiskBTreePagerTests {
 
       let reopened = try await Store.open(in: path)
       let empty = try await reopened.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: 1)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: 1, byteLimit: .max)
       }
       #expect(empty.entries.isEmpty)
       #expect(empty.nextAfter == nil)
@@ -215,6 +215,30 @@ struct DiskBTreePagerTests {
       let size = try await FileSystem.shared.info(forFileAt: path.appending("pages"), infoAboutSymbolicLink: false)?
         .size
       #expect(size == partialSize)
+    }
+  }
+
+  @Test func rejectsACorruptOverflowPageOnRead() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(prefix: nil, options: Self.directoryOptions) { directory, path in
+      let tree = try await Store.create(in: path)
+      try await tree.withWriteTransaction { txn in
+        _ = try await txn.updateValue(String(repeating: "v", count: 65_536), for: "p", sortKey: 1)
+      }
+      let root = try await DiskBTreeFixture.root(in: directory)
+      let first: Int64 = try await directory.withFileHandle(
+        forReadingAndWritingAt: FilePath("pages"), options: Self.modify
+      ) { file in
+        let bytes = try await file.readChunk(
+          fromAbsoluteOffset: DiskPageFormat.offset(for: root), length: .bytes(Int64(DiskPageFormat.pageSize)))
+        guard case .leaf(let leaf) = try DiskPage<String, Int>.decode(bytes, at: root),
+          case .overflow(let id, _) = leaf.entries.first?.value.payload
+        else { throw DiskBTreeError.corruptStore(cause: .invalidPage(pageID: root)) }
+        _ = try await file.write(contentsOf: [UInt8(0)], toAbsoluteOffset: DiskPageFormat.offset(for: id))
+        return id
+      }
+      await #expect(throws: DiskBTreeError.corruptStore(cause: .invalidPage(pageID: first))) {
+        try await tree.value(for: "p", sortKey: 1)
+      }
     }
   }
 

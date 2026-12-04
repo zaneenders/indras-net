@@ -177,10 +177,7 @@ struct ConsensusTests {
   }
 
   @Test func commitsInheritedEntriesAfterReplicatingAnEntryFromTheCurrentTerm() throws {
-    let empty = LogEntry(term: 1, command: Data(), request: nil, isNoOp: false)
-    let overhead = AppendEntries.Args.basePayloadLength(leaderId: "a") + empty.encodedLength
-    let command = Data(repeating: 1, count: Int(RaftLimits.maximumPayloadLength) - overhead)
-    let inherited = LogEntry(term: 1, command: command, request: nil, isNoOp: false)
+    let inherited = LogEntry(term: 1, command: Data([1]), request: nil, isNoOp: false)
     var leader = RaftFixture.follower(
       membership: RaftFixture.threeVoters, term: 1, entries: [inherited], commitIndex: 0)
     let elected = try RaftFixture.elect(&leader)
@@ -194,7 +191,9 @@ struct ConsensusTests {
 
     let rejected = AppendEntries.Reply(term: 2, success: false, rpcId: sent.rpcId, compactedPrefix: nil)
     _ = leader.receiveAppendEntriesReply("b", sent, rejected)
-    let prefixOnly = try RaftFixture.replicationProbe(to: "b", from: &leader)
+    let offered = try RaftFixture.replicationProbe(to: "b", from: &leader)
+    #expect(offered.entries == [inherited, barrier])
+    let prefixOnly = offered.prefix(1)
     #expect(prefixOnly.prevLogIndex == 0)
     #expect(prefixOnly.entries == [inherited])
     let retry = RaftFixture.acknowledge(prefixOnly, from: "b", on: &leader)

@@ -7,9 +7,12 @@ import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
   // The header is followed by retired voters, values, receipts, job rows, and the footer.
-  private static let formatVersion = 3
+  private static let formatVersion = 5
   private static let bufferBytes = 64 * 1024
-  private static let footerBytes: Int64 = 16
+  // Values come from a bounded Raft command. Allow space for the snapshot envelope.
+  private static let maximumRecordBytes = ReplicationLimits.maximumPayloadBytes + 4096
+  static let checksumLength = SHA256.byteCount
+  private static let footerBytes: Int64 = 24
   static let namePrefix = "raft-snapshot-"
 
   private struct Header: Codable {
@@ -48,6 +51,7 @@ struct RaftSnapshotFile: Sendable {
 
   let image: Image
   let boundary: Boundary
+  let stateGeneration: LogIndex
   let valueCount: Int
   let receiptCount: Int
   let entriesOffset: Int64
@@ -57,19 +61,21 @@ struct RaftSnapshotFile: Sendable {
   static func read(_ image: Image, from file: ReadFileHandle) async throws -> Self {
     let info = try await file.info()
     guard image.length > footerBytes, info.type == .regular, info.size == image.length,
-      image.checksum.count == InstallSnapshot.Args.checksumLength
+      image.checksum.count == checksumLength
     else { throw RaftServiceError.invalidState }
     let end = image.length - footerBytes
     var footer = try await file.readChunk(fromAbsoluteOffset: end, length: .bytes(footerBytes))
     guard let values = footer.readInteger(as: UInt64.self), let receipts = footer.readInteger(as: UInt64.self),
+      let generation = footer.readInteger(as: LogIndex.self),
       let valueCount = Int(exactly: values), let receiptCount = Int(exactly: receipts),
       values <= UInt64(end / 5), receipts <= UInt64(end / 5) - values
     else { throw RaftServiceError.invalidState }
     var reader = Reader(file: file, offset: 0, end: end)
     let boundary = try await reader.readBoundary()
+    guard generation <= boundary.index else { throw RaftServiceError.invalidState }
     try boundary.consensusSnapshot.validate()
     return Self(
-      image: image, boundary: boundary, valueCount: valueCount, receiptCount: receiptCount,
+      image: image, boundary: boundary, stateGeneration: generation, valueCount: valueCount, receiptCount: receiptCount,
       entriesOffset: reader.offset)
   }
 
@@ -103,12 +109,17 @@ struct RaftSnapshotFile: Sendable {
     let end = start + min(limit, valueCount - start)
     var reader = Reader(file: file, offset: current.byteOffset, end: entriesEnd)
     var values: [RaftSnapshotValue] = []
+    var nextOffset = reader.offset
     for _ in start..<end {
-      values.append(try await reader.read(RaftSnapshotValue.self))
+      let record = try await reader.read(RaftSnapshotValue.self)
+      if reader.offset - current.byteOffset > RaftStorage.readPageBytes && !values.isEmpty { break }
+      values.append(record)
+      nextOffset = reader.offset
     }
+    let recordOffset = start + values.count
     let next =
-      end < valueCount
-      ? RaftSnapshotCursor(index: boundary.index, byteOffset: reader.offset, recordOffset: end) : nil
+      recordOffset < valueCount
+      ? RaftSnapshotCursor(index: boundary.index, byteOffset: nextOffset, recordOffset: recordOffset) : nil
     return RaftSnapshotPage(
       cursor: current, term: boundary.term, configuration: .init(membership: boundary.membership),
       receiptCount: receiptCount, valueCount: valueCount, values: values, nextCursor: next)
@@ -166,15 +177,16 @@ struct RaftSnapshotFile: Sendable {
 
     mutating func write(_ record: some Encodable) async throws {
       let bytes = try encoder.encode(record)
-      guard !bytes.isEmpty, bytes.count <= bufferBytes else { throw RaftServiceError.invalidState }
+      guard !bytes.isEmpty, bytes.count <= maximumRecordBytes else { throw RaftServiceError.invalidState }
       if buffer.readableBytes + 4 + bytes.count > bufferBytes { try await flush() }
       buffer.writeInteger(UInt32(bytes.count))
       buffer.writeBytes(bytes)
     }
 
-    mutating func finish(values: Int, receipts: Int) async throws -> Image {
+    mutating func finish(values: Int, receipts: Int, stateGeneration: LogIndex) async throws -> Image {
       buffer.writeInteger(UInt64(values))
       buffer.writeInteger(UInt64(receipts))
+      buffer.writeInteger(stateGeneration)
       try await flush()
       return draft.image()
     }
@@ -217,6 +229,7 @@ struct RaftSnapshotFile: Sendable {
       }
       guard header.membership.retiredVoters.isSubset(of: retired) else { throw RaftServiceError.invalidState }
       let membership = header.membership.includingRetirements(retired)
+      guard ReplicationLimits.supports(membership) else { throw RaftServiceError.invalidState }
       return Boundary(index: header.index, term: header.term, membership: membership)
     }
 
@@ -231,7 +244,7 @@ struct RaftSnapshotFile: Sendable {
 
     private mutating func frame() async throws -> ByteBuffer {
       var prefix = try await take(4)
-      guard let size = prefix.readInteger(as: UInt32.self), (1...UInt32(bufferBytes)).contains(size) else {
+      guard let size = prefix.readInteger(as: UInt32.self), (1...UInt32(maximumRecordBytes)).contains(size) else {
         throw RaftServiceError.invalidState
       }
       return try await take(Int(size))

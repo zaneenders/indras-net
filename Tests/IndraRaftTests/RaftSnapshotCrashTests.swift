@@ -1,4 +1,5 @@
 import Foundation
+import IndraRuntime
 import OrderedCollections
 import RaftCore
 import Testing
@@ -32,7 +33,7 @@ struct RaftSnapshotCrashTests {
         defer { try? await storage.close() }
         let previous = try await storage.load().state
         let (state, file) = try await Self.sealSnapshot(in: storage, at: 1, request: oldRequest, value: "old")
-        try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
+        try await storage.persist(state, replacing: previous, bodies: [:], snapshot: .install(file), beforeCommit: nil)
         oldFile = file
       }
 
@@ -42,9 +43,10 @@ struct RaftSnapshotCrashTests {
         let storage = try await RaftStorage.open(
           in: FilePath(path), node: Self.node, cluster: Self.cluster, storeID: Self.node)
         let previous = try await storage.load().state
-        let (state, file) = try await Self.sealSnapshot(in: storage, at: 2, request: newRequest, value: "new")
+        let (state, file) = try await Self.sealSnapshot(
+          in: storage, at: 2, request: newRequest, value: String(repeating: "new", count: 32_768))
         if afterCommit {
-          try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
+          try await storage.persist(state, replacing: previous, bodies: [:], snapshot: .install(file), beforeCommit: nil)
         }
         _exit(42)
       }
@@ -58,13 +60,14 @@ struct RaftSnapshotCrashTests {
       let loaded = try await reopened.load()
       let snapshot = try #require(loaded.snapshot)
       let index: LogIndex = afterCommit ? 2 : 1
-      let value: RaftValue = .string(afterCommit ? "new" : "old")
+      let value: RaftValue = .string(afterCommit ? String(repeating: "new", count: 32_768) : "old")
       let retainedRequest = afterCommit ? newRequest : oldRequest
       let removedRequest = afterCommit ? oldRequest : newRequest
       #expect(loaded.state.logBaseIndex == index)
       #expect(loaded.state.commitIndex == index)
       #expect(loaded.applied == index)
       #expect(snapshot.boundary.index == index)
+      #expect(snapshot.stateGeneration == index)
       #expect(try await snapshotNames(in: directory) == [snapshot.image.name])
       #expect(try await reopened.value(for: "key") == value)
       #expect(try await reopened.receipt(for: removedRequest) == nil)
@@ -91,7 +94,7 @@ struct RaftSnapshotCrashTests {
     let receipt = RaftReceipt(
       digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil, outcome: nil)
     try await writer.write(RaftSnapshotFile.Receipt(id: request, result: receipt))
-    let image = try await writer.finish(values: 1, receipts: 1)
+    let image = try await writer.finish(values: 1, receipts: 1, stateGeneration: index)
     try await storage.sealSnapshotDraft(draft)
     let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
     let state = PersistentState(

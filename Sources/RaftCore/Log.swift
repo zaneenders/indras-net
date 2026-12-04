@@ -13,11 +13,11 @@ extension Log {
     self[Int(lastLogIndex)].term
   }
 
-  mutating func appendReplicationEntries(prevLogIndex: LogIndex, entries: [LogEntry]) {
+  mutating func appendReplicationEntries(prevLogIndex: LogIndex, entries: ArraySlice<LogEntry>) {
     for (offset, entry) in entries.enumerated() {
       let index = Int(prevLogIndex + 1) + offset
       if index == count || self[index].term != entry.term {
-        replaceSubrange(index..., with: entries[offset...])
+        replaceSubrange(index..., with: entries.dropFirst(offset))
         return
       }
     }

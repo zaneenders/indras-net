@@ -146,10 +146,25 @@ final class RaftTransport: Sendable {
     }
   }
 
-  func append(peer: PeerId, identity: RaftIdentity, request: AppendEntries.Args) async throws -> AppendEntries.Reply {
+  func append(peer: PeerId, identity: RaftIdentity, transfer: BodyReplication, storage: RaftStorage) async throws
+    -> AppendEntries.Reply
+  {
     let target = try await target(peer)
-    return try await Self.timed(until: .now + .milliseconds(650)) {
-      try await target.service.append(request, identity: identity)
+    let response = try await Self.timed(until: .now + .milliseconds(650)) {
+      try await target.service.append(transfer.request, bodies: nil, identity: identity)
+    }
+    switch response {
+    case .appended(let reply): return reply
+    case .missing(let references):
+      guard !references.isEmpty, references.isSubset(of: transfer.references) else { throw RPCError.invalidMessage }
+      let bodies = try await storage.bodies(for: references)
+      let offer = try await RaftBodyTransfer.offer(bodies, to: target.service.id.endpoint, using: system.transfers)
+      defer { await system.transfers.withdraw(offer.ticket.id) }
+      let retry = try await Self.timed(until: .now + RaftBodyTransfer.timeout) {
+        try await target.service.append(transfer.request, bodies: offer, identity: identity)
+      }
+      guard case .appended(let reply) = retry else { throw RPCError.invalidMessage }
+      return reply
     }
   }
 
@@ -244,7 +259,7 @@ final class RaftTransport: Sendable {
     }
   }
 
-  private static func timed<Value: Sendable>(
+  static func timed<Value: Sendable>(
     until deadline: ContinuousClock.Instant, run: @escaping @Sendable () async throws -> Value
   ) async throws -> Value {
     try await withThrowingTaskGroup(of: Value.self) { tasks in

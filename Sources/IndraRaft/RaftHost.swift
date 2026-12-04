@@ -1,3 +1,4 @@
+import BTree
 import Foundation
 import IndraRuntime
 import NIOCore
@@ -13,6 +14,8 @@ enum RaftRequest: Codable, Sendable {
   case prepareClaim(JobCapability, workerID: UUID)
   case jobTime
   case get(key: String)
+  case values([String])
+  case scan(Range<String>, after: StateCursor?, limit: Int)
   case put(key: String, value: RaftValue, requestID: UUID)
   case delete(key: String, requestID: UUID)
   case changeMembership(MembershipChange, requestID: UUID)
@@ -58,6 +61,8 @@ enum RaftReply: Codable, Sendable, Equatable {
   case candidate(JobMutation?)
   case jobTime(Int64)
   case value(RaftValue?)
+  case values([String: StateValue])
+  case page(StatePage)
   case applied(RaftWriteResult)
   case status(RaftStatus)
   case client(String)
@@ -83,6 +88,10 @@ actor RaftHost {
   }
 
   private typealias Replication = (rpcID: UInt64, task: Task<Void, Never>)
+  private enum AppendSlot: Hashable {
+    case entries(PeerId)
+    case heartbeat(PeerId)
+  }
 
   private struct IncomingSnapshot {
     let leader: PeerId
@@ -142,7 +151,7 @@ actor RaftHost {
   private var jobWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
   private var nextRPC: UInt64 = 0
   private var lastEvent = ContinuousClock.now
-  private var replication: [PeerId: Replication] = [:]
+  private var replication: [AppendSlot: Replication] = [:]
   private var snapshotTransfers: [PeerId: Replication] = [:]
 
   private init(
@@ -209,9 +218,9 @@ actor RaftHost {
   private func initialize() async throws {
     if instance.membership.hasQuorum([instance.id]) {
       let effects = instance.onTimerTick()
-      try await process(effects)
+      try await process(effects, bodies: [:])
     } else if persisted.initialMembership == nil {
-      try await process([.persist])
+      try await process([.persist], bodies: [:])
     }
   }
 
@@ -251,6 +260,8 @@ actor RaftHost {
 
   private enum ReadQuery: Sendable {
     case value(String)
+    case values([String])
+    case scan(Range<String>, StateCursor?, Int)
     case job(UUID)
     case jobs(String, UUID?)
   }
@@ -276,6 +287,8 @@ actor RaftHost {
     }
     switch request {
     case .get(let key): return try await prepareRead(.value(key))
+    case .values(let keys): return try await prepareRead(.values(keys))
+    case .scan(let range, let cursor, let limit): return try await prepareRead(.scan(range, cursor, limit))
     case .jobStatus(let id): return try await prepareRead(.job(id))
     case .jobs(let queue, let after): return try await prepareRead(.jobs(queue, after))
     case .commitBatch(let batch, let requestID): return try await submit(.batch(batch), id: requestID)
@@ -312,14 +325,19 @@ actor RaftHost {
     let available = Int(end > base ? end - base - 1 : 0)
     let start = available - min(available, Self.inspectionPageSize)
     var entries: [RaftLogRecord] = []
+    var bytes = 0
+    let encoder = JSONEncoder()
     for offset in ((start + 1)..<(available + 1)).reversed() {
       try Task.checkCancellation()
-      entries.append(try await inspectEntry(instance.log[offset], at: base + UInt64(offset)))
+      let record = try await inspectEntry(instance.log[offset], at: base + UInt64(offset))
+      bytes += try encoder.encode(record).count + 1
+      if bytes > RaftStorage.readPageBytes && !entries.isEmpty { break }
+      entries.append(record)
     }
     return RaftLogPage(
       compactedThrough: base, lastIndex: instance.lastLogIndex, commitIndex: instance.commitIndex,
       appliedIndex: instance.lastApplied, entries: entries,
-      olderBefore: start == 0 ? nil : entries.last?.index)
+      olderBefore: entries.count == available ? nil : entries.last?.index)
   }
 
   private func inspectEntry(_ entry: LogEntry, at index: LogIndex) async throws -> RaftLogRecord {
@@ -330,8 +348,12 @@ actor RaftHost {
     } else if entry.isNoOp {
       operation = .noOp
     } else {
-      switch try JSONDecoder().decode(RaftMutation.self, from: entry.command) {
-      case .put(let key, let value): operation = .put(key: key, value: value)
+      switch try JSONDecoder().decode(LoggedMutation.self, from: entry.command) {
+      case .put(let key, let reference):
+        let value = try await storage.tree.withReadSnapshot { view in
+          try await RaftStorage.readValue(.value(reference), in: view)
+        }
+        operation = .put(key: key, value: value)
       case .delete(let key): operation = .delete(key: key)
       case .batch(let batch):
         outcome = try await inspectedOutcome(of: entry, at: index)
@@ -396,7 +418,11 @@ actor RaftHost {
   }
 
   private func submit(_ mutation: RaftMutation, id: UUID) async throws -> Plan {
-    let command = try mutation.encode()
+    guard try mutation.encode().count <= ReplicationLimits.maximumPayloadBytes else {
+      throw RaftServiceError.commandTooLarge
+    }
+    let prepared = try mutation.referenced()
+    let command = try prepared.mutation.encode()
     if let receipt = try await storage.receipt(for: id) {
       return .complete(try Self.reply(id: id, command: command, receipt: receipt))
     }
@@ -406,7 +432,11 @@ actor RaftHost {
     if let pending, pending.command != command { throw RaftServiceError.requestConflict }
     guard instance.lastLogIndex < LogIndex.max - 1 else { throw RaftServiceError.invalidState }
     let entry = LogEntry(term: instance.currentTerm, command: command, request: identity, isNoOp: false)
-    try RaftStorage.validate(mutation, entry: entry, at: instance.lastLogIndex + 1)
+    guard
+      ReplicationLimits.entryBytes(entry)
+        <= ReplicationLimits.availableEntryBytes(for: instance.peers.union([instance.id]))
+    else { throw RaftServiceError.commandTooLarge }
+    try RaftStorage.validate(prepared.mutation, entry: entry, at: instance.lastLogIndex + 1)
     if pending == nil, case .job(.claim(_, _, _, _, let expiresAt, let attemptDeadline)) = mutation {
       try Task.checkCancellation()
       if Self.nowMilliseconds >= min(expiresAt, attemptDeadline) { return .complete(.store(.stale)) }
@@ -419,12 +449,10 @@ actor RaftHost {
       case .apply(let entry, let index): return .apply(entry: entry, atIndex: index)
       case .sendAppendEntry(let peer, let args): return .sendAppendEntry(to: peer, args: args)
       case .clientWriteAppended: return nil
-      case .sendClientSubmitReply(_, let reply):
-        if reply.status == .commandTooLarge { throw RaftServiceError.commandTooLarge }
-        throw RaftServiceError.invalidState
+      case .sendClientSubmitReply: throw RaftServiceError.invalidState
       }
     }
-    try await process(effects)
+    try await process(effects, bodies: prepared.bodies)
     return .write(id, command, instance.currentTerm)
   }
 
@@ -467,19 +495,22 @@ actor RaftHost {
     {
       let round = ReadRound(afterRPC: nextRPC, membershipIndex: instance.membershipIndex)
       for peer in membership.voters where peer != instance.id {
-        replicate(to: peer, request: instance.makeAppendEntries(for: peer))
+        replicate(to: peer, request: instance.makeAppendEntries(for: peer).prefix(0))
       }
       return .read(query, instance.commitIndex, instance.currentTerm, round)
     }
     let effects = instance.proposeReadBarrier()
     guard !effects.isEmpty else { return .complete(.notLeader(nil)) }
-    try await process(effects)
+    try await process(effects, bodies: [:])
     return .read(query, instance.lastLogIndex, instance.currentTerm, nil)
   }
 
   private func read(_ query: ReadQuery) async throws -> RaftReply {
     switch query {
     case .value(let key): return .value(try await storage.value(for: key))
+    case .values(let keys): return try await .values(storage.values(for: keys))
+    case .scan(let range, let cursor, let limit):
+      return try await .page(storage.scan(in: range, after: cursor, limit: limit, identity: identity))
     case .job(let id): return try await .job(storage.job(id), storage.attempts(for: id))
     case .jobs(let queue, let after):
       let rows = try await storage.jobs(queue: queue, after: after, limit: 33)
@@ -540,11 +571,17 @@ actor RaftHost {
     // Reserve room for the largest configuration before admission can become durable.
     guard let first = proposed.log.last?.membership else { throw RaftServiceError.invalidState }
     let joint = first.jointAfterCatchUp ?? first
+    let available = ReplicationLimits.availableEntryBytes(for: joint.members.union([instance.id]))
+    guard instance.log.dropFirst().allSatisfy({ ReplicationLimits.entryBytes($0) <= available })
+    else { throw MembershipChangeError.invalidConfiguration }
     for configuration in [first, joint, joint.finalized].compactMap({ $0 }) {
-      try RaftStorage.validateLog(LogEntry(term: .max, membership: configuration), index: .max)
+      let entry = LogEntry(term: .max, membership: configuration)
+      guard ReplicationLimits.supports(configuration), ReplicationLimits.entryBytes(entry) <= available
+      else { throw MembershipChangeError.invalidConfiguration }
+      try RaftStorage.validateLog(entry, index: .max)
     }
     instance = proposed
-    try await process(effects)
+    try await process(effects, bodies: [:])
     return .membership(id, digest, instance.currentTerm)
   }
 
@@ -587,12 +624,12 @@ actor RaftHost {
         return nil
       }
     }
-    try await process(effects)
+    try await process(effects, bodies: [:])
     guard let reply else { throw RaftServiceError.invalidState }
     return reply
   }
 
-  func append(_ request: AppendEntries.Args) async throws -> AppendEntries.Reply {
+  func append(_ request: AppendEntries.Args, bodies: [Data]) async throws -> AppendEntries.Reply {
     // Keep processing heartbeats from the accepted leader during snapshot I/O when they can only reset the timer.
     let duringSnapshot =
       receivingSnapshot && request.term == instance.currentTerm
@@ -606,10 +643,30 @@ actor RaftHost {
     guard request.term < Term.max, request.prevLogIndex < LogIndex.max - LogIndex(request.entries.count) else {
       throw RaftServiceError.invalidState
     }
+    var missing: Set<ValueReference> = []
+    var verified: ValueBodies = [:]
+    if !request.entries.isEmpty, request.term >= instance.currentTerm,
+      !instance.committedMembership.retiredVoters.contains(request.leaderId),
+      instance.term(at: request.prevLogIndex) == request.prevLogTerm
+    {
+      let transfer = try BodyReplication(request)
+      guard transfer.request.entries.count == request.entries.count else { throw RaftServiceError.invalidState }
+      for bytes in bodies {
+        let reference = ValueReference(bytes: bytes)
+        guard transfer.references.contains(reference), verified[reference] == nil else {
+          throw RaftServiceError.invalidState
+        }
+        _ = try JSONDecoder().decode(RaftValue.self, from: bytes)
+        verified[reference] = bytes
+      }
+      missing = try await storage.missingBodies(in: transfer.references.subtracting(verified.keys))
+    }
+    // An offer with missing bodies may advance the term and confirm the preceding prefix only.
+    let accepted = missing.isEmpty ? request : request.prefix(0)
     advanceClock()
     var reply: AppendEntries.Reply?
     var delay: Duration?
-    let effects = instance.receiveAppendEntries(request.leaderId, request).compactMap { action -> TimerDirective? in
+    let effects = instance.receiveAppendEntries(request.leaderId, accepted).compactMap { action -> TimerDirective? in
       switch action {
       case .persist: return .persist
       case .scheduleNext(let next):
@@ -624,10 +681,11 @@ actor RaftHost {
     if duringSnapshot {
       precondition(effects.isEmpty)
     } else {
-      try await process(effects)
+      try await process(effects, bodies: verified)
     }
     if let delay { reschedule(after: delay) }
     guard let reply else { throw RaftServiceError.invalidState }
+    if reply.success && !missing.isEmpty { throw MissingValueBodies(references: missing) }
     return reply
   }
 
@@ -641,7 +699,7 @@ actor RaftHost {
       args.totalLength > 0, args.totalLength <= UInt64(Int64.max),
       !args.data.isEmpty, args.data.count <= RaftTransport.snapshotChunkBytes,
       args.offset <= args.totalLength, UInt64(args.data.count) <= args.totalLength - args.offset,
-      args.checksum.count == InstallSnapshot.Args.checksumLength
+      args.checksum.count == RaftSnapshotFile.checksumLength
     else { throw RaftServiceError.invalidState }
     await discardExpiredIncomingSnapshot(at: now())
     advanceClock()
@@ -649,7 +707,7 @@ actor RaftHost {
     let delay = instance.getNextDelay()
     try await process(
       persisted.currentTerm == instance.currentTerm
-        ? [.scheduleNext(delay: delay)] : [.persist, .scheduleNext(delay: delay)])
+        ? [.scheduleNext(delay: delay)] : [.persist, .scheduleNext(delay: delay)], bodies: [:])
     if args.lastIncludedIndex <= instance.commitIndex {
       let covered =
         args.lastIncludedIndex < instance.logBaseIndex
@@ -781,7 +839,7 @@ actor RaftHost {
     lastEvent = now
   }
 
-  private func process(_ effects: [TimerDirective]) async throws {
+  private func process(_ effects: [TimerDirective], bodies: ValueBodies) async throws {
     if instance.role != .leader { cancelReplication() }
     do {
       try await withTaskCancellationShield {
@@ -789,7 +847,7 @@ actor RaftHost {
           switch effect {
           case .persist:
             let state = instance.persistentState
-            try await storage.persist(state, replacing: persisted, snapshot: nil, beforeCommit: nil)
+            try await storage.persist(state, replacing: persisted, bodies: bodies, snapshot: nil, beforeCommit: nil)
             persisted = state
           case .apply(let entry, let index):
             let receipt = try await storage.apply(entry, at: index, beforeCommit: nil)
@@ -888,7 +946,8 @@ actor RaftHost {
   private func publishSnapshot(_ update: RaftStorage.SnapshotUpdate, instance proposed: Instance) async throws {
     let state = proposed.persistentState
     do {
-      try await storage.persist(state, replacing: persisted, snapshot: update, beforeCommit: beforeSnapshotCommit)
+      try await storage.persist(
+        state, replacing: persisted, bodies: [:], snapshot: update, beforeCommit: beforeSnapshotCommit)
     } catch  where RaftStorage.isSnapshotSpaceError(error) {
       await storage.discardSnapshot(update.file.image.id)
       throw RaftServiceError.insufficientSnapshotSpace
@@ -931,9 +990,15 @@ actor RaftHost {
       return
     }
     advanceClock()
-    let effects = instance.onTimerTick()
+    let effects = instance.onTimerTick().map { effect in
+      // While entries are in flight, probe only the preceding prefix on the heartbeat timer.
+      if case .sendAppendEntry(let peer, let request) = effect, replication[.entries(peer)] != nil {
+        return TimerDirective.sendAppendEntry(to: peer, args: request.prefix(0))
+      }
+      return effect
+    }
     do {
-      try await process(effects)
+      try await process(effects, bodies: [:])
       try await advanceMembershipChange()
     } catch {}
   }
@@ -959,7 +1024,7 @@ actor RaftHost {
       case .scheduleNext(let delay): .scheduleNext(delay: delay)
       }
     }
-    try? await process(effects)
+    try? await process(effects, bodies: [:])
   }
 
   private func replicate(to peer: PeerId, request: AppendEntries.Args) {
@@ -967,15 +1032,21 @@ actor RaftHost {
     if snapshotTransfers[peer] == nil, instance.needsSnapshot(for: peer), let snapshot {
       sendSnapshot(snapshot, to: peer, transport: transport)
     }
-    guard replication[peer] == nil else { return }
+    let slot = request.entries.isEmpty ? AppendSlot.heartbeat(peer) : .entries(peer)
+    guard replication[slot] == nil else { return }
     nextRPC &+= 1
     let identity = self.identity
-    let args = request.withRPCId(nextRPC, traceHeaders: [:])
-    let task = Task { [weak self] in
-      let reply = try? await transport.append(peer: peer, identity: identity, request: args)
-      await self?.appendFinished(peer: peer, request: args, reply: reply)
+    let transfer: BodyReplication
+    do { transfer = try BodyReplication(request.withRPCId(nextRPC, traceHeaders: [:])) } catch {
+      fail()
+      return
     }
-    replication[peer] = (args.rpcId, task)
+    let args = transfer.request.arguments
+    let task = Task { [weak self, storage] in
+      let reply = try? await transport.append(peer: peer, identity: identity, transfer: transfer, storage: storage)
+      await self?.appendFinished(peer: peer, slot: slot, request: args, reply: reply)
+    }
+    replication[slot] = (args.rpcId, task)
   }
 
   private func sendSnapshot(_ snapshot: RaftSnapshotFile, to peer: PeerId, transport: RaftTransport) {
@@ -1001,11 +1072,13 @@ actor RaftHost {
     snapshotTransfers.removeAll(keepingCapacity: true)
   }
 
-  private func appendFinished(peer: PeerId, request: AppendEntries.Args, reply: AppendEntries.Reply?) async {
+  private func appendFinished(
+    peer: PeerId, slot: AppendSlot, request: AppendEntries.Args, reply: AppendEntries.Reply?
+  ) async {
     await acquireTransition()
     defer { releaseTransition() }
-    guard replication[peer]?.rpcID == request.rpcId else { return }
-    replication.removeValue(forKey: peer)
+    guard replication[slot]?.rpcID == request.rpcId else { return }
+    replication.removeValue(forKey: slot)
     guard lifecycle == .running, let reply, reply.term < Term.max else { return }
     advanceClock()
     await replicationFinished(instance.receiveAppendEntriesReply(peer, request, reply))
@@ -1031,7 +1104,7 @@ actor RaftHost {
       }
     }
     do {
-      try await process(effects)
+      try await process(effects, bodies: [:])
       try await advanceMembershipChange()
     } catch {}
   }
@@ -1043,7 +1116,7 @@ actor RaftHost {
     guard let entry = proposed.log.last else { throw RaftServiceError.invalidState }
     try RaftStorage.validateLog(entry, index: proposed.lastLogIndex)
     instance = proposed
-    try await process(effects)
+    try await process(effects, bodies: [:])
   }
 
   // Persist and apply a transition before the next event can observe it.

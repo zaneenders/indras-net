@@ -9,7 +9,8 @@ enum DiskPageFormat {
   static let checksumSize = SHA256.byteCount
   static let payloadCapacity = pageSize - headerSize - checksumSize
   static let keyLimit = 1_024
-  static let recordLimit = payloadCapacity / 2
+  static let inlineLimit = payloadCapacity / 2
+  static let recordLimit = 2 * 1024 * 1024
   // A level-50 tree with two children per branch already needs 2^51 - 1 pages.
   static let maxLevel: UInt8 = 50
   static let maxPageCount = Int64.max / Int64(pageSize)
@@ -54,12 +55,31 @@ enum DiskPageFormat {
 }
 
 struct DiskRecord {
+  enum Payload {
+    case inline([UInt8])
+    case overflow(firstPage: Int64, byteCount: Int)
+  }
+
   let key: [UInt8]
-  let value: [UInt8]
+  let payload: Payload
 
-  var size: Int { 4 + key.count + value.count }
+  var size: Int {
+    switch payload {
+    case .inline(let value): 4 + key.count + value.count
+    case .overflow: 4 + key.count + 12
+    }
+  }
 
-  func decoded<Value: DiskBTreeValue>(as _: Value.Type, at pageID: Int64) throws(DiskBTreeError) -> Value {
+  var encodedValueSize: Int {
+    switch payload {
+    case .inline(let bytes): bytes.count
+    case .overflow(_, let count): count
+    }
+  }
+
+  static func decoded<Value: DiskBTreeValue>(_ value: [UInt8], as _: Value.Type, at pageID: Int64)
+    throws(DiskBTreeError) -> Value
+  {
     do {
       let representation = try DiskCBOR.decode(Value.DiskRepresentation.self, from: value)
       return try Value(diskRepresentation: representation)
@@ -149,12 +169,22 @@ enum DiskPage<Partition: DiskBTreeKey, SortKey: DiskBTreeKey> {
         for _ in 0..<count {
           guard let keyLength = buffer.readInteger(endianness: .big, as: UInt16.self),
             let valueLength = buffer.readInteger(endianness: .big, as: UInt16.self),
-            keyLength > 0, Int(keyLength) <= Format.keyLimit, valueLength > 0,
-            4 + Int(keyLength) + Int(valueLength) <= Format.recordLimit,
-            let keyBytes = buffer.readBytes(length: Int(keyLength)),
-            let valueBytes = buffer.readBytes(length: Int(valueLength))
+            keyLength > 0, Int(keyLength) <= Format.keyLimit,
+            4 + Int(keyLength) + Int(valueLength) <= Format.inlineLimit,
+            let keyBytes = buffer.readBytes(length: Int(keyLength))
           else { throw invalid }
-          let record = DiskRecord(key: keyBytes, value: valueBytes)
+          let payload: DiskRecord.Payload
+          if valueLength == 0 {
+            guard let first = buffer.readInteger(as: Int64.self), Format.validPageIDs.contains(first), first != pageID,
+              let count = buffer.readInteger(as: UInt32.self),
+              (Format.inlineLimit + 1...Format.recordLimit).contains(4 + Int(keyLength) + Int(count))
+            else { throw invalid }
+            payload = .overflow(firstPage: first, byteCount: Int(count))
+          } else {
+            guard let value = buffer.readBytes(length: Int(valueLength)) else { throw invalid }
+            payload = .inline(value)
+          }
+          let record = DiskRecord(key: keyBytes, payload: payload)
           let key = try DiskCBOR.decode(Key.self, from: record.key)
           entries.append(Leaf.Entry(key: key, value: record))
         }
@@ -195,11 +225,11 @@ enum DiskPage<Partition: DiskBTreeKey, SortKey: DiskBTreeKey> {
     } catch {
       throw .valueEncodingFailed
     }
-    let record = DiskRecord(key: keyBytes, value: valueBytes)
+    let record = DiskRecord(key: keyBytes, payload: .inline(valueBytes))
     guard record.size <= Format.recordLimit else {
       throw .recordTooLarge(encodedBytes: record.size, maximumBytes: Format.recordLimit)
     }
-    try validateValueEncoding(record.value)
+    try validateValueEncoding(valueBytes)
     return record
   }
 
@@ -295,9 +325,17 @@ enum DiskPage<Partition: DiskBTreeKey, SortKey: DiskBTreeKey> {
     var buffer = header(level: 0, count: records.count)
     for record in records {
       buffer.writeInteger(UInt16(record.key.count), endianness: .big, as: UInt16.self)
-      buffer.writeInteger(UInt16(record.value.count), endianness: .big, as: UInt16.self)
-      buffer.writeBytes(record.key)
-      buffer.writeBytes(record.value)
+      switch record.payload {
+      case .inline(let value):
+        buffer.writeInteger(UInt16(value.count))
+        buffer.writeBytes(record.key)
+        buffer.writeBytes(value)
+      case .overflow(let first, let count):
+        buffer.writeInteger(UInt16(0))
+        buffer.writeBytes(record.key)
+        buffer.writeInteger(first)
+        buffer.writeInteger(UInt32(count))
+      }
     }
     Format.seal(&buffer)
     return buffer

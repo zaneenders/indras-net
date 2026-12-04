@@ -317,6 +317,56 @@ struct DurableJobRuntimeTests {
     }
   }
 
+  @Test func largeStateBatchAndConsistentPagesThroughTheClient() async throws {
+    try await withNode { _, context in
+      let state = try await context.state
+      let body = String(repeating: "\u{0000}", count: 65_536)
+      var batch = StateBatch()
+      batch.require("b", equals: nil)
+      for key in ["a", "b", "c", "d", "e"] { batch.put(key, value: key == "b" ? body : key) }
+      let id = UUID()
+      try await state.commit(batch, requestID: id)
+      let range = "b"..<"e"
+      let first = try await state.scan(in: range, after: nil, limit: 2)
+      #expect(first.entries.map(\.key) == ["b", "c"])
+      #expect(first.entries.first?.value == .string(body))
+      let cursor = try #require(first.nextCursor)
+      try await state.commit(batch, requestID: id)
+      let second = try await state.scan(in: range, after: cursor, limit: 2)
+      #expect(second.entries.map(\.key) == ["d"])
+      #expect(second.nextCursor == nil)
+      #expect(try await state.values(for: ["b", "absent", "b", "d"]) == ["b": .string(body), "d": .string("d")])
+      await #expect(throws: StateReadError.invalidCursor) {
+        try await state.scan(in: "c"..<"z", after: cursor, limit: 2)
+      }
+      var edit = StateBatch()
+      edit.require("b", equals: body)
+      edit.put("b", value: "edited")
+      edit.delete("c")
+      try await state.commit(edit, requestID: UUID())
+      await #expect(throws: StateReadError.snapshotChanged) {
+        try await state.scan(in: range, after: cursor, limit: 2)
+      }
+      #expect(try await state.values(for: ["b", "c"]) == ["b": .string("edited")])
+
+      for key in ["large/1", "large/2", "large/3"] {
+        var write = StateBatch()
+        write.put(key, value: body)
+        try await state.commit(write, requestID: UUID())
+      }
+      let all = "large/"..<"large0"
+      let page = try await state.scan(in: all, after: nil, limit: 100)
+      #expect(page.entries.map(\.key) == ["large/1", "large/2"])
+      let next = try #require(page.nextCursor)
+      let remaining = try await state.scan(in: all, after: next, limit: 100)
+      #expect(remaining.entries.map(\.key) == ["large/3"])
+      #expect(remaining.nextCursor == nil)
+      await #expect(throws: StateReadError.batchTooLarge) {
+        try await state.values(for: ["large/1", "large/2", "large/3"])
+      }
+    }
+  }
+
   @Test(.timeLimit(.minutes(1)))
   func typedWorkerRunsCommittedJobsAndHonorsDefinitionAndConcurrency() async throws {
     try await withNode { _, context in

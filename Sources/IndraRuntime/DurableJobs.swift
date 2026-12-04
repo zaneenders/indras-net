@@ -66,6 +66,11 @@ public protocol DurableJobs: Sendable {
 
 public protocol StateClient: Sendable {
   func value(for key: String) async throws -> String?
+  /// Reads up to 100 keys from one committed snapshot. Missing keys are omitted. Oversized replies throw `batchTooLarge`.
+  func values(for keys: [String]) async throws -> [String: StateValue]
+  /// Reads a half-open key range in ascending order. A later state write invalidates the cursor.
+  /// Pages contain up to `limit` entries (1...100) and may end earlier to fit the reply budget.
+  func scan(in range: Range<String>, after cursor: StateCursor?, limit: Int) async throws -> StatePage
   func commit(_ batch: StateBatch, requestID: UUID) async throws
 }
 

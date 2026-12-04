@@ -25,7 +25,7 @@ Custom keys must use a stable total order, round-trip through `Codable`, and use
 ## Current limitations
 
 - **One writer at a time.** A competing writer gets ``DiskBTreeError/storeInUse``. Existing snapshots continue during publication.
-- **Small records.** The encoded composite key is limited to 1,024 bytes. The entire record, including key, value, and framing, is limited to 2,028 bytes.
+- **Record limits.** Encoded keys allow 1,024 bytes and framed records allow 2 MiB. Records over 2,028 bytes use overflow pages.
 - **Disk space grows with updates and deletes.** Writes append replacement pages, and reclaiming obsolete pages currently requires a rebuild.
 
 ## Topics

@@ -31,7 +31,7 @@ struct RaftSnapshotTests {
       let draft = try await source.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
       try await writer.writeBoundary(boundary)
-      let image = try await writer.finish(values: 0, receipts: 0)
+      let image = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
       try await source.sealSnapshotDraft(draft)
       let data = try await source.withSnapshotHandle(image) { file in
         let chunk = try await file.readChunk(fromAbsoluteOffset: 0, length: .bytes(image.length))
@@ -71,7 +71,7 @@ struct RaftSnapshotTests {
       if contact == .heartbeatDuringInstall {
         var iterator = publication.makeAsyncIterator()
         try #require(await iterator.next() != nil)
-        let reply = try await follower.append(heartbeat)
+        let reply = try await follower.append(heartbeat, bodies: [])
         #expect(!reply.success)
         #expect(reply.term == boundary.term)
         #expect(reply.rpcId == heartbeat.rpcId)
@@ -86,7 +86,7 @@ struct RaftSnapshotTests {
       #expect(installedStatus.voters == membership.voters.count)
       switch contact {
       case .heartbeatDuringInstall, .heartbeatAfterInstall:
-        let reply = try await follower.append(heartbeat.withRPCId(3, traceHeaders: [:]))
+        let reply = try await follower.append(heartbeat.withRPCId(3, traceHeaders: [:]), bodies: [])
         #expect(reply.success)
         #expect(reply.term == boundary.term)
       case .higherTermVote:
@@ -181,7 +181,7 @@ struct RaftSnapshotTests {
       let requestID = UUID()
       let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 1, removed: false, outcome: nil)
       try await writer.write(RaftSnapshotFile.Receipt(id: requestID, result: receipt))
-      let image = try await writer.finish(values: valueCount, receipts: 1)
+      let image = try await writer.finish(values: valueCount, receipts: 1, stateGeneration: 0)
       try await storage.sealSnapshotDraft(draft)
       try #require(image.length > 32 * 1024 * 1024)
 
@@ -259,7 +259,7 @@ struct RaftSnapshotTests {
       let draft = try await storage.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
       try await writer.write(Header(version: 2, index: 1, term: 1, membership: membership, retiredVoterCount: 0))
-      let image = try await writer.finish(values: 0, receipts: 0)
+      let image = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
       try await storage.sealSnapshotDraft(draft)
       await #expect(throws: RaftServiceError.invalidState) {
         try await storage.withSnapshotHandle(image) { file in try await RaftSnapshotFile.read(image, from: file) }

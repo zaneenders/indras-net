@@ -49,7 +49,7 @@ struct SnapshotTests {
     try #require(leader.needsSnapshot(for: "c"))
     let request = InstallSnapshot.Args(
       term: 1, rpcId: 42, leaderId: "a", lastIncludedIndex: 1, lastIncludedTerm: 1, offset: 0, totalLength: 1,
-      checksum: Data(repeating: 0, count: InstallSnapshot.Args.checksumLength), data: Data([1]))
+      checksum: Data([0]), data: Data([1]))
     let irrelevant: [InstallSnapshot.Reply] = [
       .init(term: 9, rpcId: 41, lastIncludedIndex: 1, nextOffset: 1, installed: true),
       .init(term: 1, rpcId: 42, lastIncludedIndex: 2, nextOffset: 1, installed: true),
@@ -89,7 +89,7 @@ struct SnapshotTests {
     let initial = candidate.persistentState
     let stale = InstallSnapshot.Args(
       term: 1, rpcId: 1, leaderId: "b", lastIncludedIndex: 1, lastIncludedTerm: 1, offset: 0, totalLength: 1,
-      checksum: Data(repeating: 0, count: InstallSnapshot.Args.checksumLength), data: Data([1]))
+      checksum: Data([0]), data: Data([1]))
     let acceptedStale = candidate.receiveInstallSnapshot(stale)
     #expect(!acceptedStale)
     #expect(candidate.persistentState == initial)
@@ -124,7 +124,7 @@ struct SnapshotTests {
     #expect(follower.entry(at: 1) == nil)
     #expect(follower.term(at: 2) == 1)
     #expect(follower.entry(at: 3) == tail)
-    try follower.persistentState.validate(node: "a", previouslyValidatedSnapshot: nil)
+    try follower.persistentState.validate(previouslyValidatedSnapshot: nil)
 
     let probe = AppendEntries.Args(
       term: 2, leaderId: "b", prevLogIndex: 1, prevLogTerm: 1, entries: [],
@@ -156,7 +156,7 @@ struct SnapshotTests {
     #expect(follower.commitIndex == 2)
     #expect(follower.lastApplied == 2)
     let installed = follower.persistentState
-    try installed.validate(node: "a", previouslyValidatedSnapshot: nil)
+    try installed.validate(previouslyValidatedSnapshot: nil)
 
     let stale = RaftSnapshot(
       lastIncludedIndex: 1, lastIncludedTerm: 1, applicationState: Data([1]), requests: [],

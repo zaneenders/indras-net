@@ -84,13 +84,9 @@ struct Figure8Tests {
     try #require(cluster.nodes["s1"]?.role == .leader)
     #expect(cluster.nodes["s1"]?.currentTerm == 2)
 
-    // A full replication batch lets S3 receive index 2 separately from the term-four barrier.
-    let request = RequestIdentity(client: "client", requestId: 2)
-    let empty = LogEntry(term: 2, command: Data(), request: request, isNoOp: false)
-    let available =
-      Int(RaftLimits.maximumPayloadLength) - AppendEntries.Args.basePayloadLength(leaderId: "s1")
-      - empty.encodedLength
-    let original = ClientSubmit.Args(requestId: 2, command: Data(repeating: 2, count: available), traceHeaders: [:])
+    // Deliver the inherited entry separately from the term-four barrier.
+    cluster.appendBatchSize = 1
+    let original = ClientSubmit.Args(requestId: 2, command: Data([2]), traceHeaders: [:])
     cluster.partition = ["s1", "s2"]
     try cluster.submit(original, to: "s1")
     try cluster.deliverPending()

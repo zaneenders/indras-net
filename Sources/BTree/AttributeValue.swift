@@ -1,10 +1,8 @@
-package import struct Foundation.Data
+public import struct Foundation.Data
 
-package typealias Document = [String: AttributeValue]
+public typealias Document = [String: AttributeValue]
 
-package enum AttributeValue: DiskBTreeValue, Equatable {
-  package static let diskSchemaID = "indras:attribute-value:v1"
-
+public enum AttributeValue: Codable, Equatable, Sendable {
   case string(String)
   case bool(Bool)
   case null
@@ -29,4 +27,8 @@ package enum AttributeValue: DiskBTreeValue, Equatable {
     case list = "l"
     case map = "m"
   }
+}
+
+extension AttributeValue: DiskBTreeValue {
+  package static let diskSchemaID = "indras:attribute-value:v1"
 }

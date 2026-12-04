@@ -60,34 +60,17 @@ struct ClientSubmissionTests {
     #expect(leader.entry(at: 2)?.request == RequestIdentity(client: "second", requestId: 7))
   }
 
-  @Test func payloadLimitIncludesTheRequestIdentityAndLongestMemberID() throws {
-    let reader = "longer-reader-id"
-    let membership = ClusterMembership(
-      voters: ["a", "b", "c"], oldVoters: nil, readers: [reader], retiredVoters: [], operation: nil)
-    var leader = RaftFixture.follower(membership: membership, term: 0, entries: [], commitIndex: 0)
+  @Test func acceptsOpaqueCommandsIndependentlyOfTransportSize() throws {
+    var leader = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 0, entries: [], commitIndex: 0)
     _ = try RaftFixture.elect(&leader)
-    let identity = RequestIdentity(client: "longer-client-id", requestId: 1)
-    let empty = LogEntry(term: 1, command: Data(), request: identity, isNoOp: false)
-    let available =
-      Int(RaftLimits.maximumPayloadLength) - AppendEntries.Args.basePayloadLength(leaderId: reader)
-      - empty.encodedLength
-    let initial = leader.persistentState
-    let oversize = ClientSubmit.Args(requestId: 1, command: Data(repeating: 1, count: available + 1), traceHeaders: [:])
-    let rejected = leader.receiveClientSubmit(identity.client, oversize)
+    let request = ClientSubmit.Args(
+      requestId: 1, command: Data(repeating: 1, count: 2 * 1_024 * 1_024), traceHeaders: [:])
+    let accepted = leader.receiveClientSubmit("client", request)
     #expect(
-      rejected == [
-        .sendClientSubmitReply(
-          to: identity.client,
-          reply: .init(requestId: 1, status: .commandTooLarge, leaderId: nil, logIndex: 0, result: nil))
-      ])
-    #expect(leader.persistentState == initial)
-
-    let fits = ClientSubmit.Args(requestId: 1, command: Data(repeating: 1, count: available), traceHeaders: [:])
-    let accepted = leader.receiveClientSubmit(identity.client, fits)
-    #expect(
-      Array(accepted.prefix(2)) == [.persist, .clientWriteAppended(logIndex: 1, requestId: 1, client: identity.client)])
-    #expect(leader.entry(at: 1)?.command == fits.command)
+      Array(accepted.prefix(2)) == [.persist, .clientWriteAppended(logIndex: 1, requestId: 1, client: "client")])
+    #expect(leader.entry(at: 1)?.command == request.command)
     #expect(leader.commitIndex == 0)
+    try leader.persistentState.validate(previouslyValidatedSnapshot: nil)
   }
 
   @Test(arguments: [false, true])

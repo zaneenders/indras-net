@@ -37,28 +37,32 @@ struct RaftForward: Codable, Sendable {
 
 package enum StoreService: Sendable {
   package static let maximumWorkerSlots = 128
-  package static let install: ServiceInstaller = RaftService.installer(beforeSnapshotReply: nil)
+  package static let install: ServiceInstaller = RaftService.installer(hooks: nil)
 }
 
 distributed actor RaftService {
   typealias ActorSystem = TCPActorSystem
   typealias SnapshotReplyHook = @Sendable (InstallSnapshot.Args, InstallSnapshot.Reply) async -> Void
+  struct TransferHooks: Sendable {
+    let beforeSnapshotReply: SnapshotReplyHook?
+    let beforeBodyReceive: (@Sendable () async -> Void)?
+  }
   static let key = ServiceKey<RaftService>(RaftStatus.serviceName)
 
   private let host: RaftHost
   private let transport: RaftTransport
-  private let beforeSnapshotReply: SnapshotReplyHook?
+  private let hooks: TransferHooks?
 
   private init(
-    actorSystem: TCPActorSystem, host: RaftHost, transport: RaftTransport, beforeSnapshotReply: SnapshotReplyHook?
+    actorSystem: TCPActorSystem, host: RaftHost, transport: RaftTransport, hooks: TransferHooks?
   ) {
     self.actorSystem = actorSystem
     self.host = host
     self.transport = transport
-    self.beforeSnapshotReply = beforeSnapshotReply
+    self.hooks = hooks
   }
 
-  static func installer(beforeSnapshotReply: SnapshotReplyHook?) -> ServiceInstaller {
+  static func installer(hooks: TransferHooks?) -> ServiceInstaller {
     { context in
       let transport = RaftTransport(
         receptionist: context.receptionist, system: context.actorSystem, cluster: context.cluster,
@@ -95,20 +99,20 @@ distributed actor RaftService {
         }
       try await activate(
         directory: FilePath(directory), mode: mode, context: context, transport: transport,
-        beforeSnapshotReply: beforeSnapshotReply)
+        hooks: hooks)
     }
   }
 
   private static func activate(
     directory: FilePath, mode: RaftStartMode, context: ServiceContext, transport: RaftTransport,
-    beforeSnapshotReply: SnapshotReplyHook?
+    hooks: TransferHooks?
   ) async throws {
     let node = context.nodeID.uuidString
     let host = try await RaftHost.open(
       in: directory, node: node, cluster: context.cluster, storeID: context.storeID.uuidString,
       mode: mode, beforeSnapshotCommit: nil)
     let service = RaftService(
-      actorSystem: context.actorSystem, host: host, transport: transport, beforeSnapshotReply: beforeSnapshotReply)
+      actorSystem: context.actorSystem, host: host, transport: transport, hooks: hooks)
     do {
       try transport.pin(host.identity)
       try await context.onShutdown { await host.stop() }
@@ -158,10 +162,20 @@ distributed actor RaftService {
   }
 
   distributed func append(
-    _ request: AppendEntries.Args, identity: RaftIdentity
-  ) async throws -> AppendEntries.Reply {
+    _ request: RaftAppendRequest, bodies: RaftBodyTransfer?, identity: RaftIdentity
+  ) async throws -> RaftAppendResponse {
     try validateIdentity(identity)
-    return try await host.append(request)
+    var received: [Data] = []
+    if let bodies {
+      received = try await RaftTransport.timed(until: .now + RaftBodyTransfer.timeout) { [actorSystem, hooks] in
+        try await bodies.receive(using: actorSystem.transfers, beforeReceive: hooks?.beforeBodyReceive)
+      }
+    }
+    do {
+      return .appended(try await host.append(request.arguments, bodies: received))
+    } catch let missing as MissingValueBodies {
+      return .missing(missing.references)
+    }
   }
 
   distributed func install(
@@ -169,7 +183,7 @@ distributed actor RaftService {
   ) async throws -> InstallSnapshot.Reply {
     try validateIdentity(identity)
     let reply = try await host.install(request, now: { .now })
-    await beforeSnapshotReply?(request, reply)
+    await hooks?.beforeSnapshotReply?(request, reply)
     return reply
   }
 

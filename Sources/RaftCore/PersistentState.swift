@@ -27,7 +27,7 @@ package struct PersistentState: Codable, Equatable, Sendable {
 
 extension PersistentState {
   /// Storage may reuse an unchanged snapshot from a previously validated state.
-  package func validate(node: PeerId, previouslyValidatedSnapshot: RaftSnapshot?) throws {
+  package func validate(previouslyValidatedSnapshot: RaftSnapshot?) throws {
     try initialMembership?.validate()
     guard initialMembership?.isJoint != true else { throw StateValidationError.invalidState }
     guard !log.isEmpty, logBaseIndex < LogIndex.max - LogIndex(log.count),
@@ -62,9 +62,7 @@ extension PersistentState {
     var configurationIndex = logBaseIndex
     var previousTerm = boundaryTerm
     for (offset, entry) in log.enumerated().dropFirst() {
-      guard entry.term > 0, entry.term >= previousTerm, entry.term <= currentTerm,
-        AppendEntries.Args.basePayloadLength(leaderId: node) + entry.encodedLength
-          <= Int(RaftLimits.maximumPayloadLength)
+      guard entry.term > 0, entry.term >= previousTerm, entry.term <= currentTerm
       else { throw StateValidationError.invalidState }
       if let delta = entry.membership {
         try delta.validate()

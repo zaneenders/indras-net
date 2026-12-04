@@ -41,7 +41,6 @@ package struct RaftSnapshot: Codable, Equatable, Sendable {
     var identities: Set<RequestIdentity> = []
     for request in requests {
       guard request.index > 0, request.index <= lastIncludedIndex,
-        request.result.count <= Int(RaftLimits.maximumPayloadLength) - 35,
         identities.insert(request.identity).inserted
       else { throw StateValidationError.invalidState }
     }

@@ -23,6 +23,16 @@ package struct DiskBTree<Partition: DiskBTreeKey, SortKey: DiskBTreeKey, Value: 
     _ = try DiskPage<Partition, SortKey>.record(for: .init(partition: partition, sortKey: sortKey), value: value)
   }
 
+  package static func validateInlineRecord(
+    _ value: Value, for partition: Partition, sortKey: SortKey
+  ) throws(DiskBTreeError) {
+    let record = try DiskPage<Partition, SortKey>.record(
+      for: .init(partition: partition, sortKey: sortKey), value: value)
+    guard record.size <= DiskPageFormat.inlineLimit else {
+      throw .recordTooLarge(encodedBytes: record.size, maximumBytes: DiskPageFormat.inlineLimit)
+    }
+  }
+
   package static func create(in directory: FilePath) async throws(DiskBTreeError) -> Self {
     let schema = Self.persistedSchema
     try await DiskPager.create(at: directory, schema: schema)
@@ -98,8 +108,11 @@ extension DiskBTree {
       try await reader.value(for: partition, sortKey: sortKey)
     }
 
-    package func scan(partition: Partition, after: SortKey?, limit: Int) async throws(DiskBTreeError) -> ScanPage {
-      try await reader.scan(partition: partition, after: after, limit: limit)
+    /// Includes the first matching row even when it alone exceeds the byte budget.
+    package func scan(partition: Partition, range: Range<SortKey>?, after: SortKey?, limit: Int, byteLimit: Int)
+      async throws(DiskBTreeError) -> ScanPage
+    {
+      try await reader.scan(partition: partition, range: range, after: after, limit: limit, byteLimit: byteLimit)
     }
   }
 
@@ -138,8 +151,10 @@ extension DiskBTree {
       try await reader.value(for: partition, sortKey: sortKey)
     }
 
-    package func scan(partition: Partition, after: SortKey?, limit: Int) async throws(DiskBTreeError) -> ScanPage {
-      try await reader.scan(partition: partition, after: after, limit: limit)
+    package func scan(partition: Partition, range: Range<SortKey>?, after: SortKey?, limit: Int, byteLimit: Int)
+      async throws(DiskBTreeError) -> ScanPage
+    {
+      try await reader.scan(partition: partition, range: range, after: after, limit: limit, byteLimit: byteLimit)
     }
 
     @discardableResult
@@ -158,11 +173,21 @@ extension DiskBTree {
     private mutating func replaceValue(_ value: Value?, for key: Key) async throws(DiskBTreeError) -> Value? {
       let (leaf, path) = try await reader.lookupLeaf(for: key)
       var replacement = leaf
-      let record = try value.map { value throws(DiskBTreeError) in try Page.record(for: key, value: value) }
+      var batch = try pager.beginBatch()
+      let record = try value.map { value throws(DiskBTreeError) in
+        try DiskOverflow.store(Page.record(for: key, value: value), using: pager, in: &batch)
+      }
       let old = replacement.replace(record, for: key)
       guard record != nil || old != nil else { return nil }
-      let previous = try old.map { record throws(DiskBTreeError) in try reader.decode(record, path: path) }
-      try await apply(replacement, path: path, rebalance: (record?.size ?? 0) < (old?.size ?? 0))
+      let previous: Value?
+      if let old {
+        let decoded = try await reader.decode(old, path: path)
+        previous = decoded.value
+        for id in decoded.pages { batch.retire(id) }
+      } else {
+        previous = nil
+      }
+      try await apply(replacement, path: path, rebalance: (record?.size ?? 0) < (old?.size ?? 0), batch: batch)
       return previous
     }
 
@@ -175,9 +200,8 @@ extension DiskBTree {
     }
 
     private mutating func apply(
-      _ leaf: Leaf, path: [Reader.Ancestor], rebalance: Bool
+      _ leaf: Leaf, path: [Reader.Ancestor], rebalance: Bool, batch: consuming DiskPager.Batch
     ) async throws(DiskBTreeError) {
-      var batch = try pager.beginBatch()
       var page = Page.leaf(leaf)
       for step in path.reversed() {
         var branch = step.branch
@@ -224,7 +248,7 @@ extension DiskBTree {
         }
       }
 
-      try await pager.apply(batch, root: rootPageID)
+      try await pager.apply(consume batch, root: rootPageID)
     }
 
     private func rebalanceSiblings(

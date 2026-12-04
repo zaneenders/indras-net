@@ -130,14 +130,12 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
     let knownPeers = members.union(retiredVoters)
     guard !voters.isEmpty, oldVoters?.isEmpty != true,
       oldVoters == nil || oldVoters != voters,
-      readers.isDisjoint(with: allVoters), retiredVoters.isDisjoint(with: members), members.count <= 1_024,
-      knownPeers.allSatisfy({
-        (1...512).contains($0.utf8.count) && $0.utf8.allSatisfy { (33...126).contains($0) }
-      })
+      readers.isDisjoint(with: allVoters), retiredVoters.isDisjoint(with: members),
+      knownPeers.allSatisfy({ !$0.isEmpty })
     else { throw StateValidationError.invalidState }
     if let operation {
       let intent = operation.intent
-      guard intent.digest.count == 32, !intent.targetVoters.isEmpty, !intent.oldVoters.isEmpty,
+      guard !intent.targetVoters.isEmpty, !intent.oldVoters.isEmpty,
         intent.oldVoters.union(intent.targetVoters).isSubset(of: knownPeers)
       else { throw StateValidationError.invalidState }
       switch operation {
@@ -153,18 +151,6 @@ package struct ClusterMembership: Codable, Equatable, Sendable {
         guard !isJoint, voters == intent.targetVoters else { throw StateValidationError.invalidState }
       }
     }
-  }
-
-  package var encodedLength: Int {
-    let intentLength =
-      operation.map { operation in
-        72 + operation.intent.oldVoters.reduce(0) { $0 + 4 + $1.utf8.count }
-          + operation.intent.targetVoters.reduce(0) { $0 + 4 + $1.utf8.count }
-      } ?? 0
-    return intentLength + 13 + voters.reduce(0) { $0 + 4 + $1.utf8.count }
-      + readers.reduce(0) { $0 + 4 + $1.utf8.count }
-      + (oldVoters.map { 4 + $0.reduce(0) { $0 + 4 + $1.utf8.count } } ?? 0)
-      + retiredVoters.reduce(0) { $0 + 4 + $1.utf8.count }
   }
 }
 

@@ -1,28 +1,10 @@
-package import BTree
+import BTree
 import Foundation
+package import IndraRuntime
 
-package enum RaftValue: Codable, Sendable, Equatable {
-  case string(String)
-  case document(Document)
+package typealias RaftValue = StateValue
 
-  // Text keeps its original wire and disk encoding, including log receipt digests.
-  package init(from decoder: any Decoder) throws {
-    let container = try decoder.singleValueContainer()
-    if let text = try? container.decode(String.self) {
-      self = .string(text)
-    } else {
-      self = .document(try container.decode(Document.self))
-    }
-  }
-
-  package func encode(to encoder: any Encoder) throws {
-    var container = encoder.singleValueContainer()
-    switch self {
-    case .string(let text): try container.encode(text)
-    case .document(let document): try container.encode(document)
-    }
-  }
-
+extension StateValue {
   package init(documentJSON: String) throws {
     let entries = try JSONDecoder().decode([String: JSONAttribute].self, from: Data(documentJSON.utf8))
     self = .document(entries.mapValues(\.value))

@@ -1,3 +1,4 @@
+import BTree
 import Foundation
 import NIOCore
 import Networking
@@ -24,9 +25,9 @@ struct RaftForwardingTests {
       let tower = try await Daemon.start(
         name: "tower", id: towerID, root: root, seeds: [], storeID: towerID,
         hosting: .replica(directory: root.appending("tower-store").string, startup: .bootstrap),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await tower.stop() }
-      let document = try RaftValue(documentJSON: #"{"details":{"active":true},"items":[1,null,"one"]}"#)
+      let document = RaftValue.document(["body": .string(String(repeating: "文", count: 24_000)), "active": .bool(true)])
       let original = RaftRequest.put(key: "initial", value: document, requestID: UUID())
       let receipt = try await tower.forward(original, to: nil)
       for index in 1..<RaftHost.snapshotInterval {
@@ -47,13 +48,13 @@ struct RaftForwardingTests {
       let alpha = try await Daemon.start(
         name: "alpha", id: UUID(), root: root, seeds: [tower.address], storeID: towerID,
         hosting: .replica(directory: root.appending("alpha-store").string, startup: .join(bootstrapNode: towerID)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await alpha.stop() }
       let beta = try await Daemon.start(
         name: "beta", id: UUID(), root: root, seeds: [tower.address, alpha.address],
         storeID: towerID,
         hosting: .replica(directory: root.appending("beta-store").string, startup: .join(bootstrapNode: towerID)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await beta.stop() }
       for learner in [alpha, beta] {
         _ = try await tower.forward(.changeMembership(.add(learner.node.id), requestID: UUID()), to: nil)
@@ -74,7 +75,7 @@ struct RaftForwardingTests {
       let gamma = try await Daemon.start(
         name: "gamma", id: UUID(), root: root, seeds: [beta.address], storeID: towerID,
         hosting: .replica(directory: root.appending("gamma-store").string, startup: .join(bootstrapNode: towerID)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await gamma.stop() }
       _ = try await tower.forward(.changeMembership(.add(gamma.node.id), requestID: UUID()), to: nil)
       for replica in [tower, alpha, beta, gamma] {
@@ -139,7 +140,7 @@ struct RaftForwardingTests {
         name: "delta", id: UUID(), root: root, seeds: [alpha.address, tower.address],
         storeID: towerID,
         hosting: .replica(directory: root.appending("delta-store").string, startup: .join(bootstrapNode: towerID)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await delta.stop() }
       let addition = RaftRequest.changeMembership(.add(delta.node.id), requestID: UUID())
       let added = try await beta.forward(addition, to: nil)
@@ -150,6 +151,16 @@ struct RaftForwardingTests {
           $0.voters == 5 && $0.configuration?.previousVoters == nil
         }
       }
+      let client = try await beta.context.state
+      let body = String(repeating: "n", count: 65_536)
+      var batch = StateBatch()
+      batch.put("note/1", value: body)
+      batch.put("note/2", value: body)
+      let batchID = UUID()
+      try await client.commit(batch, requestID: batchID)
+      let range = "note/"..<"note0"
+      let first = try await client.scan(in: range, after: nil, limit: 1)
+      let continuation = try #require(first.nextCursor)
       let dropID = UUID()
       let removal = RaftRequest.changeMembership(.drop([towerID]), requestID: dropID)
       let removed = try await beta.forward(removal, to: nil)
@@ -169,6 +180,11 @@ struct RaftForwardingTests {
 
       #expect(try await beta.forward(.get(key: "initial"), to: nil) == .value(document))
       #expect(try await beta.forward(.get(key: "key-1"), to: nil) == .value(.string("rewrite-\(snapshotIndex - 1)")))
+      try await client.commit(batch, requestID: batchID)
+      let last = try await client.scan(in: range, after: continuation, limit: 1)
+      #expect(last.entries == [StateEntry(key: "note/2", value: .string(body))])
+      #expect(last.nextCursor == nil)
+      #expect(try await client.values(for: ["initial", "note/1"]) == ["initial": document, "note/1": .string(body)])
       _ = try await beta.forward(.put(key: "initial", value: .string("after failover"), requestID: UUID()), to: nil)
       #expect(try await beta.forward(original, to: nil) == receipt)
       #expect(try await alpha.forward(addition, to: nil) == added)
@@ -177,6 +193,75 @@ struct RaftForwardingTests {
         try await gamma.forward(.changeMembership(.drop([alpha.node.id]), requestID: dropID), to: nil)
       }
       #expect(try await alpha.forward(.get(key: "initial"), to: nil) == .value(.string("after failover")))
+    }
+  }
+
+  @Test func heartbeatsKeepQuorumDuringDelayedValueTransfer() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let leaderStore = root.appending("leader-store")
+      let followerStore = root.appending("follower-store")
+      for store in [leaderStore, followerStore] {
+        try await FileSystem.shared.createDirectory(
+          at: store, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+      }
+      let id = UUID()
+      let leader = try await Daemon.start(
+        name: "leader", id: id, root: root, seeds: [], storeID: id,
+        hosting: .replica(directory: leaderStore.string, startup: .bootstrap), hooks: nil)
+      defer { await leader.stop() }
+      let (started, signal) = AsyncStream<Void>.makeStream()
+      let (release, resume) = AsyncStream<Void>.makeStream()
+      let follower = try await Daemon.start(
+        name: "follower", id: UUID(), root: root, seeds: [leader.address], storeID: id,
+        hosting: .replica(directory: followerStore.string, startup: .join(bootstrapNode: id)),
+        hooks: .init(
+          beforeSnapshotReply: nil,
+          beforeBodyReceive: {
+            signal.yield(())
+            for await _ in release { break }
+          }))
+      defer { await follower.stop() }
+      _ = try await leader.forward(.changeMembership(.add(follower.node.id), requestID: UUID()), to: nil)
+      let before = try await leader.raftStatus()
+      try #require(before.voters == 2)
+      _ = try await follower.waitForStatus(timeout: .seconds(5)) { $0.appliedIndex == before.commitIndex }
+
+      let value = RaftValue.string(String(repeating: "v", count: 512 * 1024))
+      let requestID = UUID()
+      let put = RaftRequest.put(key: "pending", value: value, requestID: requestID)
+      async let write = {
+        defer { signal.finish() }
+        return try await NodeControl.command(
+          RaftForward.commandName, input: RaftForward(peer: nil, group: nil, request: put),
+          returning: RaftReply.self, socket: leader.socket, timeout: .seconds(10))
+      }()
+      defer { resume.finish() }
+      var transfers = started.makeAsyncIterator()
+      try #require(await transfers.next() != nil)
+      try await Task.sleep(for: .milliseconds(1700))
+
+      let during = try await leader.raftStatus()
+      #expect(during.role == "leader")
+      #expect(during.term == before.term)
+      #expect(during.commitIndex == before.commitIndex)
+      let voter = try await follower.raftStatus()
+      #expect(voter.role == "follower")
+      #expect(voter.term == before.term)
+      #expect(voter.appliedIndex == before.commitIndex)
+      #expect(try await leader.forward(.get(key: "pending"), to: nil) == .value(nil))
+
+      resume.finish()
+      guard case .applied(let receipt) = try await write else {
+        Issue.record("Expected the pending write to commit")
+        return
+      }
+      #expect(receipt.requestID == requestID)
+      #expect(receipt.index == before.commitIndex + 1)
+      let caughtUp = try await follower.waitForStatus(timeout: .seconds(5)) { $0.appliedIndex == receipt.index }
+      #expect(caughtUp.term == before.term)
+      #expect(try await leader.forward(.get(key: "pending"), to: nil) == .value(value))
     }
   }
 
@@ -202,13 +287,13 @@ struct RaftForwardingTests {
 
       let leader = try await Daemon.start(
         name: "leader", id: leaderID, root: root, seeds: [], storeID: leaderID,
-        hosting: .replica(directory: leaderDirectory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: leaderDirectory.string, startup: .bootstrap), hooks: nil)
       defer { await leader.stop() }
       let (chunks, resume, beforeSnapshotReply) = Self.pauseFirstSnapshotReply()
       let follower = try await Daemon.start(
         name: "follower", id: followerID, root: root, seeds: [leader.address], storeID: leaderID,
         hosting: .replica(directory: followerDirectory.string, startup: .join(bootstrapNode: leaderID)),
-        beforeSnapshotReply: beforeSnapshotReply)
+        hooks: .init(beforeSnapshotReply: beforeSnapshotReply, beforeBodyReceive: nil))
       defer {
         resume.finish()
         await follower.stop()
@@ -280,7 +365,7 @@ struct RaftForwardingTests {
         let daemon = try await Daemon.start(
           name: replica.name, id: replica.id, root: root, seeds: running.map(\.address),
           storeID: replicas[0].id,
-          hosting: .replica(directory: replica.directory.string, startup: startup), beforeSnapshotReply: nil)
+          hosting: .replica(directory: replica.directory.string, startup: startup), hooks: nil)
         running.append(daemon)
       }
       let elected = try await running[0].waitForStatus(timeout: .seconds(15)) { $0.leader != nil }
@@ -313,7 +398,8 @@ struct RaftForwardingTests {
       let (chunks, resume, beforeSnapshotReply) = Self.pauseFirstSnapshotReply()
       let returned = try await Daemon.start(
         name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address, otherVoters[1].address],
-        storeID: replicas[0].id, hosting: offline.context.replicaHosting, beforeSnapshotReply: beforeSnapshotReply)
+        storeID: replicas[0].id, hosting: offline.context.replicaHosting,
+        hooks: .init(beforeSnapshotReply: beforeSnapshotReply, beforeBodyReceive: nil))
       defer {
         resume.finish()
         await returned.stop()
@@ -387,14 +473,14 @@ struct RaftForwardingTests {
     for index in 0..<valueCount {
       try await writer.write(RaftSnapshotValue(key: "seed-\(index)", value: value))
     }
-    let image = try await writer.finish(values: valueCount, receipts: 0)
+    let image = try await writer.finish(values: valueCount, receipts: 0, stateGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
     let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
     let state = PersistentState(
       currentTerm: boundary.term, votedFor: nil, log: [LogEntry(term: boundary.term, membership: boundary.membership)],
       commitIndex: boundary.index, logBaseIndex: boundary.index, snapshot: boundary.consensusSnapshot,
       initialMembership: initial)
-    try await storage.persist(state, replacing: previous, snapshot: .install(file), beforeCommit: nil)
+    try await storage.persist(state, replacing: previous, bodies: [:], snapshot: .install(file), beforeCommit: nil)
   }
 
   private static func pauseFirstSnapshotReply() -> (
@@ -447,7 +533,7 @@ struct RaftForwardingTests {
       let store = UUID()
       let host = try await Daemon.start(
         name: "host", id: UUID(), root: root, seeds: [], storeID: store,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await host.stop() }
       let listener = try await TCP.listen(host: "127.0.0.1", port: 0)
       let probes = Mutex(0)
@@ -506,11 +592,11 @@ struct RaftForwardingTests {
       let storeID = UUID()
       let host = try await Daemon.start(
         name: "host", id: UUID(), root: root, seeds: [], storeID: storeID,
-        hosting: .replica(directory: store.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: store.string, startup: .bootstrap), hooks: nil)
       defer { await host.stop() }
       let client = try await Daemon.start(
         name: "client", id: UUID(), root: root, seeds: [host.address], storeID: storeID,
-        hosting: .client(bootstrapNode: host.node.id), beforeSnapshotReply: nil)
+        hosting: .client(bootstrapNode: host.node.id), hooks: nil)
       defer { await client.stop() }
       try await client.waitForRaft(on: host.node)
 
@@ -520,7 +606,7 @@ struct RaftForwardingTests {
         at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       let other = try await Daemon.start(
         name: "other", id: UUID(), root: root, seeds: [client.address], storeID: otherStore,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await other.stop() }
       try await client.waitForRaft(on: other.node)
       let configured = try await RaftClient.configuredStore(socket: client.socket)
@@ -625,12 +711,12 @@ struct RaftForwardingTests {
       let state = PersistentState(
         currentTerm: 1, votedFor: peer, log: .sentinel + [entry], commitIndex: 1,
         logBaseIndex: 0, snapshot: nil, initialMembership: initial)
-      try await storage.persist(state, replacing: storage.load().state, snapshot: nil, beforeCommit: nil)
+      try await storage.persist(state, replacing: storage.load().state, bodies: [:], snapshot: nil, beforeCommit: nil)
       try await storage.close()
 
       let host = try await Daemon.start(
         name: "origin", id: origin, root: root, seeds: [], storeID: origin,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await host.stop() }
       for _ in 0..<2 {
         await #expect(throws: StoreMembershipError.timedOut) {
@@ -641,7 +727,7 @@ struct RaftForwardingTests {
       let replica = try await Daemon.start(
         name: "learner", id: learner, root: root, seeds: [host.address], storeID: origin,
         hosting: .replica(directory: replicaDirectory.string, startup: .join(bootstrapNode: origin)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await replica.stop() }
       try await host.waitForRaft(on: replica.node)
       let fresh = UUID()
@@ -666,12 +752,12 @@ struct RaftForwardingTests {
       }
       let other = try await Daemon.start(
         name: "independent", id: UUID(), root: root, seeds: [], storeID: storeID,
-        hosting: .replica(directory: otherDirectory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: otherDirectory.string, startup: .bootstrap), hooks: nil)
       defer { await other.stop() }
       let joiner = try await Daemon.start(
         name: "joiner", id: UUID(), root: root, seeds: [other.address], storeID: storeID,
         hosting: .replica(directory: joinDirectory.string, startup: .join(bootstrapNode: origin)),
-        beforeSnapshotReply: nil)
+        hooks: nil)
       defer { await joiner.stop() }
       try await joiner.waitForRaft(on: other.node)
       let local = try await joiner.raftStatus()
@@ -683,7 +769,7 @@ struct RaftForwardingTests {
 
       let original = try await Daemon.start(
         name: "original", id: origin, root: root, seeds: [joiner.address], storeID: storeID,
-        hosting: .replica(directory: originDirectory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: originDirectory.string, startup: .bootstrap), hooks: nil)
       defer { await original.stop() }
       try await joiner.waitForRaft(on: original.node)
       let state = try await joiner.context.state
@@ -722,11 +808,11 @@ struct RaftForwardingTests {
       }
       let original = try await Daemon.start(
         name: "original", id: UUID(), root: root, seeds: [], storeID: storeID,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await original.stop() }
       let client = try await Daemon.start(
         name: "client", id: UUID(), root: root, seeds: [original.address], storeID: storeID,
-        hosting: .client(bootstrapNode: original.node.id), beforeSnapshotReply: nil)
+        hosting: .client(bootstrapNode: original.node.id), hooks: nil)
       defer { await client.stop() }
       try await client.waitForRaft(on: original.node)
       let request = RaftRequest.put(key: "message", value: .string("saved"), requestID: UUID())
@@ -735,11 +821,11 @@ struct RaftForwardingTests {
       await original.stop()
 
       let restarted = try await Daemon.launch(
-        configurationPath: root.appending("client.json").string, socket: client.socket, beforeSnapshotReply: nil)
+        configurationPath: root.appending("client.json").string, socket: client.socket, hooks: nil)
       defer { await restarted.stop() }
       let other = try await Daemon.start(
         name: "independent", id: UUID(), root: root, seeds: [restarted.address], storeID: storeID,
-        hosting: .replica(directory: otherDirectory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: otherDirectory.string, startup: .bootstrap), hooks: nil)
       defer { await other.stop() }
       try await restarted.waitForRaft(on: other.node)
       let state = try await restarted.context.state
@@ -751,7 +837,7 @@ struct RaftForwardingTests {
 
       let restored = try await Daemon.start(
         name: "original", id: original.node.id, root: root, seeds: [restarted.address], storeID: storeID,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await restored.stop() }
       try await restarted.waitForRaft(on: restored.node)
       #expect(try await restarted.forward(request, to: nil) == receipt)
@@ -770,7 +856,7 @@ struct RaftForwardingTests {
         at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       let replica = try await Daemon.start(
         name: "origin", id: UUID(), root: root, seeds: [], storeID: store,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), beforeSnapshotReply: nil)
+        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
       defer { await replica.stop() }
       let service = try #require(try await replica.context.receptionist.lookup(RaftService.key).first)
       let before = try await service.status(cluster: Daemon.cluster)
@@ -784,7 +870,9 @@ struct RaftForwardingTests {
         term: before.term, rpcId: 2, leaderId: replica.node.id.uuidString, lastIncludedIndex: 1,
         lastIncludedTerm: before.term, offset: 0, totalLength: 1, checksum: Data(), data: Data())
       await #expect(throws: RaftServiceError.wrongReplica) { try await service.vote(vote, identity: foreign) }
-      await #expect(throws: RaftServiceError.wrongReplica) { try await service.append(heartbeat, identity: foreign) }
+      await #expect(throws: RaftServiceError.wrongReplica) {
+        try await service.append(RaftAppendRequest(heartbeat), bodies: nil, identity: foreign)
+      }
       await #expect(throws: RaftServiceError.wrongReplica) { try await service.install(snapshot, identity: foreign) }
       #expect(try await service.status(cluster: Daemon.cluster) == before)
     }
@@ -802,7 +890,7 @@ struct RaftForwardingTests {
 
     static func start(
       name: String, id: UUID, root: FilePath, seeds: [PeerAddress], storeID: UUID, hosting: ReplicaHosting,
-      beforeSnapshotReply: RaftService.SnapshotReplyHook?
+      hooks: RaftService.TransferHooks?
     ) async throws -> Self {
       let config = root.appending("\(name).json").string
       let socket = root.appending("run").appending("\(name).sock").string
@@ -812,11 +900,11 @@ struct RaftForwardingTests {
         advertisedHost: "127.0.0.1", port: 0, seeds: seeds, probeIntervalMilliseconds: 200,
         requestTimeoutMilliseconds: 1000
       ).save(path: config, overwrite: true)
-      return try await launch(configurationPath: config, socket: socket, beforeSnapshotReply: beforeSnapshotReply)
+      return try await launch(configurationPath: config, socket: socket, hooks: hooks)
     }
 
     static func launch(
-      configurationPath: String, socket: String, beforeSnapshotReply: RaftService.SnapshotReplyHook?
+      configurationPath: String, socket: String, hooks: RaftService.TransferHooks?
     ) async throws -> Self {
       let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(
         bufferingPolicy: .bufferingNewest(1))
@@ -826,7 +914,7 @@ struct RaftForwardingTests {
           try await serveNode(
             configurationPath: configurationPath, socket: socket,
             services: [
-              RaftService.installer(beforeSnapshotReply: beforeSnapshotReply),
+              RaftService.installer(hooks: hooks),
               { context in
                 installed.yield(context)
                 installed.finish()
@@ -930,7 +1018,7 @@ extension RaftForwardingTests {
         let startup: ReplicaStartup = replicas.first.map { .join(bootstrapNode: $0.node.id) } ?? .bootstrap
         let replica = try await Daemon.start(
           name: name, id: UUID(), root: root, seeds: replicas.map(\.address), storeID: storeID,
-          hosting: .replica(directory: directory.string, startup: startup), beforeSnapshotReply: nil)
+          hosting: .replica(directory: directory.string, startup: startup), hooks: nil)
         replicas.append(replica)
         if name != names[0] {
           try await replicas[0].waitForRaft(on: replica.node)
@@ -993,7 +1081,7 @@ extension RaftForwardingTests {
 
       let returned = try await Daemon.start(
         name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address],
-        storeID: storeID, hosting: offline.context.replicaHosting, beforeSnapshotReply: nil)
+        storeID: storeID, hosting: offline.context.replicaHosting, hooks: nil)
       defer { await returned.stop() }
       _ = try await returned.waitForStatus(timeout: .seconds(15)) { $0.leader != nil }
       let finishBy = ContinuousClock.now + .seconds(35)

@@ -116,7 +116,8 @@ struct Benchmark: Sendable {
         var cursor: Int?
         var remaining = (records.count - 1 - partition) / partitionCount + 1
         while remaining > 0 {
-          let page = try await snapshot.scan(partition: partition, after: cursor, limit: scanLimit)
+          let page = try await snapshot.scan(
+            partition: partition, range: nil, after: cursor, limit: scanLimit, byteLimit: .max)
           let expectedCount = min(scanLimit, remaining)
           precondition(page.entries.count == expectedCount, "Scan returned an unexpected number of records")
           for entry in page.entries {

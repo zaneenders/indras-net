@@ -169,7 +169,7 @@ struct DiskBTreeRecordTests {
       let value = try await database.value(for: composed, sortKey: composed)
       #expect(value == "second")
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: composed, after: nil, limit: 2)
+        try await snapshot.scan(partition: composed, range: nil, after: nil, limit: 2, byteLimit: .max)
       }
       let entry = try #require(page.entries.first)
       #expect(page.entries.count == 1)
@@ -303,7 +303,7 @@ struct DiskBTreeRecordTests {
         for key in 3...12 { try await store.removeValue(for: "p", sortKey: key) }
       }
       let page = try await newer.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: 2)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: 2, byteLimit: .max)
       }
       #expect(page.entries.map(\.value) == [original, Annotated(name: "replaced", comment: nil)])
     }
@@ -383,7 +383,7 @@ struct DiskBTreeRecordTests {
         #expect(page.level == 0)
       }
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: 0, after: nil, limit: keys.count)
+        try await snapshot.scan(partition: 0, range: nil, after: nil, limit: keys.count, byteLimit: .max)
       }
       #expect(page.entries.map(\.sortKey) == keys)
       #expect(page.entries.allSatisfy { $0.value == "v" })
@@ -404,10 +404,11 @@ struct DiskBTreeRecordTests {
       }
       let reopened = try await Files.open(in: path)
       try await reopened.withReadSnapshot { snapshot in
-        let first = try await snapshot.scan(partition: "files", after: nil, limit: 1)
+        let first = try await snapshot.scan(partition: "files", range: nil, after: nil, limit: 1, byteLimit: .max)
         #expect(first.entries.map(\.sortKey) == [decomposed])
         #expect(first.entries.map(\.value) == [2])
-        let second = try await snapshot.scan(partition: "files", after: first.nextAfter, limit: 1)
+        let second = try await snapshot.scan(
+          partition: "files", range: nil, after: first.nextAfter, limit: 1, byteLimit: .max)
         #expect(second.entries.map(\.sortKey) == [composed])
         #expect(second.entries.map(\.value) == [1])
       }

@@ -13,9 +13,6 @@ package enum InstallSnapshot: Sendable {
     package let checksum: Data
     package let data: Data
 
-    package static let checksumLength = 32
-    package static func basePayloadLength(leaderId: PeerId) -> Int { 56 + checksumLength + leaderId.utf8.count }
-
     package init(
       term: Term, rpcId: UInt64, leaderId: PeerId, lastIncludedIndex: LogIndex,
       lastIncludedTerm: Term, offset: UInt64, totalLength: UInt64, checksum: Data, data: Data

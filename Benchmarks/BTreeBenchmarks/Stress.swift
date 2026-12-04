@@ -204,7 +204,8 @@ private struct FileIndexStress: Sendable {
         var cursor: String?
         for _ in 0..<3 {
           let start = ContinuousClock.now
-          let page = try await snapshot.scan(partition: partition, after: cursor, limit: scanLimit)
+          let page = try await snapshot.scan(
+            partition: partition, range: nil, after: cursor, limit: scanLimit, byteLimit: .max)
           let duration = start.duration(to: .now)
           if let cursor, let first = page.entries.first, first.sortKey <= cursor {
             throw ValidationError("A scan repeated its cursor.")

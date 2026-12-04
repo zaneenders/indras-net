@@ -34,7 +34,7 @@ import _NIOFileSystem
 
     let reopened = try await Accounts.open(in: path)
     try await reopened.withReadSnapshot { snapshot in
-      let first = try await snapshot.scan(partition: "ACCOUNT#42", after: nil, limit: 1)
+      let first = try await snapshot.scan(partition: "ACCOUNT#42", range: nil, after: nil, limit: 1, byteLimit: .max)
       let file = try #require(first.entries.first)
       #expect(file.sortKey == "FILE#123")
       #expect(file.value["caption"] == nil)
@@ -43,7 +43,7 @@ import _NIOFileSystem
       #expect(file.value["tags"] == originalFile["tags"])
 
       let cursor = try #require(first.nextAfter)
-      let next = try await snapshot.scan(partition: "ACCOUNT#42", after: cursor, limit: 1)
+      let next = try await snapshot.scan(partition: "ACCOUNT#42", range: nil, after: cursor, limit: 1, byteLimit: .max)
       #expect(next.entries.map(\.sortKey) == ["PROFILE"])
       #expect(next.entries.map(\.value) == [profile])
       #expect(next.nextAfter == nil)

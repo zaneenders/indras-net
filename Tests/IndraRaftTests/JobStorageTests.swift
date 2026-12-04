@@ -340,7 +340,7 @@ struct JobStorageTests {
     let committed = PersistentState(
       currentTerm: state.currentTerm, votedFor: state.votedFor, log: state.log + [entry], commitIndex: applied + 1,
       logBaseIndex: state.logBaseIndex, snapshot: state.snapshot, initialMembership: state.initialMembership)
-    try await storage.persist(committed, replacing: state, snapshot: nil, beforeCommit: nil)
+    try await storage.persist(committed, replacing: state, bodies: [:], snapshot: nil, beforeCommit: nil)
   }
 
   @Test func reclaimsKeepABoundedHistoryAndFenceTheOldestToken() async throws {
@@ -426,7 +426,7 @@ struct JobStorageTests {
         currentTerm: state.currentTerm, votedFor: nil, log: [.init(term: state.currentTerm, membership: membership)],
         commitIndex: applied, logBaseIndex: applied, snapshot: boundary.consensusSnapshot, initialMembership: membership
       )
-      try await follower.persist(installed, replacing: empty, snapshot: .install(incoming), beforeCommit: nil)
+      try await follower.persist(installed, replacing: empty, bodies: [:], snapshot: .install(incoming), beforeCommit: nil)
       try await follower.close()
 
       let replica = try await RaftStorage.open(in: path, node: "follower", cluster: "test", storeID: "store")
@@ -452,7 +452,7 @@ struct JobStorageTests {
       var writer = RaftSnapshotFile.Writer(draft: invalidDraft)
       try await writer.writeBoundary(next)
       try await writer.write(JobSnapshotRow(partition: .jobLease, key: running.id.uuidString, row: .id(running.id)))
-      let invalidImage = try await writer.finish(values: 0, receipts: 0)
+      let invalidImage = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
       try await replica.sealSnapshotDraft(invalidDraft)
       let invalidFile = try await replica.withSnapshotHandle(invalidImage) {
         try await RaftSnapshotFile.read(invalidImage, from: $0)
@@ -462,7 +462,7 @@ struct JobStorageTests {
         commitIndex: next.index, logBaseIndex: next.index, snapshot: next.consensusSnapshot,
         initialMembership: membership)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await replica.persist(proposed, replacing: installed, snapshot: .install(invalidFile), beforeCommit: nil)
+        try await replica.persist(proposed, replacing: installed, bodies: [:], snapshot: .install(invalidFile), beforeCommit: nil)
       }
       #expect(try await replica.nextLeaseDeadline() == start + 12)
       #expect(try await replica.receipt(for: batchID)?.outcome == .accepted)

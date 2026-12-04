@@ -85,13 +85,13 @@ package actor DataTransfers {
     let expires = ContinuousClock.now + .seconds(60)
     let expiration = Task { [weak self] in
       do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
-      await self?.expire(ticket.id)
+      await self?.withdraw(ticket.id)
     }
     offers[ticket.id] = Offer(ticket: ticket, peer: peer, expiration: expiration, expires: expires, open: open)
     return ticket
   }
 
-  private func expire(_ id: UUID) { offers.removeValue(forKey: id) }
+  package func withdraw(_ id: UUID) { offers.removeValue(forKey: id)?.expiration.cancel() }
 
   func claim(_ id: UUID, peer: ActorEndpoint) throws -> (TransferTicket, @Sendable () async throws -> TransferBody) {
     guard !stopped, let offer = offers[id], offer.expires > .now, offer.peer == peer else {

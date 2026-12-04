@@ -30,12 +30,12 @@ package enum AppendEntries: Sendable {
     }
   }
 
-  package struct Args: Codable, Equatable, Sendable {
+  package struct Args: Equatable, Sendable {
     package let term: Term
     package let leaderId: PeerId
     package let prevLogIndex: LogIndex
     package let prevLogTerm: Term
-    package let entries: [LogEntry]
+    package let entries: ArraySlice<LogEntry>
     package let leaderCommit: LogIndex
     package let rpcId: UInt64
     package let traceHeaders: [String: String]
@@ -53,7 +53,7 @@ package enum AppendEntries: Sendable {
       leaderId: PeerId,
       prevLogIndex: LogIndex,
       prevLogTerm: Term,
-      entries: [LogEntry],
+      entries: ArraySlice<LogEntry>,
       leaderCommit: LogIndex,
       rpcId: UInt64,
       traceHeaders: [String: String]
@@ -68,8 +68,10 @@ package enum AppendEntries: Sendable {
       self.rpcId = rpcId
     }
 
-    package static func basePayloadLength(leaderId: PeerId) -> Int {
-      48 + leaderId.utf8.count
+    package func prefix(_ count: Int) -> Self {
+      Self(
+        term: term, leaderId: leaderId, prevLogIndex: prevLogIndex, prevLogTerm: prevLogTerm,
+        entries: entries.prefix(count), leaderCommit: leaderCommit, rpcId: rpcId, traceHeaders: traceHeaders)
     }
 
     package func withRPCId(_ rpcId: UInt64, traceHeaders: [String: String]) -> Self {

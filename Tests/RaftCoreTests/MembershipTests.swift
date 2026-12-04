@@ -118,7 +118,7 @@ struct MembershipTests {
       }
       #expect(leader.committedMembership.voters == intent.targetVoters)
       #expect(leader.committedMembership.operation == .completed(intent))
-      try leader.persistentState.validate(node: leader.id, previouslyValidatedSnapshot: nil)
+      try leader.persistentState.validate(previouslyValidatedSnapshot: nil)
     }
   }
 
@@ -145,7 +145,7 @@ struct MembershipTests {
     try acknowledge("b", on: &third)
     try acknowledge("d", on: &third)
     #expect(third.committedMembership.operation == .completed(intent))
-    try third.persistentState.validate(node: third.id, previouslyValidatedSnapshot: nil)
+    try third.persistentState.validate(previouslyValidatedSnapshot: nil)
   }
 
   @Test func catchUpDeadlineReleasesMembershipAndLearnerCanBeDropped() throws {
@@ -161,7 +161,7 @@ struct MembershipTests {
     _ = try leader.beginMembershipChange(drop, readers: [])
     #expect(leader.committedMembership.operation == .completed(drop))
     #expect(leader.committedMembership.readers.isEmpty)
-    try leader.persistentState.validate(node: leader.id, previouslyValidatedSnapshot: nil)
+    try leader.persistentState.validate(previouslyValidatedSnapshot: nil)
   }
 
   private func acknowledge(_ peer: PeerId, on leader: inout Instance) throws {

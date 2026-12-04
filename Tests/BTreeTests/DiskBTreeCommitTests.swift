@@ -86,7 +86,7 @@ struct DiskBTreeCommitTests {
       #expect(updated.pages.map(\.id) == (0..<appendedCount).reversed().map { firstAppend + Int64($0) })
 
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: Self.partition, after: nil, limit: .max)
+        let page = try await store.scan(partition: Self.partition, range: nil, after: nil, limit: .max, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == Self.keys)
         #expect(page.entries.map(\.value) == Self.keys.map { $0 == key ? newValue : Self.value(for: $0) })
       }
@@ -467,7 +467,7 @@ struct DiskBTreeCommitTests {
     async throws(DiskBTreeError)
   {
     let expected = inserted ? (keys + [insertedKey]).sorted() : keys
-    let page = try await store.scan(partition: partition, after: nil, limit: .max)
+    let page = try await store.scan(partition: partition, range: nil, after: nil, limit: .max, byteLimit: .max)
     #expect(page.entries.map(\.sortKey) == expected)
     #expect(page.entries.map(\.value) == expected.map { value(for: $0) })
     #expect(page.nextAfter == nil)
@@ -512,7 +512,13 @@ struct DiskBTreeCommitTests {
           id = branch.children[index]
         case .leaf(let leaf):
           pages.append(PathPage(id: id, siblings: []))
-          return LookupPath(pages: pages, value: try leaf.value(for: key)?.decoded(as: String.self, at: id))
+          let value = try leaf.value(for: key).map { record in
+            guard case .inline(let bytes) = record.payload else {
+              throw DiskBTreeError.corruptStore(cause: .invalidPage(pageID: id))
+            }
+            return try DiskRecord.decoded(bytes, as: String.self, at: id)
+          }
+          return LookupPath(pages: pages, value: value)
         }
       }
     }

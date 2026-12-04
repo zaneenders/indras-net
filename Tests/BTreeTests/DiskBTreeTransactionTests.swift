@@ -41,14 +41,14 @@ struct DiskBTreeTransactionTests {
         let missing = try await store.value(for: "p", sortKey: 20)
         #expect(updated == "replacement")
         #expect(missing == nil)
-        let page = try await store.scan(partition: "p", after: nil, limit: .max)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         #expect(page.entries.map(\.sortKey) == [10, 30, 40, 50, 60])
         #expect(
           page.entries.map(\.value) == [payload + "10", "replacement", payload + "40", payload + "50", payload + "60"]
         )
 
         let committed = try await database.withReadSnapshot { snapshot in
-          try await snapshot.scan(partition: "p", after: nil, limit: .max)
+          try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         }
         #expect(committed.entries.isEmpty)
         #expect(committed.nextAfter == nil)
@@ -66,7 +66,7 @@ struct DiskBTreeTransactionTests {
       #expect(steps.last == .syncDirectoryAfterRename)
 
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(page.entries.map(\.sortKey) == [10, 30, 40, 50, 60])
       #expect(
@@ -94,13 +94,13 @@ struct DiskBTreeTransactionTests {
       let afterAbort = try await DiskBTreeFixture.root(in: directory)
       #expect(afterAbort == original)
       try await database.withWriteTransaction { store in
-        let page = try await store.scan(partition: "p", after: nil, limit: .max)
+        let page = try await store.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         #expect(page.entries.map(\.value) == ["one", "two"])
         let previous = try await store.updateValue("published", for: "p", sortKey: 3)
         #expect(previous == nil)
       }
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(page.entries.map(\.value) == ["one", "two", "published"])
     }
@@ -137,13 +137,13 @@ struct DiskBTreeTransactionTests {
           $0 as? DiskBTreeError == .io(cause: Self.writeFailure)
         }
         store.beforeCommitStep = nil
-        let working = try await store.scan(partition: "p", after: nil, limit: .max)
+        let working = try await store.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         #expect(working.entries.map(\.sortKey) == [1, 2])
         let previous = try await store.updateValue("four", for: "p", sortKey: 4)
         #expect(previous == nil)
       }
       let committed = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(committed.entries.map(\.sortKey) == [1, 2, 4])
       #expect(committed.entries.map(\.value) == [value, value, "four"])
@@ -163,7 +163,7 @@ struct DiskBTreeTransactionTests {
         }
       }
       let first = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: 3)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: 3, byteLimit: .max)
       }
       #expect(first.entries.map(\.sortKey) == [10, 20, 30])
       let cursor = try #require(first.nextAfter)
@@ -176,10 +176,11 @@ struct DiskBTreeTransactionTests {
       }
 
       try await database.withReadSnapshot { snapshot in
-        let second = try await snapshot.scan(partition: "p", after: cursor, limit: 3)
+        let second = try await snapshot.scan(partition: "p", range: nil, after: cursor, limit: 3, byteLimit: .max)
         #expect(second.entries.map(\.sortKey) == [35, 50, 60])
         #expect(second.entries.map(\.value) == [payload + "35", "replacement", payload + "60"])
-        let last = try await snapshot.scan(partition: "p", after: second.nextAfter, limit: 3)
+        let last = try await snapshot.scan(
+          partition: "p", range: nil, after: second.nextAfter, limit: 3, byteLimit: .max)
         #expect(last.entries.map(\.sortKey) == [70, 80])
         #expect(last.nextAfter == nil)
       }
@@ -247,7 +248,7 @@ struct DiskBTreeTransactionTests {
           let before = await checkpoints.next()
           try #require(before == .syncManifest)
           let oldPage = try await database.withReadSnapshot { snapshot in
-            try await snapshot.scan(partition: "p", after: nil, limit: .max)
+            try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
           }
           #expect(oldPage.entries.map(\.sortKey) == keys)
           #expect(oldPage.entries.map(\.value) == original)
@@ -255,11 +256,11 @@ struct DiskBTreeTransactionTests {
 
           let after = await checkpoints.next()
           try #require(after == .syncDirectoryAfterRename)
-          let pinned = try await snapshot.scan(partition: "p", after: nil, limit: .max)
+          let pinned = try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
           #expect(pinned.entries.map(\.value) == original)
           group.addTask {
             let page = try await database.withReadSnapshot { snapshot in
-              try await snapshot.scan(partition: "p", after: nil, limit: .max)
+              try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
             }
             #expect(page.entries.map(\.sortKey) == keys)
             #expect(page.entries.map(\.value) == (rollsBack ? original : updated))
@@ -277,7 +278,7 @@ struct DiskBTreeTransactionTests {
       }
 
       let committedPage = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(committedPage.entries.map(\.sortKey) == keys)
       #expect(committedPage.entries.map(\.value) == (rollsBack ? original : updated))
@@ -298,7 +299,7 @@ struct DiskBTreeTransactionTests {
       }
 
       try await database.withReadSnapshot { reader in
-        let first = try await reader.scan(partition: "p", after: nil, limit: 2)
+        let first = try await reader.scan(partition: "p", range: nil, after: nil, limit: 2, byteLimit: .max)
         #expect(first.entries.map(\.sortKey) == [10, 20])
         let cursor = try #require(first.nextAfter)
 
@@ -308,13 +309,13 @@ struct DiskBTreeTransactionTests {
         }
 
         let fresh = try await database.withReadSnapshot { snapshot in
-          try await snapshot.scan(partition: "p", after: nil, limit: .max)
+          try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
         }
         let updated = [10, 15, 20, 40]
         #expect(fresh.entries.map(\.sortKey) == updated)
         #expect(fresh.entries.map(\.value) == updated.map { payload + String($0) })
 
-        let last = try await reader.scan(partition: "p", after: cursor, limit: 2)
+        let last = try await reader.scan(partition: "p", range: nil, after: cursor, limit: 2, byteLimit: .max)
         let snapshot = first.entries + last.entries
         #expect(snapshot.map(\.sortKey) == original)
         #expect(snapshot.map(\.value) == original.map { payload + String($0) })
@@ -347,7 +348,7 @@ struct DiskBTreeTransactionTests {
       let recovered = try await DiskBTreeFixture.root(in: directory)
       #expect(recovered == original)
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(page.entries.map(\.value) == ["one", "two"])
     }
@@ -406,7 +407,7 @@ struct DiskBTreeTransactionTests {
         if case DiskBTreeError.cancelled = $0 { true } else { false }
       }
       let page = try await database.withReadSnapshot { snapshot in
-        try await snapshot.scan(partition: "p", after: nil, limit: .max)
+        try await snapshot.scan(partition: "p", range: nil, after: nil, limit: .max, byteLimit: .max)
       }
       #expect(page.entries.map(\.value) == ["one", "two"])
     }

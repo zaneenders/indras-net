@@ -186,11 +186,6 @@ package struct Instance: Sendable {
   private mutating func appendMembership(_ next: ClusterMembership) throws -> [TimerDirective] {
     do { try next.validate() } catch { throw MembershipChangeError.invalidConfiguration }
     let entry = LogEntry(term: currentTerm, membership: next)
-    let longest = next.members.union([id]).max { $0.utf8.count < $1.utf8.count } ?? id
-    let headerLength = AppendEntries.Args.basePayloadLength(leaderId: longest)
-    guard headerLength + entry.encodedLength <= Int(RaftLimits.maximumPayloadLength),
-      log.dropFirst().allSatisfy({ headerLength + $0.encodedLength <= Int(RaftLimits.maximumPayloadLength) })
-    else { throw MembershipChangeError.invalidConfiguration }
     let previousPeers = peers
     log.append(entry)
     reconcileReplication(previousPeers: previousPeers)
@@ -413,17 +408,6 @@ package struct Instance: Sendable {
       return actions
     }
     let entry = LogEntry(term: currentTerm, command: command, request: request, isNoOp: false)
-    let largestLeaderId = ([id] + Array(peers)).max { $0.utf8.count < $1.utf8.count } ?? id
-    guard
-      AppendEntries.Args.basePayloadLength(leaderId: largestLeaderId) + entry.encodedLength
-        <= Int(RaftLimits.maximumPayloadLength)
-    else {
-      return [
-        .sendClientSubmitReply(
-          to: client,
-          reply: .init(requestId: requestId, status: .commandTooLarge, leaderId: nil, logIndex: 0, result: nil))
-      ]
-    }
     log.append(entry)
 
     var actions: [ClientSubmit.Args.Action] = [
@@ -716,22 +700,8 @@ package struct Instance: Sendable {
     let next = nextIndex[peer, default: lastLogIndex + 1]
     let prevIndex = max(logBaseIndex + 1, next) - 1
     let prevTerm = term(at: prevIndex)!
-    let entries: [LogEntry]
-    // Keep sending empty AppendEntries while InstallSnapshot supplies the compacted prefix (Raft §5.2, §7).
-    // https://raft.github.io/raft.pdf#page=12
-    if next > logBaseIndex, next <= lastLogIndex {
-      var batch: [LogEntry] = []
-      var length = AppendEntries.Args.basePayloadLength(leaderId: id)
-      for index in next...lastLogIndex {
-        let entry = entry(at: index)!
-        guard length + entry.encodedLength <= Int(RaftLimits.maximumPayloadLength) else { break }
-        batch.append(entry)
-        length += entry.encodedLength
-      }
-      entries = batch
-    } else {
-      entries = []
-    }
+    // Send heartbeats while InstallSnapshot supplies a compacted prefix.
+    let entries = next > logBaseIndex && next <= lastLogIndex ? log[Int(next - logBaseIndex)...] : []
     return AppendEntries.Args(
       term: currentTerm,
       leaderId: id,

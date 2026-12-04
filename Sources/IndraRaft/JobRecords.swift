@@ -1,19 +1,21 @@
 import Foundation
 import IndraRuntime
 
-struct StoreCondition: Codable, Equatable, Sendable {
+struct StoreCondition<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
   let key: String
-  let equals: RaftValue?
+  let equals: Value?
 }
 
-enum StoreWrite: Codable, Equatable, Sendable {
-  case put(key: String, value: RaftValue)
+enum StoreWrite<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+  case put(key: String, value: Value)
   case delete(key: String)
 }
 
-struct StoreBatch: Codable, Equatable, Sendable {
-  let conditions: [StoreCondition]
-  let writes: [StoreWrite]
+typealias StoreBatch = MutationBatch<RaftValue>
+
+struct MutationBatch<Value: Codable & Equatable & Sendable>: Codable, Equatable, Sendable {
+  let conditions: [StoreCondition<Value>]
+  let writes: [StoreWrite<Value>]
   let jobs: [JobSubmission]
 }
 

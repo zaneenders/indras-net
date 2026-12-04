@@ -1,4 +1,5 @@
 import BTree
+import IndraRuntime
 import Foundation
 import OrderedCollections
 import RaftCore
@@ -81,19 +82,19 @@ struct RaftTests {
       let old = PersistentState(
         currentTerm: 1, votedFor: Self.node, log: .sentinel + [committed, committed, committed],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(old, replacing: empty, snapshot: nil, beforeCommit: nil)
+      try await storage.persist(old, replacing: empty, bodies: [:], snapshot: nil, beforeCommit: nil)
       _ = try await storage.apply(committed, at: 1, beforeCommit: nil)
 
       let replacement = LogEntry(term: 2, command: Data(), request: nil, isNoOp: true)
       let repaired = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [committed, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
-      try await storage.persist(repaired, replacing: old, snapshot: nil, beforeCommit: nil)
+      try await storage.persist(repaired, replacing: old, bodies: [:], snapshot: nil, beforeCommit: nil)
       let conflicting = PersistentState(
         currentTerm: 2, votedFor: nil, log: .sentinel + [replacement, replacement],
         commitIndex: 1, logBaseIndex: 0, snapshot: nil, initialMembership: nil)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await storage.persist(conflicting, replacing: repaired, snapshot: nil, beforeCommit: nil)
+        try await storage.persist(conflicting, replacing: repaired, bodies: [:], snapshot: nil, beforeCommit: nil)
       }
       let loaded = try await storage.load()
       #expect(loaded.state == repaired)
@@ -167,10 +168,10 @@ struct RaftTests {
           snapshot: nil, initialMembership: nil, timing: .default, rng: SystemRandomNumberGenerator())
         _ = instance.onTimerTick()
         let elected = instance.persistentState
-        try await storage.persist(elected, replacing: state, snapshot: nil, beforeCommit: nil)
+        try await storage.persist(elected, replacing: state, bodies: [:], snapshot: nil, beforeCommit: nil)
         let command = try RaftMutation.delete(key: "key").encode()
         _ = instance.receiveClientSubmit(request.uuidString, .init(requestId: 0, command: command, traceHeaders: [:]))
-        try await storage.persist(instance.persistentState, replacing: elected, snapshot: nil, beforeCommit: nil)
+        try await storage.persist(instance.persistentState, replacing: elected, bodies: [:], snapshot: nil, beforeCommit: nil)
         if !duringApply { _exit(42) }
         let entry = try #require(instance.entry(at: instance.commitIndex))
         _ = try await storage.apply(entry, at: instance.commitIndex, beforeCommit: { _exit(42) })
@@ -242,8 +243,9 @@ struct RaftTests {
         beforeSnapshotCommit: nil)
       defer { await host.stop() }
       let id = UUID()
-      await #expect(throws: DiskBTreeError.self) {
-        try await host.execute(.put(key: "key", value: .string(String(repeating: "A", count: 100_000)), requestID: id))
+      await #expect(throws: RaftServiceError.commandTooLarge) {
+        let oversized = String(repeating: "A", count: ReplicationLimits.maximumPayloadBytes)
+        _ = try await host.execute(.put(key: "key", value: .string(oversized), requestID: id))
       }
       let initial = try await Self.status(of: host)
       #expect(initial.commitIndex == 0)
@@ -285,7 +287,7 @@ struct RaftTests {
         currentTerm: saved.currentTerm, votedFor: saved.votedFor, log: saved.log, commitIndex: saved.commitIndex,
         logBaseIndex: saved.logBaseIndex, snapshot: saved.snapshot, initialMembership: foreign)
       await #expect(throws: RaftServiceError.wrongReplica) {
-        try await storage.persist(changed, replacing: saved, snapshot: nil, beforeCommit: nil)
+        try await storage.persist(changed, replacing: saved, bodies: [:], snapshot: nil, beforeCommit: nil)
       }
       #expect(try await storage.load().state == saved)
       try await storage.close()

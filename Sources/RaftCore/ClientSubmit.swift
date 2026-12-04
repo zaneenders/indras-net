@@ -5,7 +5,6 @@ package enum ClientSubmit: Sendable {
     case ok = 1
     case notLeader = 2
     case aborted = 3
-    case commandTooLarge = 4
   }
 
   package struct Reply: Codable, Equatable, Sendable {
