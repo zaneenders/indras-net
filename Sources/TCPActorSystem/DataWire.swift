@@ -1,8 +1,17 @@
-import Crypto
+package import Crypto
 import Foundation
 import NIOCore
 import Networking
 import Synchronization
+
+extension SHA256.Digest {
+  package var hexString: String {
+    map { byte in
+      let digits = String(byte, radix: 16)
+      return byte < 16 ? "0" + digits : digits
+    }.joined()
+  }
+}
 
 enum ActorFraming: TCPFraming {
   static let maximumPayloadBytes: UInt32 = 4 * 1024 * 1024
@@ -169,11 +178,7 @@ enum DataWire {
   }
 
   private static func makeReceipt(_ ticket: TransferTicket, hash: SHA256) -> TransferReceipt {
-    let hex = hash.finalize().map { byte in
-      let digits = String(byte, radix: 16, uppercase: false)
-      return byte < 16 ? "0" + digits : digits
-    }.joined()
-    return TransferReceipt(id: ticket.id, byteCount: ticket.byteCount, sha256: hex)
+    TransferReceipt(id: ticket.id, byteCount: ticket.byteCount, sha256: hash.finalize().hexString)
   }
 
   private static func next(_ frames: inout Frames, expecting opcode: Opcode) async throws -> ByteBuffer {

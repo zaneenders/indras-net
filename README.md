@@ -82,6 +82,12 @@ swift run indra jobs show JOB_UUID
 swift run indra store put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
 # Click Raft or press Shift+L to compare replicas in the monitor.
 swift run indra monitor
+# Enable immutable blob storage on each participating node with its own directory.
+swift run indra daemon --blob-directory /absolute/blobs
+# Upload to two storage nodes in this store and print the SHA-256 digest and byte count.
+swift run indra blob put /absolute/file --copies 2
+# Download and verify the blob at an unused local path.
+swift run indra blob get SHA256 --bytes BYTE_COUNT --output /absolute/destination
 # Enable file transfers on the node's existing TCP port.
 swift run indra daemon --setu-directory /absolute/shared
 # Send a file and print its verified receipt.

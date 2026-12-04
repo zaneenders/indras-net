@@ -99,7 +99,7 @@ struct SetuFileTests {
     #expect(try await files.info(forFileAt: base.appending("shared"), infoAboutSymbolicLink: true) == nil)
   }
 
-  @Test func competingSinksPublishOnceInTheOriginallyOpenedDirectory() async throws {
+  @Test func competingStagesPublishOnceInTheOriginallyOpenedDirectory() async throws {
     let files = FileSystem.shared
     let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))
     defer { _ = try? await files.removeItem(at: root, strategy: .sequential, recursively: true) }
@@ -108,9 +108,9 @@ struct SetuFileTests {
     try await files.createDirectory(
       at: original, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
     let path = original.appending("result")
-    let first = try await FileSink(path: path, journal: StagingJournal(parent: root))
+    let first = try await StagedFile(path: path, publication: .createOnly, journal: StagingJournal(parent: root))
     defer { await first.abort() }
-    let second = try await FileSink(path: path, journal: StagingJournal(parent: root))
+    let second = try await StagedFile(path: path, publication: .createOnly, journal: StagingJournal(parent: root))
     defer { await second.abort() }
     try await first.write(ByteBuffer(string: "first"), at: 0)
     try await second.write(ByteBuffer(string: "second"), at: 0)
@@ -252,6 +252,6 @@ func directoryNames(at path: FilePath) async throws -> [String] {
 private struct StagedSink: DataSink {
   let file: StagedFile
   func write(_ bytes: ByteBuffer, at offset: Int64) async throws { try await file.write(bytes, at: offset) }
-  func commit() async throws { try await file.commit() }
+  func commit(receipt: TransferReceipt) async throws { try await file.commit() }
   func abort() async { await file.abort() }
 }

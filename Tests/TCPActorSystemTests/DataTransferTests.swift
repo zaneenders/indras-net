@@ -312,7 +312,7 @@ private struct RejectingSink: DataSink {
     throw TransferError("Storage write failed")
   }
 
-  func commit() async throws {}
+  func commit(receipt: TransferReceipt) async throws {}
   func abort() async {}
 }
 
@@ -338,7 +338,7 @@ private actor MemorySink: DataSink {
     bytes.writeImmutableBuffer(data)
   }
 
-  func commit() { published = bytes }
+  func commit(receipt: TransferReceipt) { published = bytes }
   func abort() { aborted = true }
 }
 
@@ -362,7 +362,7 @@ private actor PausedCommitSink: DataSink {
 
   func write(_ bytes: ByteBuffer, at offset: Int64) async throws {}
 
-  func commit() async throws {
+  func commit(receipt: TransferReceipt) async throws {
     started.yield(())
     for await _ in resume { break }
     try Task.checkCancellation()

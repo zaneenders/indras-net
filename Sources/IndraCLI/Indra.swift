@@ -15,7 +15,7 @@ struct Indra: AsyncParsableCommand {
     version: BuildIdentity.current.summary,
     subcommands: [
       Initialize.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self, Ping.self,
-      Join.self, Reload.self, SetuCommand.self, RaftCommand.self, JobsCommand.self
+      Join.self, Reload.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
     ])
 }
 
@@ -81,16 +81,18 @@ struct Daemon: AsyncParsableCommand {
   @Option(help: "Configuration file.") var config: String?
   @Option(help: "Private control socket (or INDRA_SOCKET).") var socket: String?
   @OptionGroup var setu: SetuOptions
+  @Option(help: "Store immutable blobs in this node's absolute directory.") var blobDirectory: String?
 
   func run() async throws {
     let config = try await NodePaths.configuration(override: config)
     let socket = try await NodePaths.socket(override: socket)
     let setuServices = try setu.installer().map { [$0] } ?? []
-    let services: [ServiceInstaller] = [HealthService.install] + setuServices
+    var services: [ServiceInstaller] = [HealthService.install, BlobCommand.install] + setuServices
+    if let blobDirectory { services.append(blobStorage(directory: blobDirectory)) }
     let signals = await UnixSignalsSequence(trapping: [.sigint, .sigterm])
     do {
       try await withThrowingTaskGroup(of: Void.self) { tasks in
-        tasks.addTask {
+        tasks.addTask { [services] in
           try await runNode(configurationPath: config, socket: socket, services: services) { node in
             print("indra \(node.name) ready at \(node.address.host):\(node.address.port); control: \(socket)")
           }

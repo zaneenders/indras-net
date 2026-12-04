@@ -9,7 +9,8 @@ package protocol DataSource: Sendable {
 
 package protocol DataSink: Sendable {
   func write(_ bytes: ByteBuffer, at offset: Int64) async throws
-  func commit() async throws
+  /// The receiver computed and matched this receipt against the sender before requesting publication.
+  func commit(receipt: TransferReceipt) async throws
   func abort() async
 }
 
@@ -109,7 +110,7 @@ package actor DataTransfers {
     try Task.checkCancellation()
     guard !stopped else { throw RPCError.shutDown }
     // The connection owner must remain cancellable while publication finishes.
-    let publication = Task { try await sink.commit() }
+    let publication = Task { try await sink.commit(receipt: receipt) }
     do { try await publication.value } catch is UnconfirmedPublication { throw CommitUnconfirmed(expected: receipt) }
     if receipts.count == 1024 { receipts.removeFirst() }
     receipts.append(receipt)

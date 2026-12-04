@@ -85,7 +85,23 @@ let package = Package(
     ),
     .target(
       name: "IndraNode",
-      dependencies: ["IndraRaft", "IndraRuntime"],
+      dependencies: ["IndraBlob", "IndraRaft", "IndraRuntime"],
+      swiftSettings: sharedSwiftSettings
+    ),
+    .target(
+      name: "IndraBlob",
+      dependencies: [
+        "IndraRuntime", "TCPActorSystem",
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "SystemPackage", package: "swift-system"),
+        .product(name: "_NIOFileSystem", package: "swift-nio")
+      ],
+      swiftSettings: sharedSwiftSettings
+    ),
+    .testTarget(
+      name: "IndraBlobTests",
+      dependencies: ["IndraNode", .product(name: "_NIOFileSystem", package: "swift-nio")],
       swiftSettings: sharedSwiftSettings
     ),
     .target(
@@ -107,6 +123,7 @@ let package = Package(
       dependencies: [
         "IndraNode", "IndraHealth", "IndraMonitor", "IndraRaft", "IndraSetu", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
+        .product(name: "_NIOFileSystem", package: "swift-nio"),
         .product(name: "UnixSignals", package: "swift-service-lifecycle")
       ],
       swiftSettings: sharedSwiftSettings

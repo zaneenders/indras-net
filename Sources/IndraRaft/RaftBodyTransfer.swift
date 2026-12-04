@@ -66,7 +66,7 @@ struct RaftBodyTransfer: Codable, Sendable {
       bytes.writeImmutableBuffer(chunk)
     }
 
-    func commit() {}
+    func commit(receipt: TransferReceipt) {}
     func abort() {}
   }
 }
