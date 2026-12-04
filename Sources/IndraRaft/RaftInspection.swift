@@ -8,6 +8,7 @@ package struct RaftInspection: Codable, Sendable, Equatable {
   package enum Query: Codable, Sendable, Equatable {
     case log(before: UInt64?)
     case snapshot(cursor: RaftSnapshotCursor?)
+    case diagnostics(before: UInt64?)
   }
 
   package let peer: String
@@ -24,6 +25,7 @@ package struct RaftInspection: Codable, Sendable, Equatable {
 package enum RaftInspectionReply: Codable, Sendable, Equatable {
   case log(RaftLogPage)
   case snapshot(RaftSnapshotPage?)
+  case diagnostics(RaftDiagnosticsPage)
 }
 
 package struct RaftLogPage: Codable, Sendable, Equatable {

@@ -103,9 +103,14 @@ import Testing
     let original = try #require(pings.read())
     #expect(original.isPending)
     #expect(original.target.endpoint.port == 7332)
-    screen.model.move(1)
-    _ = screen.event(.key(.character("P"), modifiers: [.shift]), copyBuffer: &copyBuffer)
+    _ = screen.event(.key(.character("n"), modifiers: [.shift]), copyBuffer: &copyBuffer)
+    #expect(screen.model.selected?.node.name == "king-dog")
+    _ = screen.event(.key(.character("p"), modifiers: []), copyBuffer: &copyBuffer)
     #expect(pings.read()?.target == original.target)
+    _ = screen.event(.key(.character("p"), modifiers: [.shift]), copyBuffer: &copyBuffer)
+    #expect(screen.model.selected?.node == original.target)
+    #expect(pings.read()?.target == original.target)
+    _ = screen.event(.key(.character("N"), modifiers: []), copyBuffer: &copyBuffer)
     let socket = "/tmp/indra-missing-\(UUID().uuidString).sock"
     let worker = Task { await pings.run(socket: socket) }
     do {
@@ -141,7 +146,8 @@ import Testing
     model.manualPing = ManualPing(
       target: selected, outcome: .success(PingResult(node: replacement, milliseconds: 12.34)))
     let text = try render(model, size: TerminalSize(columns: 140, rows: 42))
-    #expect(text.contains("P ping"))
+    #expect(text.contains("N/P node"))
+    #expect(text.contains("p ping"))
     #expect(text.contains("PONG studio 127.0.0.1:7332: 12.34 ms (different process replied)"))
     #expect(model.status?.members.first?.node.endpoint == selected.endpoint)
   }
@@ -291,6 +297,56 @@ import Testing
     #expect(inspection.kind == .snapshot)
   }
 
+  @Test func removedReplicaReportsShowRetainedStateWithoutLiveProgress() throws {
+    let status = fixtureStatus(process: UUID())
+    let removed = status.node
+    let leader = status.members[0].node
+    let store = removed.id.uuidString
+    let previous = RaftConfigurationStatus(voters: [store, leader.id.uuidString], previousVoters: nil, readers: [])
+    let current = RaftConfigurationStatus(voters: [leader.id.uuidString], previousVoters: nil, readers: [])
+    let reports = [
+      ServiceReport(
+        node: removed,
+        outcome: .responded(
+          metrics: RaftStatus(
+            node: store, term: 43, commitIndex: 17, appliedIndex: 17, voters: 2, readers: 0,
+            group: store, bootstrapNode: store, role: "candidate", leader: nil, snapshotIndex: 0,
+            configuration: previous))),
+      ServiceReport(
+        node: leader,
+        outcome: .responded(
+          metrics: RaftStatus(
+            node: leader.id.uuidString, term: 13, commitIndex: 18, appliedIndex: 18, voters: 1, readers: 0,
+            group: store, bootstrapNode: store, role: "leader", leader: leader.id.uuidString, snapshotIndex: 0,
+            configuration: current)))
+    ]
+    let screen = MonitorScreen(socket: nil)
+    screen.model.apply(reading(status: status, uptime: 10, inbound: 0, outbound: 0, services: [], raft: reports))
+    screen.model.selectTab(.raft)
+    screen.model.move(1)
+
+    let replica = try #require(screen.model.selectedRaftReplica)
+    #expect(replica.id == store)
+    #expect(replica.isNonmember)
+    #expect(replica.lag(behind: 18) == nil)
+    #expect(replica.progress(to: 18, width: 12) == nil)
+    let dashboard = try render(screen.model, size: TerminalSize(columns: 140, rows: 42))
+    #expect(dashboard.contains("Leader studio / term 13 / commit 18"))
+    #expect(dashboard.contains("voters 1/1"))
+    #expect(dashboard.contains("Last applied 17 / commit 17"))
+    #expect(dashboard.contains("Last snapshot 0"))
+    #expect(!dashboard.contains("lag 1"))
+
+    var copyBuffer = CopyBuffer()
+    #expect(screen.event(.key(.character("l"), modifiers: []), copyBuffer: &copyBuffer) == .redraw)
+    guard case .inspection(let inspection) = screen.raftOverlay else {
+      Issue.record("Expected the removed replica's retained log to stay inspectable")
+      return
+    }
+    #expect(inspection.kind == .log)
+    #expect(inspection.peer == store)
+  }
+
   @Test func raftGroupNavigationKeepsSwimSelectionAndShowsAnElection() throws {
     let snapshot = fixtureStatus(process: UUID())
     let tower = snapshot.node
@@ -377,7 +433,11 @@ import Testing
     #expect(press(.escape) == .redraw)
     #expect(screen.raftOverlay == nil)
 
-    #expect(press(.down) == .redraw)
+    #expect(screen.event(.key(.character("N"), modifiers: [.shift]), copyBuffer: &copyBuffer) == .redraw)
+    #expect(screen.model.selectedRaftReplica?.id == local.id.uuidString)
+    #expect(screen.event(.key(.character("P"), modifiers: []), copyBuffer: &copyBuffer) == .redraw)
+    #expect(screen.model.selectedRaftReplica?.id == peer.id.uuidString)
+    #expect(press(.character("N")) == .redraw)
     #expect(press(.character("m")) == .redraw)
     #expect(press(.character("o")) == .redraw)
     guard case .membership(let configuration) = screen.raftOverlay,

@@ -151,6 +151,7 @@ actor RaftHost {
   private var jobWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
   private var nextRPC: UInt64 = 0
   private var lastEvent = ContinuousClock.now
+  private var diagnostics = RaftDiagnostics()
   private var replication: [AppendSlot: Replication] = [:]
   private var snapshotTransfers: [PeerId: Replication] = [:]
 
@@ -216,8 +217,9 @@ actor RaftHost {
   }
 
   private func initialize() async throws {
+    diagnostics.record("Replica started as \(instance.role)", term: instance.currentTerm, peer: nil)
     if instance.membership.hasQuorum([instance.id]) {
-      let effects = instance.onTimerTick()
+      let effects = timerEffects()
       try await process(effects, bodies: [:])
     } else if persisted.initialMembership == nil {
       try await process([.persist], bodies: [:])
@@ -338,6 +340,13 @@ actor RaftHost {
       compactedThrough: base, lastIndex: instance.lastLogIndex, commitIndex: instance.commitIndex,
       appliedIndex: instance.lastApplied, entries: entries,
       olderBefore: entries.count == available ? nil : entries.last?.index)
+  }
+
+  func inspectDiagnostics(before: UInt64?) async throws -> RaftDiagnosticsPage {
+    try await acquireRequestTransition()
+    defer { releaseTransition() }
+    try requireRunning()
+    return diagnostics.page(before: before, state: .init(instance))
   }
 
   private func inspectEntry(_ entry: LogEntry, at index: LogIndex) async throws -> RaftLogRecord {
@@ -614,6 +623,8 @@ actor RaftHost {
     try requireRunning()
     guard request.term < Term.max else { throw RaftServiceError.invalidState }
     advanceClock()
+    let leadership = RaftDiagnostics.Leadership(instance)
+    let previousVote = instance.votedFor
     var reply: RequestVote.Reply?
     let effects = instance.receiveRequestVote(request.candidateId, request).compactMap { action -> TimerDirective? in
       switch action {
@@ -623,6 +634,10 @@ actor RaftHost {
         reply = RequestVote.Reply(granted: granted, term: term)
         return nil
       }
+    }
+    recordRaftTransition(from: leadership, cause: "Vote request", peer: request.candidateId)
+    if reply?.granted == true, previousVote != instance.votedFor || leadership.term != instance.currentTerm {
+      diagnostics.record("Granted vote", term: instance.currentTerm, peer: request.candidateId)
     }
     try await process(effects, bodies: [:])
     guard let reply else { throw RaftServiceError.invalidState }
@@ -664,6 +679,7 @@ actor RaftHost {
     // An offer with missing bodies may advance the term and confirm the preceding prefix only.
     let accepted = missing.isEmpty ? request : request.prefix(0)
     advanceClock()
+    let leadership = RaftDiagnostics.Leadership(instance)
     var reply: AppendEntries.Reply?
     var delay: Duration?
     let effects = instance.receiveAppendEntries(request.leaderId, accepted).compactMap { action -> TimerDirective? in
@@ -678,6 +694,9 @@ actor RaftHost {
         return nil
       }
     }
+    let isHeartbeat = request.entries.isEmpty
+    recordRaftTransition(
+      from: leadership, cause: isHeartbeat ? "Heartbeat received" : "AppendEntries received", peer: request.leaderId)
     if duringSnapshot {
       precondition(effects.isEmpty)
     } else {
@@ -685,6 +704,7 @@ actor RaftHost {
     }
     if let delay { reschedule(after: delay) }
     guard let reply else { throw RaftServiceError.invalidState }
+    if isHeartbeat { diagnostics.inbound.record(reply) }
     if reply.success && !missing.isEmpty { throw MissingValueBodies(references: missing) }
     return reply
   }
@@ -703,7 +723,9 @@ actor RaftHost {
     else { throw RaftServiceError.invalidState }
     await discardExpiredIncomingSnapshot(at: now())
     advanceClock()
+    let leadership = RaftDiagnostics.Leadership(instance)
     guard instance.receiveInstallSnapshot(args) else { return snapshotReply(args, next: 0, installed: false) }
+    recordRaftTransition(from: leadership, cause: "InstallSnapshot received", peer: args.leaderId)
     let delay = instance.getNextDelay()
     try await process(
       persisted.currentTerm == instance.currentTerm
@@ -851,6 +873,9 @@ actor RaftHost {
             persisted = state
           case .apply(let entry, let index):
             let receipt = try await storage.apply(entry, at: index, beforeCommit: nil)
+            if let membership = entry.membership {
+              diagnostics.applied(membership, index: index, term: entry.term)
+            }
             switch receipt?.outcome {
             case .accepted, .claimed: wakeJobWaiters()
             default: break
@@ -960,6 +985,8 @@ actor RaftHost {
       // The transition holds the term and log stable while heartbeats refresh the live election timer.
       let installed = instance.installSnapshot(file.boundary.consensusSnapshot)
       precondition(installed)
+      diagnostics.record(
+        "Installed snapshot #\(file.boundary.index)", term: instance.currentTerm, peer: instance.leaderId)
     }
     persisted = state
     snapshot = update.file
@@ -990,7 +1017,7 @@ actor RaftHost {
       return
     }
     advanceClock()
-    let effects = instance.onTimerTick().map { effect in
+    let effects = timerEffects().map { effect in
       // While entries are in flight, probe only the preceding prefix on the heartbeat timer.
       if case .sendAppendEntry(let peer, let request) = effect, replication[.entries(peer)] != nil {
         return TimerDirective.sendAppendEntry(to: peer, args: request.prefix(0))
@@ -1001,6 +1028,34 @@ actor RaftHost {
       try await process(effects, bodies: [:])
       try await advanceMembershipChange()
     } catch {}
+  }
+
+  private func timerEffects() -> [TimerDirective] {
+    let leadership = RaftDiagnostics.Leadership(instance)
+    let previousBallot = leadership.role == .candidate ? RaftDiagnostics.ballot(instance) : nil
+    let effects = instance.onTimerTick()
+    if leadership.term != instance.currentTerm {
+      let cause = previousBallot.map { "Election timed out (\($0)) · starting new election" } ?? "Started election"
+      diagnostics.record(
+        "\(cause) · term \(leadership.term) → \(instance.currentTerm)", term: instance.currentTerm, peer: nil)
+      if instance.role == .leader { recordElectionWin() }
+    } else {
+      recordRaftTransition(from: leadership, cause: "Lost quorum contact", peer: nil)
+    }
+    return effects
+  }
+
+  private func recordRaftTransition(from previous: RaftDiagnostics.Leadership, cause: String, peer: PeerId?) {
+    let next = RaftDiagnostics.Leadership(instance)
+    let removed =
+      previous.role == .leader && next.role != .leader && previous.term == next.term
+      && !instance.committedMembership.voters.contains(instance.id)
+    diagnostics.transition(from: previous, to: next, cause: removed ? "Removed from voters" : cause, peer: peer)
+  }
+
+  private func recordElectionWin() {
+    diagnostics.record(
+      "Elected leader · \(RaftDiagnostics.ballot(instance))", term: instance.currentTerm, peer: nil)
   }
 
   private func requestVote(from peer: PeerId, request: RequestVote.Args) {
@@ -1017,12 +1072,18 @@ actor RaftHost {
     defer { releaseTransition() }
     guard lifecycle == .running, reply.term < Term.max else { return }
     advanceClock()
+    let leadership = RaftDiagnostics.Leadership(instance)
     let effects = instance.receiveRequestVoteReply(peer, request, reply).map { action -> TimerDirective in
       switch action {
       case .persist: .persist
       case .sendAppendEntry(let peer, let request): .sendAppendEntry(to: peer, args: request)
       case .scheduleNext(let delay): .scheduleNext(delay: delay)
       }
+    }
+    if leadership.role == .candidate, instance.role == .leader {
+      recordElectionWin()
+    } else {
+      recordRaftTransition(from: leadership, cause: "Vote reply", peer: peer)
     }
     try? await process(effects, bodies: [:])
   }
@@ -1079,9 +1140,15 @@ actor RaftHost {
     defer { releaseTransition() }
     guard replication[slot]?.rpcID == request.rpcId else { return }
     replication.removeValue(forKey: slot)
-    guard lifecycle == .running, let reply, reply.term < Term.max else { return }
+    guard lifecycle == .running else { return }
+    let isHeartbeat = request.entries.isEmpty
+    if isHeartbeat { diagnostics.outbound.record(reply) }
+    guard let reply, reply.term < Term.max else { return }
     advanceClock()
-    await replicationFinished(instance.receiveAppendEntriesReply(peer, request, reply))
+    let leadership = RaftDiagnostics.Leadership(instance)
+    let actions = instance.receiveAppendEntriesReply(peer, request, reply)
+    recordRaftTransition(from: leadership, cause: isHeartbeat ? "Heartbeat reply" : "AppendEntries reply", peer: peer)
+    await replicationFinished(actions)
   }
 
   private func snapshotFinished(peer: PeerId, request: InstallSnapshot.Args, reply: InstallSnapshot.Reply?) async {
@@ -1091,7 +1158,10 @@ actor RaftHost {
     snapshotTransfers.removeValue(forKey: peer)
     guard lifecycle == .running, let reply, reply.term < Term.max else { return }
     advanceClock()
-    await replicationFinished(instance.receiveInstallSnapshotReply(from: peer, sent: request, reply: reply))
+    let leadership = RaftDiagnostics.Leadership(instance)
+    let actions = instance.receiveInstallSnapshotReply(from: peer, sent: request, reply: reply)
+    recordRaftTransition(from: leadership, cause: "InstallSnapshot reply", peer: peer)
+    await replicationFinished(actions)
   }
 
   private func replicationFinished(_ actions: [AppendEntries.Reply.Action]) async {

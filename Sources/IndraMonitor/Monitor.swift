@@ -172,6 +172,11 @@ struct MonitorModel: Sendable {
     raftGroup?.replicas[selectedRaftReplicaIndex]
   }
 
+  func raftPeerName(_ id: String) -> String {
+    if status?.node.id.uuidString == id, let local = status?.node.name { return local }
+    return status?.members.first { $0.node.id.uuidString == id }?.node.name ?? String(id.prefix(8))
+  }
+
   var membershipEditor: MonitorRaftMembership? {
     guard error == nil, canWriteRaftGroup, let group = raftGroup, let configuration = group.configuration,
       configuration.previousVoters == nil,
@@ -288,6 +293,10 @@ struct MonitorModel: Sendable {
         switchTab()
         return .redraw
       }
+      if let offset = Self.shiftedNavigationOffset(key, modifiers: modifiers) {
+        model.move(offset)
+        return .redraw
+      }
       switch key {
       case .character("q"): return .quit
       case .escape where model.tab == .raft: model.selectTab(.swim)
@@ -299,11 +308,9 @@ struct MonitorModel: Sendable {
       case .right where model.tab == .raft: model.moveRaftGroup(1)
       case .left: model.moveService(-1)
       case .right: model.moveService(1)
-      case .character("l"):
-        guard model.tab == .raft else { return .none }
-        openRaftInspection(.log)
-      case .character("s") where model.tab == .raft, .character("S") where model.tab == .raft:
-        openRaftInspection(.snapshot)
+      case .character("l"), .character("s"), .character("S"), .character("d"), .character("D"):
+        guard model.tab == .raft, let kind = MonitorRaftInspection.Kind(key: key) else { return .none }
+        openRaftInspection(kind)
       case .character("w"), .character("W"):
         guard model.tab == .raft, model.canWriteRaftGroup, let group = model.raftGroup,
           let write = try? MonitorRaftWrite(group: group.id, name: group.name)
@@ -315,8 +322,8 @@ struct MonitorModel: Sendable {
       case .enter:
         guard model.tab == .swim else { return .none }
         model.showDetails.toggle()
-      case .character("p"), .character("P"):
-        guard model.tab == .swim, let node = model.selected?.node, let pings else {
+      case .character("p"):
+        guard modifiers.withoutLocks.isEmpty, model.tab == .swim, let node = model.selected?.node, let pings else {
           return .none
         }
         pings.ping(node)
@@ -325,6 +332,18 @@ struct MonitorModel: Sendable {
       }
       return .redraw
     default: return .none
+    }
+  }
+
+  private static func shiftedNavigationOffset(_ key: InputKey, modifiers: KeyModifiers) -> Int? {
+    let modifiers = modifiers.withoutLocks
+    guard modifiers.isEmpty || modifiers == .shift else { return nil }
+    switch key {
+    case .character("N"): return 1
+    case .character("P"): return -1
+    case .character("n") where modifiers == .shift: return 1
+    case .character("p") where modifiers == .shift: return -1
+    default: return nil
     }
   }
 
@@ -377,7 +396,11 @@ struct MonitorModel: Sendable {
           switchTab()
           return .redraw
         }
-        key = input
+        if let offset = Self.shiftedNavigationOffset(input, modifiers: modifiers) {
+          key = offset < 0 ? .pageUp : .pageDown
+        } else {
+          key = input
+        }
       default: return .none
       }
       switch key {
@@ -385,14 +408,14 @@ struct MonitorModel: Sendable {
         raftOverlay = nil
         return .redraw
       case .character("q"): return .quit
-      case .character("l"), .character("s"), .character("S"):
-        let kind: MonitorRaftInspection.Kind = key == .character("l") ? .log : .snapshot
-        guard inspection.kind != kind, inspection.pending == nil else { return .none }
+      case .character("l"), .character("s"), .character("S"), .character("d"), .character("D"):
+        guard let kind = MonitorRaftInspection.Kind(key: key), inspection.kind != kind, inspection.pending == nil
+        else { return .none }
         inspection = MonitorRaftInspection(
           kind: kind, group: inspection.group, peer: inspection.peer, name: inspection.name)
         inspect(&inspection)
-      case .left: inspection.pan(-16)
-      case .right: inspection.pan(16)
+      case .left: inspection.pan(-16, peerName: model.raftPeerName)
+      case .right: inspection.pan(16, peerName: model.raftPeerName)
       default:
         guard inspection.move(key) else { return .none }
         inspect(&inspection)

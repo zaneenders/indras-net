@@ -199,6 +199,8 @@ distributed actor RaftService {
       return .log(try await host.inspectLog(before: before))
     case .snapshot(let cursor):
       return .snapshot(try await host.inspectSnapshot(cursor: cursor))
+    case .diagnostics(let before):
+      return .diagnostics(try await host.inspectDiagnostics(before: before))
     }
   }
 

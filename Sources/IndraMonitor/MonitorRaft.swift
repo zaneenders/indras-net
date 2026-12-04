@@ -17,19 +17,22 @@ struct MonitorRaftGroup: Sendable {
     let hasKnownMembership: Bool
     let unavailable: String
 
+    var isNonmember: Bool { hasKnownMembership && membership == nil }
+
     var role: String {
       guard let status else { return unavailable }
-      if hasKnownMembership, membership == nil { return "nonmember" }
+      if isNonmember { return "nonmember" }
       if membership == .learner, status.role == "follower" { return "learner" }
       return status.role
     }
 
     func lag(behind commit: UInt64) -> UInt64? {
-      status.map { commit - min(commit, $0.appliedIndex) }
+      guard !isNonmember, let status else { return nil }
+      return commit - min(commit, status.appliedIndex)
     }
 
     func progress(to commit: UInt64, width: Int) -> String? {
-      guard let status, commit > 0 else { return nil }
+      guard !isNonmember, let status, commit > 0 else { return nil }
       func position(_ index: UInt64) -> Int {
         Int(Double(min(index, commit)) / Double(commit) * Double(width))
       }
@@ -47,7 +50,7 @@ struct MonitorRaftGroup: Sendable {
 
   let id: RaftStoreIdentity
   let name: String
-  let term: UInt64
+  let term: UInt64?
   let leader: String?
   let conflictingLeaders: Bool
   let commit: UInt64
@@ -79,31 +82,35 @@ struct MonitorRaftGroup: Sendable {
     }
   }
 
-  private init?(
+  private init(
     id: RaftStoreIdentity, reports: [RaftStatus], nodes: [String: NodeIdentity], outcomes: [String: Report.Outcome]
   ) {
-    guard let newest = reports.max(by: { ($0.term, $0.commitIndex, $0.node) < ($1.term, $1.commitIndex, $1.node) })
-    else { return nil }
-    let claims = reports.filter { $0.term == newest.term && $0.role == "leader" && $0.leader == $0.node }
-    let leader = claims.count == 1 ? claims.first : nil
-    let reference = leader ?? newest
-    let configuration = reference.configuration
+    // A removed replica can advance its own term while its committed log stays stale.
+    let configuration = reports.filter { $0.configuration != nil }.max {
+      ($0.commitIndex, $0.term, $0.node) < ($1.commitIndex, $1.term, $1.node)
+    }?.configuration
     let voters = Set(configuration?.voters ?? [])
     let previousVoters = Set(configuration?.previousVoters ?? [])
     let readers = Set(configuration?.readers ?? [])
+    let members = voters.union(previousVoters).union(readers)
+    let memberReports = configuration == nil ? reports : reports.filter { members.contains($0.node) }
+    let newest = memberReports.max { ($0.term, $0.commitIndex, $0.node) < ($1.term, $1.commitIndex, $1.node) }
+    let claims = memberReports.filter { $0.term == newest?.term && $0.role == "leader" && $0.leader == $0.node }
+    let leader = claims.count == 1 ? claims.first : nil
+    let reference = leader ?? newest
     let byNode = Dictionary(reports.map { ($0.node, $0) }, uniquingKeysWith: { first, _ in first })
 
     self.id = id
     let origin = nodes[id.bootstrapNode]?.name ?? String(id.bootstrapNode.prefix(8))
     self.name = id.storeID == id.bootstrapNode ? origin : "\(origin) / \(id.storeID.prefix(8))"
-    self.term = newest.term
+    self.term = newest?.term
     self.leader = leader.map { nodes[$0.node]?.name ?? String($0.node.prefix(8)) }
     self.conflictingLeaders = claims.count > 1
-    self.commit = reports.map(\.commitIndex).max() ?? reference.commitIndex
+    self.commit = reports.map(\.commitIndex).max() ?? 0
     self.configuration = configuration
-    self.voters = reference.voters
-    self.learners = reference.readers
-    self.replicas = voters.union(previousVoters).union(readers).union(byNode.keys).map { peer in
+    self.voters = configuration?.voters.count ?? reference?.voters ?? 0
+    self.learners = configuration?.readers.count ?? reference?.readers ?? 0
+    self.replicas = members.union(byNode.keys).map { peer in
       let membership: Membership?
       if voters.contains(peer) {
         membership = .voter
@@ -120,6 +127,7 @@ struct MonitorRaftGroup: Sendable {
     }.sorted { left, right in
       let first = leader?.node
       if (left.id == first) != (right.id == first) { return left.id == first }
+      if left.isNonmember != right.isNonmember { return !left.isNonmember }
       return (left.name, left.id) < (right.name, right.id)
     }
   }

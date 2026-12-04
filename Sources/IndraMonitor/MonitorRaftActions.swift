@@ -36,13 +36,25 @@ struct MonitorRaftMembership {
 }
 
 struct MonitorRaftInspection {
-  enum Kind {
-    case log, snapshot
+  enum Kind: String {
+    case log = "LOG"
+    case snapshot = "SNAPSHOT"
+    case diagnostics = "DIAGNOSTICS"
+
+    init?(key: InputKey) {
+      switch key {
+      case .character("l"): self = .log
+      case .character("s"), .character("S"): self = .snapshot
+      case .character("d"), .character("D"): self = .diagnostics
+      default: return nil
+      }
+    }
 
     var firstQuery: RaftInspection.Query {
       switch self {
       case .log: .log(before: nil)
       case .snapshot: .snapshot(cursor: nil)
+      case .diagnostics: .diagnostics(before: nil)
       }
     }
   }
@@ -70,7 +82,7 @@ struct MonitorRaftInspection {
     RaftInspection(peer: peer, group: group, query: query)
   }
 
-  var title: String { "\(kind == .log ? "LOG" : "SNAPSHOT") / \(name)" }
+  var title: String { "\(kind.rawValue) / \(name)" }
 
   mutating func move(_ key: InputKey) -> Bool {
     guard pending == nil else { return false }
@@ -87,6 +99,9 @@ struct MonitorRaftInspection {
       case .snapshot(let page?):
         guard let cursor = page.nextCursor else { return false }
         next = .snapshot(cursor: cursor)
+      case .diagnostics(let page):
+        guard let before = page.olderBefore else { return false }
+        next = .diagnostics(before: before)
       default:
         return false
       }
@@ -108,15 +123,17 @@ struct MonitorRaftInspection {
       query = .log(before: page.lastIndex + 1)
     } else if case .snapshot(let page?) = reply, case .snapshot = query {
       query = .snapshot(cursor: page.cursor)
+    } else if case .diagnostics(let page) = reply, case .diagnostics = query {
+      query = .diagnostics(before: page.before)
     }
   }
 
-  mutating func pan(_ distance: Int) {
-    let last = max(0, (records.map(\.count).max() ?? 0) - 1)
+  mutating func pan(_ distance: Int, peerName: (String) -> String) {
+    let last = max(0, (records(peerName: peerName).map(\.count).max() ?? 0) - 1)
     textOffset = min(last, max(0, textOffset + distance))
   }
 
-  var records: [String] {
+  func records(peerName: (String) -> String) -> [String] {
     switch reply {
     case .log(let page):
       return page.entries.map { entry in
@@ -148,6 +165,14 @@ struct MonitorRaftInspection {
       }
     case .snapshot(let page?):
       return page.values.map { "\(String(reflecting: $0.key)) = \(Self.label($0.value))" }
+    case .diagnostics(let page):
+      let clock = Date.ISO8601FormatStyle(timeZone: .current).time(includingFractionalSeconds: true)
+        .timeSeparator(.colon)
+      return page.events.map { event in
+        let time = event.timestamp.formatted(clock)
+        let peer = event.peer.map { " · \(peerName($0))" } ?? ""
+        return "\(time)  t\(event.term)  \(event.message)\(peer)"
+      }
     default:
       return []
     }

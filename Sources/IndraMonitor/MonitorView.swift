@@ -34,7 +34,7 @@ struct MonitorView: Block {
           switch raftOverlay {
           case .inspection(let inspection):
             raftInspection(inspection)
-            MonitorLine(text: "PgUp/PgDn page  ←→ pan  l/S view  R reload  Esc back", style: MonitorPalette.muted)
+            MonitorLine(text: "N/P page  ←→ pan  l/S/D view  R reload  Esc back", style: MonitorPalette.muted)
           case .write(let write):
             raftWrite(write)
           case .membership(let edit):
@@ -45,7 +45,7 @@ struct MonitorView: Block {
           MonitorLine(text: raftControls, style: MonitorPalette.muted)
         } else if model.showDetails {
           details.frame(width: .fill, height: .fill, alignment: .topLeading)
-          MonitorLine(text: "↑↓ node  ←→ services  Esc back  Q quit", style: MonitorPalette.muted)
+          MonitorLine(text: "N/P node  ←→ services  Esc back  Q quit", style: MonitorPalette.muted)
         } else {
           summary.frame(width: .fill, height: .fixed(4), alignment: .topLeading)
           memberPanels.frame(width: .fill, height: .fill, alignment: .topLeading)
@@ -54,7 +54,7 @@ struct MonitorView: Block {
             lines(activityLines)
           }.frame(width: .fill, height: .fixed(activityHeight), alignment: .topLeading)
           MonitorLine(
-            text: "↑↓ node  \(size.columns >= 110 ? "←→ services  " : "")P ping  ↵ info  Q quit",
+            text: "N/P node  \(size.columns >= 110 ? "←→ services  " : "")p ping  ↵ info  Q quit",
             style: MonitorPalette.muted)
         }
       }.padding(horizontal: 2, vertical: 0)
@@ -91,10 +91,17 @@ struct MonitorView: Block {
 
   private var raftControls: String {
     guard model.raftGroup != nil else { return "Q quit" }
-    let group = (model.raftGroups?.count ?? 0) > 1 ? "←→ group  " : ""
+    let hasGroups = (model.raftGroups?.count ?? 0) > 1
+    let hasMembership = model.membershipEditor != nil
     let write = model.canWriteRaftGroup ? "W write  " : ""
-    let membership = model.membershipEditor == nil ? "" : "M membership  "
-    return "↑↓ replica  \(group)l log  S snap  \(write)\(membership)Q quit"
+    if size.columns < 86 {
+      let group = hasGroups ? "←→ " : ""
+      let membership = hasMembership ? "M members  " : ""
+      return "N/P \(group)l log  S snap  D diag  \(write)\(membership)Q quit"
+    }
+    let group = hasGroups ? "←→ group  " : ""
+    let membership = hasMembership ? "M membership  " : ""
+    return "N/P replica  \(group)l log  S snap  D diagnostics  \(write)\(membership)Q quit"
   }
   private var activityHeight: Int { size.rows >= 32 ? 10 : 6 }
   // These capacities bound list construction to the space left by the fixed sections.
@@ -220,8 +227,13 @@ struct MonitorView: Block {
     var summary = [address(node), "Build: \(node.build?.summary ?? "unknown")"]
     if model.isWorker(node) { summary.append("Jobs: worker") }
     if case .responded(let status) = model.selectedRaftReport {
-      summary.append("Raft: \(status.role) / term \(status.term) / voters \(status.voters)")
-      summary.append("Commit \(status.commitIndex) / applied \(status.appliedIndex)")
+      let group = model.raftGroups?.first { $0.id == status.store }
+      if group?.replicas.contains(where: { $0.id == status.node && $0.isNonmember }) == true {
+        summary.append("Raft nonmember / last applied \(status.appliedIndex)")
+      } else {
+        summary.append("Raft: \(status.role) / term \(status.term) / voters \(status.voters)")
+        summary.append("Commit \(status.commitIndex) / applied \(status.appliedIndex)")
+      }
     } else if registrations?.contains(where: { $0.key == RaftStatus.serviceName }) == true {
       summary.append("Raft: status unavailable")
     }
@@ -304,9 +316,10 @@ struct MonitorView: Block {
     let response = group.responding
     let leader =
       group.conflictingLeaders ? "Conflicting leaders" : group.leader.map { "Leader \($0)" } ?? "No leader observed"
+    let term = group.term.map { String($0) } ?? "—"
     var summary = [
       MonitorLine(
-        text: "\(leader) / term \(group.term) / commit \(group.commit)",
+        text: "\(leader) / term \(term) / commit \(group.commit)",
         style: group.leader == nil ? MonitorPalette.warning : MonitorPalette.good)
     ]
     if let configuration = group.configuration {
@@ -340,7 +353,7 @@ struct MonitorView: Block {
     let first = max(0, selected - capacity + 1)
     let rows = group.replicas.indices.dropFirst(first).prefix(capacity).map { index in
       let peer = group.replicas[index]
-      let status = peer.status
+      let status = peer.isNonmember ? nil : peer.status
       let style =
         index == selected
         ? MonitorPalette.selected
@@ -371,17 +384,24 @@ struct MonitorView: Block {
         style: replica.status == nil ? MonitorPalette.warning : MonitorPalette.normal)
     ]
     if let status = replica.status {
-      let lag = group.commit - min(group.commit, status.appliedIndex)
-      content.append(
-        MonitorLine(
-          text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
-      content.append(
-        MonitorLine(
-          text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)",
-          style: MonitorPalette.normal))
-      if let bar = replica.progress(to: group.commit, width: size.columns >= 100 ? 24 : 10) {
+      if let lag = replica.lag(behind: group.commit) {
         content.append(
-          MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
+          MonitorLine(
+            text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
+        content.append(
+          MonitorLine(
+            text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)",
+            style: MonitorPalette.normal))
+        if let bar = replica.progress(to: group.commit, width: size.columns >= 100 ? 24 : 10) {
+          content.append(
+            MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
+        }
+      } else {
+        content += [
+          MonitorLine(
+            text: "Last applied \(status.appliedIndex) / commit \(status.commitIndex)", style: MonitorPalette.muted),
+          MonitorLine(text: "Last snapshot \(status.snapshotIndex)", style: MonitorPalette.muted)
+        ]
       }
     }
     return MonitorPanel(title: replica.name) { lines(content) }
@@ -422,15 +442,30 @@ struct MonitorView: Block {
         }
       case .snapshot(nil):
         add("No snapshot saved on this replica yet.", style: MonitorPalette.muted)
+      case .diagnostics(let page):
+        let leader = page.leader.map(model.raftPeerName) ?? "—"
+        add("Term \(page.term) / \(page.role) / leader \(leader)", style: MonitorPalette.normal)
+        add(heartbeats(page.inbound, direction: "in"), style: MonitorPalette.muted)
+        add(heartbeats(page.outbound, direction: "out"), style: MonitorPalette.muted)
+        var history = "Recent events since replica start"
+        if page.discarded > 0 { history += " · \(page.discarded) expired" }
+        add(history, style: MonitorPalette.muted)
+        if page.events.isEmpty { add("No events on this page.", style: MonitorPalette.muted) }
       case nil: break
       }
-      for record in inspection.records {
+      for record in inspection.records(peerName: model.raftPeerName) {
         let prefix = inspection.textOffset == 0 ? "" : "‹"
         add(prefix + record.dropFirst(inspection.textOffset), style: MonitorPalette.normal)
       }
     }
     return MonitorPanel(title: inspection.title) { lines(rows) }
       .frame(width: .fill, height: .fill, alignment: .topLeading)
+  }
+
+  private func heartbeats(_ summary: RaftHeartbeatSummary, direction: String) -> String {
+    let age = summary.lastSuccessMillisecondsAgo.map { "\($0)ms" } ?? "—"
+    let noReply = direction == "out" ? "  \(summary.noReply) no reply" : ""
+    return "HB \(direction)  \(summary.succeeded) ok  \(summary.rejected) rejected\(noReply)  last \(age)"
   }
 
   private func raftWrite(_ write: MonitorRaftWrite) -> some Block {
