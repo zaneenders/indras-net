@@ -14,7 +14,8 @@ struct Indra: AsyncParsableCommand {
     commandName: "indra", abstract: "Discover and communicate with Indra nodes.",
     version: BuildIdentity.current.summary,
     subcommands: [
-      Initialize.self, Configure.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self,
+      Initialize.self, Configure.self, Config.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self,
+      Health.self,
       Ping.self,
       Join.self, Reload.self, Upgrade.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
     ])
@@ -141,10 +142,18 @@ struct Configure: AsyncParsableCommand {
     if clearSeeds { edits.append { $0.seeds = [] } }
     guard !edits.isEmpty else { throw ValidationError("Specify a setting to change") }
     let path = try await NodePaths.current.configuration(override: config)
-    _ = try await NodeConfiguration.update(path: path) { [edits] configuration in
+    let update = try await NodeConfiguration.updateReportingActivation(path: path) { [edits] configuration in
       for edit in edits { edit(&configuration) }
     }
-    print("Saved \(path). Restart the daemon to apply all settings.")
+    switch update.activation {
+    case .unchanged:
+      print("No changes to \(path).")
+    case .reload:
+      let socket = update.configuration.controlSocket.replacingOccurrences(of: "'", with: "'\\''")
+      print("Saved \(path). Apply this change with indra reload --socket '\(socket)'.")
+    case .restart:
+      print("Saved \(path). This change requires a daemon restart.")
+    }
   }
 }
 

@@ -248,20 +248,26 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
 
   @discardableResult
   public static func update(path: String, edit: @Sendable (inout Self) throws -> Void) async throws -> Self {
+    try await updateReportingActivation(path: path, edit: edit).configuration
+  }
+
+  package static func updateReportingActivation(path: String, edit: @Sendable (inout Self) throws -> Void) async throws
+    -> NodeConfigurationUpdate
+  {
     let file = try await NodeConfigurationFile.absoluteFilePath(path)
     // Publishing a replacement changes the file's inode. Its parent stays locked across read, edit, and publication.
     return try await withDirectoryLock(at: file.removingLastComponent()) {
       let previous = try await Self.load(path: file.string)
       var next = previous
       try edit(&next)
-      guard next != previous else { return previous }
+      guard next != previous else { return NodeConfigurationUpdate(configuration: previous, activation: .unchanged) }
       guard next.id == previous.id, next.cluster == previous.cluster, next.storeID == previous.storeID else {
         throw IndraError("The node ID, cluster and store ID are fixed at creation")
       }
       try next.validate()
       try Task.checkCancellation()
       try await writeNodeJSON(next, to: file.string, overwrite: true)
-      return next
+      return NodeConfigurationUpdate(configuration: next, activation: previous.canReload(next) ? .reload : .restart)
     }
   }
 
@@ -271,6 +277,12 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
     reloaded.seeds = other.seeds
     return reloaded == other
   }
+}
+
+package struct NodeConfigurationUpdate: Sendable {
+  package enum Activation: Sendable { case unchanged, reload, restart }
+  package let configuration: NodeConfiguration
+  package let activation: Activation
 }
 
 private struct ConfigurationField: CodingKey {

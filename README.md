@@ -128,7 +128,9 @@ swift run indra ping beta
 swift run indra join 192.168.1.12:7331
 # Replace a node's saved seed list and name.
 swift run indra configure --name delta --seed 192.168.1.10:7331 --seed 192.168.1.11:7331
-# Clear its saved seed list.
+# Validate a staged config read-only, without starting a daemon or creating service directories.
+swift run indra config check --config /absolute/staged/config.json
+# Clear its saved seed list; configure reports whether this edit needs reload, restart, or no action.
 swift run indra configure --clear-seeds
 # Inspect membership and configuration errors as JSON.
 swift run indra status --json

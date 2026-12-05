@@ -14,6 +14,25 @@ import Glibc
 #endif
 
 struct ConfigurationTests {
+  @Test func updateClassifiesConcurrentChangesWhileHoldingTheFileLock() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let path = root.appending("config.json").string
+      try await makeConfiguration(name: "before", seeds: []).create(path: path)
+      async let first = NodeConfiguration.updateReportingActivation(path: path) { $0.name = "after" }
+      async let second = NodeConfiguration.updateReportingActivation(path: path) { $0.name = "after" }
+      let changes = try await [first, second]
+      #expect(changes.count { $0.activation == .reload } == 1)
+      #expect(changes.count { $0.activation == .unchanged } == 1)
+      #expect(changes.allSatisfy { $0.configuration.name == "after" })
+      let replica = try await NodeConfiguration.updateReportingActivation(path: path) {
+        $0.services.replicaHosting = .replica(directory: root.appending("raft").string, startup: .bootstrap)
+      }
+      #expect(replica.activation == .restart)
+    }
+  }
+
   @Test func addressesSupportIPv6AndRejectWildcards() throws {
     #expect(try PeerAddress("[::1]:7331") == PeerAddress(host: "::1", port: 7331))
     #expect(try PeerAddress("host.example:7331").description == "host.example:7331")
