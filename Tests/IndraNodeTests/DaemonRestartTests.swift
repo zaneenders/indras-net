@@ -249,7 +249,7 @@ final class DaemonRestartTests {
 }
 
 struct DaemonProcess: Sendable {
-  let executable: FilePath
+  var executable: FilePath
   let directory: FilePath
   let id: UUID
 
@@ -375,7 +375,7 @@ struct DaemonProcess: Sendable {
   }
 }
 
-private func runIndra(
+func runIndra(
   executable: FilePath, arguments: [String], environment: Environment, timeout: Duration
 ) async throws -> Data {
   let command = arguments.joined(separator: " ")

@@ -18,8 +18,12 @@ swift build --product IndraDemo
 ## Development and daemon commands
 
 ```sh
-# Run tests.
+# Run tests, including a three-voter rolling restart.
 swift test
+# Roll from an earlier compatible build to the local build; set INDRA_UPGRADE_TARGET for a separate candidate.
+INDRA_UPGRADE_CURRENT=/absolute/current/indra swift test --filter RollingUpgradeTests
+# Exercise two specific builds.
+INDRA_UPGRADE_CURRENT=/absolute/current/indra INDRA_UPGRADE_TARGET=/absolute/target/indra swift test --filter RollingUpgradeTests
 # Run tests and report source coverage.
 ./Scripts/test-coverage.swift
 # Generate the BTree DocC archive.

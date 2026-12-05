@@ -200,7 +200,8 @@ let package = Package(
     .testTarget(
       name: "IndraNodeTests",
       dependencies: [
-        "IndraNode", "IndraHealth", "IndraRaft", "IndraRuntime", "IndraSetu", "TCPActorSystem", "Networking",
+        "IndraNode", "IndraHealth", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu", "TCPActorSystem",
+        "Networking",
         .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "Subprocess", package: "swift-subprocess"),

@@ -24,18 +24,8 @@ struct RaftVoterReplacementTests {
     let group = UUID()
 
     @Sendable func replica(_ name: String, id: UUID, seeds: [PeerAddress]) async throws -> DaemonProcess {
-      var configuration = makeConfiguration(name: name, seeds: seeds)
-      configuration.id = id
-      configuration.cluster = group.uuidString
-      configuration.storeID = group
-      configuration.services.replicaHosting = .replica(
-        directory: root.appending(name).appending("raft").string,
-        startup: id == group ? .bootstrap : .join(bootstrapNode: group))
-      configuration.requestTimeoutMilliseconds = 1_000
-      let daemon = try await DaemonProcess(executable: executable, root: root, configuration: configuration)
-      try await FileSystem.shared.createDirectory(
-        at: daemon.raftDirectory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
-      return daemon
+      try await DaemonProcess.replica(
+        executable: executable, root: root, name: name, id: id, group: group, seeds: seeds)
     }
 
     let alpha = try await replica("alpha", id: UUID(), seeds: [])
@@ -122,7 +112,22 @@ struct RaftVoterReplacementTests {
 }
 
 extension DaemonProcess {
-  fileprivate var raftDirectory: FilePath { directory.appending("raft") }
+  static func replica(executable: FilePath, root: FilePath, name: String, id: UUID, group: UUID, seeds: [PeerAddress])
+    async throws -> Self
+  {
+    let raft = root.appending(name).appending("raft")
+    var configuration = makeConfiguration(name: name, seeds: seeds)
+    configuration.id = id
+    configuration.cluster = group.uuidString
+    configuration.storeID = group
+    configuration.services.replicaHosting = .replica(
+      directory: raft.string, startup: id == group ? .bootstrap : .join(bootstrapNode: group))
+    configuration.requestTimeoutMilliseconds = 1_000
+    let daemon = try await Self(executable: executable, root: root, configuration: configuration)
+    try await FileSystem.shared.createDirectory(
+      at: raft, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
+    return daemon
+  }
 
   fileprivate func raftStatus(timeout: Duration) async throws -> RaftStatus {
     let reply = try await NodeControl.command(
@@ -139,7 +144,7 @@ extension DaemonProcess {
       }, matching: matching)
   }
 
-  fileprivate func forward(_ request: RaftRequest, group: UUID) async throws -> RaftReply {
+  func forward(_ request: RaftRequest, group: UUID) async throws -> RaftReply {
     try await NodeControl.command(
       RaftForward.commandName,
       input: RaftForward(
