@@ -98,7 +98,7 @@ package actor Receptionist {
 
   package func lookup<Act>(_ key: ServiceKey<Act>) throws -> [Act] {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
-    return try registrations(for: key).map { try Act.resolve(id: $0.address, using: system) }
+    return try services(for: key).map { try Act.resolve(id: $0.registration.address, using: system) }
   }
 
   package func watch<Act>(_ key: ServiceKey<Act>) throws -> AsyncStream<[Act]> {
@@ -114,7 +114,7 @@ package actor Receptionist {
       yield: { registrations in
         continuation.yield(registrations.compactMap { try? Act.resolve(id: $0.address, using: system) })
       }, finish: { continuation.finish() })
-    let registrations = registrations(for: key)
+    let registrations = services(for: key).map(\.registration)
     watchers[id]?.previous = registrations
     watchers[id]?.yield(registrations)
     return stream
@@ -228,8 +228,9 @@ package actor Receptionist {
     }
   }
 
-  private func registrations<Act>(for key: ServiceKey<Act>) -> [ServiceRegistration] {
-    services().map(\.registration).filter { $0.key == key.name && $0.actorType == String(reflecting: Act.self) }
+  package func services<Act>(for key: ServiceKey<Act>) -> [DiscoveredService] {
+    let actorType = String(reflecting: Act.self)
+    return services().filter { $0.registration.key == key.name && $0.registration.actorType == actorType }
   }
 
   private func notifyWatchers() {

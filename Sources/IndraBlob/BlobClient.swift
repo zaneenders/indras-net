@@ -1,6 +1,6 @@
 import Crypto
 import Distributed
-import Foundation
+package import Foundation
 package import IndraRuntime
 import SystemPackage
 import TCPActorSystem
@@ -11,6 +11,7 @@ package struct BlobClient: BlobStore {
   private let system: TCPActorSystem
   private let key: ServiceKey<BlobService>
   private let journal: StagingJournal
+  private let catalog: any BlobCatalog
 
   package init(context: ServiceContext) async throws {
     receptionist = context.receptionist
@@ -18,12 +19,20 @@ package struct BlobClient: BlobStore {
     key = BlobService.serviceKey(storeID: context.storeID)
     let config = try await absolutePath(FilePath(context.configurationPath))
     journal = StagingJournal(parent: config.removingLastComponent())
+    catalog = try await context.blobCatalog
+  }
+
+  package func replicas(of sha256: String) async throws -> BlobReplicas? {
+    guard BlobRef.isValidSHA256(sha256) else { throw BlobStoreError.invalidReference }
+    return try await catalog.replicas(of: sha256)
+  }
+
+  package func inventory(on nodeID: UUID, after cursor: StateCursor?, limit: Int) async throws -> BlobInventoryPage {
+    try await catalog.inventory(on: nodeID, after: cursor, limit: limit)
   }
 
   private func hosts(for blob: BlobRef) async -> [DiscoveredService] {
-    let hosts = await receptionist.services().filter {
-      $0.registration.key == key.name && $0.registration.actorType == String(reflecting: BlobService.self)
-    }
+    let hosts = await receptionist.services(for: key)
     // Rendezvous hashing spreads objects across nodes and preserves the ranking of surviving hosts.
     return hosts.map { host in
       let score = SHA256.hash(data: Data((blob.sha256 + host.node.id.uuidString).utf8))
@@ -42,18 +51,27 @@ package struct BlobClient: BlobStore {
       blob = try await source.reference()
     }
     let hosts = await hosts(for: blob)
-    guard Set(hosts.map(\.node.id)).count >= copies else { throw BlobStoreError.insufficientCopies }
+    guard !hosts.isEmpty else { throw BlobStoreError.insufficientCopies }
+    let prior = try await catalog.replicas(of: blob.sha256)
+    if let prior, prior.blob != blob { throw BlobStoreError.integrityMismatch }
+    let recorded = Set(prior?.nodeIDs ?? [])
+    var target = prior?.targetCopies ?? 0
     var confirmed: Set<UUID> = []
     for host in hosts where !confirmed.contains(host.node.id) {
       try Task.checkCancellation()
       do {
         let service = try BlobService.resolve(id: host.registration.address, using: system)
         try await store(blob, from: path, on: service)
-        confirmed.insert(host.node.id)
-        if confirmed.count == copies { return blob }
       } catch {
         try Task.checkCancellation()
+        continue
       }
+      if !recorded.contains(host.node.id) || target < copies {
+        try await catalog.record(blob, on: host.node.id, targetCopies: copies)
+        target = max(target, copies)
+      }
+      confirmed.insert(host.node.id)
+      if confirmed.count == copies { return blob }
     }
     throw BlobStoreError.insufficientCopies
   }

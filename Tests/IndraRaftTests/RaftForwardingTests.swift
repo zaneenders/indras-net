@@ -473,7 +473,8 @@ struct RaftForwardingTests {
     for index in 0..<valueCount {
       try await writer.write(RaftSnapshotValue(key: "seed-\(index)", value: value))
     }
-    let image = try await writer.finish(values: valueCount, receipts: 0, stateGeneration: 0)
+    let image = try await writer.finish(
+      values: valueCount, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
     let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
     let state = PersistentState(

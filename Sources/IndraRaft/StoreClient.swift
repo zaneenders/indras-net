@@ -31,7 +31,7 @@ distributed actor JobWorkerService {
   distributed func describe() -> WorkerDefinition { definition }
 }
 
-actor StoreClient: DurableJobs, StateClient {
+actor StoreClient: NodeStoreClient {
   static let leaseMilliseconds: Int64 = 15_000
   static let attemptMilliseconds: Int64 = 300_000
 
@@ -79,6 +79,30 @@ actor StoreClient: DurableJobs, StateClient {
       throw RaftServiceError.invalidState
     }
     return value
+  }
+
+  func record(_ blob: BlobRef, on nodeID: UUID, targetCopies: Int) async throws {
+    switch try await request(
+      .recordBlob(blob, nodeID: nodeID, targetCopies: targetCopies, requestID: UUID()), until: nil)
+    {
+    case .store(.accepted): return
+    case .store(.rejected(let reason)): throw IndraError(reason)
+    default: throw RaftServiceError.invalidState
+    }
+  }
+
+  func replicas(of sha256: String) async throws -> BlobReplicas? {
+    guard case .blobReplicas(let replicas) = try await request(.blobReplicas(sha256), until: nil) else {
+      throw RaftServiceError.invalidState
+    }
+    return replicas
+  }
+
+  func inventory(on nodeID: UUID, after cursor: StateCursor?, limit: Int) async throws -> BlobInventoryPage {
+    guard
+      case .blobInventory(let page) = try await request(.blobInventory(nodeID, after: cursor, limit: limit), until: nil)
+    else { throw RaftServiceError.invalidState }
+    return page
   }
 
   func values(for keys: [String]) async throws -> [String: StateValue] {

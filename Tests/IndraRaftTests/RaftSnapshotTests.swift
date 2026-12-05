@@ -31,7 +31,7 @@ struct RaftSnapshotTests {
       let draft = try await source.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
       try await writer.writeBoundary(boundary)
-      let image = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
+      let image = try await writer.finish(values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await source.sealSnapshotDraft(draft)
       let data = try await source.withSnapshotHandle(image) { file in
         let chunk = try await file.readChunk(fromAbsoluteOffset: 0, length: .bytes(image.length))
@@ -181,7 +181,8 @@ struct RaftSnapshotTests {
       let requestID = UUID()
       let receipt = RaftReceipt(digest: Data(repeating: 1, count: 32), index: 1, removed: false, outcome: nil)
       try await writer.write(RaftSnapshotFile.Receipt(id: requestID, result: receipt))
-      let image = try await writer.finish(values: valueCount, receipts: 1, stateGeneration: 0)
+      let image = try await writer.finish(
+        values: valueCount, receipts: 1, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await storage.sealSnapshotDraft(draft)
       try #require(image.length > 32 * 1024 * 1024)
 
@@ -259,7 +260,7 @@ struct RaftSnapshotTests {
       let draft = try await storage.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
       try await writer.write(Header(version: 2, index: 1, term: 1, membership: membership, retiredVoterCount: 0))
-      let image = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
+      let image = try await writer.finish(values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await storage.sealSnapshotDraft(draft)
       await #expect(throws: RaftServiceError.invalidState) {
         try await storage.withSnapshotHandle(image) { file in try await RaftSnapshotFile.read(image, from: file) }

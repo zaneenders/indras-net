@@ -3,6 +3,7 @@ package import TCPActorSystem
 package import struct Foundation.UUID
 
 public typealias ServiceInstaller = @Sendable (ServiceContext) async throws -> Void
+package protocol NodeStoreClient: StateClient, DurableJobs, BlobCatalog {}
 
 public struct ServiceContext: Sendable {
   package let actorSystem: TCPActorSystem
@@ -23,7 +24,11 @@ public struct ServiceContext: Sendable {
     get async throws { try await runtime.storeClient() }
   }
 
-  package func installStoreClient(_ client: any StateClient & DurableJobs) async throws {
+  package var blobCatalog: any BlobCatalog {
+    get async throws { try await runtime.storeClient() }
+  }
+
+  package func installStoreClient(_ client: any NodeStoreClient) async throws {
     try await runtime.installStoreClient(client)
   }
 

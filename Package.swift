@@ -121,7 +121,7 @@ let package = Package(
     .executableTarget(
       name: "IndraCLI",
       dependencies: [
-        "IndraNode", "IndraHealth", "IndraMonitor", "IndraRaft", "IndraSetu", "TCPActorSystem",
+        "IndraNode", "IndraBlob", "IndraHealth", "IndraMonitor", "IndraRaft", "IndraSetu", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "_NIOFileSystem", package: "swift-nio"),
         .product(name: "UnixSignals", package: "swift-service-lifecycle")

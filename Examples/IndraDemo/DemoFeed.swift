@@ -114,6 +114,8 @@ actor DemoFeed {
 
   private func describe(_ entry: RaftLogRecord, names: [UUID: String], jobs: [UUID: String]) -> String? {
     switch entry.operation {
+    case .recordBlob(let sha256, let nodeID, _):
+      return "Blob \(sha256.prefix(12)) on \(name(nodeID.uuidString, in: names))"
     case .noOp: return nil
     case .membership(let membership):
       let voters = membership.voters.map { name($0, in: names) }.sorted().joined(separator: ", ")

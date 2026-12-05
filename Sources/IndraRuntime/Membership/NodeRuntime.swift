@@ -42,7 +42,7 @@ package actor NodeRuntime {
   private var bootstrapOffset = 0
   private var membershipTask: Task<Void, any Error>?
   private var stopped = false
-  private var store: (any StateClient & DurableJobs)?
+  private var store: (any NodeStoreClient)?
   private var shutdownTask: Task<Void, Never>?
   private var serviceShutdown: [@Sendable () async -> Void] = []
   private var serviceMembershipChanged = false
@@ -120,12 +120,12 @@ package actor NodeRuntime {
     serviceShutdown.append(action)
   }
 
-  func installStoreClient(_ client: any StateClient & DurableJobs) throws {
+  func installStoreClient(_ client: any NodeStoreClient) throws {
     guard !stopped, store == nil else { throw IndraError("Cannot install another store client") }
     store = client
   }
 
-  func storeClient() throws -> any StateClient & DurableJobs {
+  func storeClient() throws -> any NodeStoreClient {
     guard !stopped, let store else { throw IndraError("No store client is installed") }
     return store
   }

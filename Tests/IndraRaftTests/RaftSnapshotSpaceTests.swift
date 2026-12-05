@@ -210,7 +210,7 @@ struct RaftSnapshotSpaceTests {
     var writer = RaftSnapshotFile.Writer(draft: draft)
     try await writer.writeBoundary(boundary)
     try await writer.write(RaftSnapshotValue(key: "key", value: .string(value)))
-    let image = try await writer.finish(values: 1, receipts: 0, stateGeneration: 0)
+    let image = try await writer.finish(values: 1, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
     return try await storage.withSnapshotHandle(image) { file in
       let chunk = try await file.readChunk(fromAbsoluteOffset: 0, length: .bytes(image.length))

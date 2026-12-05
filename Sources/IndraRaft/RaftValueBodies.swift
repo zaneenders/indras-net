@@ -111,6 +111,7 @@ extension StoreMutation where Value == RaftValue {
     case .put(let key, let value): mutation = .put(key: key, value: try reference(value))
     case .delete(let key): mutation = .delete(key: key)
     case .job(let job): mutation = .job(job)
+    case .recordBlob(let blob, let node, let target): mutation = .recordBlob(blob, nodeID: node, targetCopies: target)
     case .batch(let batch):
       let conditions = try batch.conditions.map { StoreCondition(key: $0.key, equals: try $0.equals.map(reference)) }
       let writes = try batch.writes.map { write -> StoreWrite<ValueReference> in
@@ -134,7 +135,7 @@ extension StoreMutation where Value == ValueReference {
       var references = Set(batch.conditions.compactMap(\.equals))
       for case .put(_, let reference) in batch.writes { references.insert(reference) }
       return references
-    case .delete, .job: return []
+    case .delete, .job, .recordBlob: return []
     }
   }
 }

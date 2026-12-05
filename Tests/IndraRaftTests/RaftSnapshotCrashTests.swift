@@ -94,7 +94,7 @@ struct RaftSnapshotCrashTests {
     let receipt = RaftReceipt(
       digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil, outcome: nil)
     try await writer.write(RaftSnapshotFile.Receipt(id: request, result: receipt))
-    let image = try await writer.finish(values: 1, receipts: 1, stateGeneration: index)
+    let image = try await writer.finish(values: 1, receipts: 1, blobs: 0, stateGeneration: index, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
     let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
     let state = PersistentState(

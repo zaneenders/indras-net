@@ -141,6 +141,8 @@ struct MonitorRaftInspection {
           entry.index <= page.appliedIndex ? "applied" : entry.index <= page.commitIndex ? "committed" : "uncommitted"
         let operation: String
         switch entry.operation {
+        case .recordBlob(let sha256, let nodeID, let copies):
+          operation = "blob \(sha256) on \(nodeID.uuidString) · target \(copies)"
         case .put(let key, let value): operation = "put \(String(reflecting: key)) = \(Self.label(value))"
         case .delete(let key): operation = "delete \(String(reflecting: key))"
         case .batch(let writes, let jobs, let jobIDs):

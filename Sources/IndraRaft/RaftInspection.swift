@@ -47,6 +47,7 @@ package struct RaftLogRecord: Codable, Sendable, Equatable {
   }
 
   package enum Operation: Codable, Sendable, Equatable {
+    case recordBlob(sha256: String, nodeID: UUID, targetCopies: Int)
     case put(key: String, value: RaftValue)
     case delete(key: String)
     // Keep the v2 job count and text alongside the details so peers can upgrade independently.

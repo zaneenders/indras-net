@@ -37,8 +37,10 @@ struct BlobStoreTests {
           name: "duplicate", id: UUID(), storeID: storeID, seeds: [reader.address], storage: firstStorage, root: root)
         await duplicate.stop()
       }
+      let secondID = UUID()
       let second = try await BlobNode.start(
-        name: "second", id: UUID(), storeID: storeID, seeds: [reader.address], storage: root.appending("second-blobs"),
+        name: "second", id: secondID, storeID: storeID, seeds: [reader.address],
+        storage: root.appending("second-blobs"),
         root: root)
       defer { await second.stop() }
       let otherID = UUID()
@@ -78,6 +80,7 @@ struct BlobStoreTests {
       }
       let saved = try JSONEncoder().encode(ref)
       _ = try await FileSystem.shared.removeItem(at: source, strategy: .sequential, recursively: false)
+      let observed = try #require(try await second.context.blobs.replicas(of: ref.sha256))
       await first.stop()
       let survivingCopy = root.appending("surviving-copy")
       try await blobs.get(ref, to: survivingCopy.string)
@@ -85,14 +88,104 @@ struct BlobStoreTests {
       #expect(received.elementsEqual(bytes))
 
       await second.stop()
+      let catalog = try #require(try await blobs.replicas(of: ref.sha256))
+      #expect(catalog == observed)
+      #expect(catalog.blob == ref)
+      #expect(catalog.targetCopies == 3)
+      #expect(catalog.nodeIDs.count == 2)
+      #expect(Set(catalog.nodeIDs) == [firstID, secondID])
+      for id in [firstID, secondID] {
+        let inventory = try await blobs.inventory(on: id, after: nil, limit: 10)
+        #expect(inventory.entries == [catalog])
+        #expect(inventory.nextCursor == nil)
+      }
+      #expect(try await blobs.inventory(on: otherID, after: nil, limit: 10).entries.isEmpty)
+      await reader.stop()
+      // A fresh client can fetch by reference from a restarted storage host while the sole voter is down.
       let restarted = try await BlobNode.start(
-        name: "first", id: firstID, storeID: storeID, seeds: [reader.address], storage: firstStorage, root: root)
+        name: "first", id: firstID, storeID: storeID, seeds: [], storage: firstStorage, root: root)
       defer { await restarted.stop() }
+      let downloader = try await BlobNode.start(
+        name: "downloader", id: UUID(), storeID: storeID, seeds: [restarted.address], storage: nil, root: root)
+      defer { await downloader.stop() }
+      let downloads = try await downloader.context.blobs
       let restored = try JSONDecoder().decode(BlobRef.self, from: saved)
       let restartedCopy = root.appending("restarted-copy")
-      try await restarted.context.blobs.get(restored, to: restartedCopy.string)
+      let discoveryDeadline = ContinuousClock.now + .seconds(15)
+      while true {
+        do {
+          try await downloads.get(restored, to: restartedCopy.string)
+          break
+        } catch BlobStoreError.unavailable where ContinuousClock.now < discoveryDeadline {
+          try await Task.sleep(for: .milliseconds(50))
+        }
+      }
       let persisted = try await [UInt8](contentsOf: restartedCopy, maximumSizeAllowed: .bytes(1_200_002))
       #expect(persisted.elementsEqual(bytes))
+    }
+  }
+
+  @Test func partialPlacementIsRecordedAndInventorySurvivesCatalogRestart() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let id = UUID()
+      let host = try await BlobNode.start(
+        name: "host", id: id, storeID: id, seeds: [], storage: root.appending("blobs"), root: root)
+      defer { await host.stop() }
+      let blobs = try await host.context.blobs
+      let source = root.appending("source")
+      try await Array("abc".utf8).write(
+        toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+      let ref = try BlobRef(sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", byteCount: 3)
+      await #expect(throws: BlobStoreError.invalidReference) { try await blobs.replicas(of: "../blob") }
+      #expect(try await blobs.replicas(of: ref.sha256) == nil)
+      await #expect(throws: BlobStoreError.insufficientCopies) { try await blobs.put(fileAt: source.string, copies: 2) }
+      let partial = try #require(try await blobs.replicas(of: ref.sha256))
+      #expect(partial.blob == ref)
+      #expect(partial.nodeIDs == [id])
+      #expect(partial.targetCopies == 2)
+
+      let emptyFile = root.appending("empty")
+      try await [UInt8]().write(
+        toFileAt: emptyFile, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+      let empty = try await blobs.put(fileAt: emptyFile.string, copies: 1)
+      let first = try await blobs.inventory(on: id, after: nil, limit: 1)
+      let cursor = try #require(first.nextCursor)
+      #expect(first.entries.count == 1)
+      #expect(try await blobs.put(fileAt: source.string, copies: 1) == ref)
+      let last = try await blobs.inventory(on: id, after: cursor, limit: 1)
+      #expect(last.entries.count == 1)
+      #expect(last.nextCursor == nil)
+      let entries = first.entries + last.entries
+      #expect(Set(entries.map(\.blob)) == [ref, empty])
+      #expect(entries.first(where: { $0.blob == ref })?.targetCopies == 2)
+      #expect(entries.first(where: { $0.blob == empty })?.targetCopies == 1)
+      await #expect(throws: StateReadError.invalidCursor) {
+        try await blobs.inventory(on: UUID(), after: cursor, limit: 1)
+      }
+      await #expect(throws: BlobStoreError.insufficientCopies) { try await blobs.put(fileAt: source.string, copies: 3) }
+      await #expect(throws: StateReadError.snapshotChanged) {
+        try await blobs.inventory(on: id, after: cursor, limit: 1)
+      }
+      await host.stop()
+
+      let restarted = try await BlobNode.start(name: "host", id: id, storeID: id, seeds: [], storage: nil, root: root)
+      defer { await restarted.stop() }
+      let catalog = try await restarted.context.blobs
+      let saved = try #require(try await catalog.replicas(of: ref.sha256))
+      #expect(saved.nodeIDs == [id])
+      #expect(saved.targetCopies == 3)
+      let inventory = try await catalog.inventory(on: id, after: nil, limit: 10)
+      #expect(Set(inventory.entries.map(\.blob)) == [ref, empty])
+      #expect(inventory.nextCursor == nil)
+
+      try await Array("a".utf8).write(
+        toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))
+      await #expect(throws: BlobStoreError.insufficientCopies) {
+        try await catalog.put(fileAt: source.string, copies: 1)
+      }
+      #expect(try await catalog.replicas(of: "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb") == nil)
     }
   }
 

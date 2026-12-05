@@ -8,6 +8,9 @@ import _NIOFileSystem
 
 enum RaftRequest: Codable, Sendable {
   case commitBatch(StoreBatch, requestID: UUID)
+  case recordBlob(BlobRef, nodeID: UUID, targetCopies: Int, requestID: UUID)
+  case blobReplicas(String)
+  case blobInventory(UUID, after: StateCursor?, limit: Int)
   case jobMutation(JobMutation, requestID: UUID)
   case jobStatus(UUID)
   case jobs(queue: String, after: UUID?)
@@ -63,6 +66,8 @@ enum RaftReply: Codable, Sendable, Equatable {
   case value(RaftValue?)
   case values([String: StateValue])
   case page(StatePage)
+  case blobReplicas(BlobReplicas?)
+  case blobInventory(BlobInventoryPage)
   case applied(RaftWriteResult)
   case status(RaftStatus)
   case client(String)
@@ -262,6 +267,8 @@ actor RaftHost {
 
   private enum ReadQuery: Sendable {
     case value(String)
+    case blobReplicas(String)
+    case blobInventory(UUID, StateCursor?, Int)
     case values([String])
     case scan(Range<String>, StateCursor?, Int)
     case job(UUID)
@@ -288,6 +295,11 @@ actor RaftHost {
       return .complete(.notLeader(instance.leaderId))
     }
     switch request {
+    case .recordBlob(let blob, let nodeID, let copies, let id):
+      return try await submit(.recordBlob(blob, nodeID: nodeID, targetCopies: copies), id: id)
+    case .blobReplicas(let sha256): return try await prepareRead(.blobReplicas(sha256))
+    case .blobInventory(let nodeID, let cursor, let limit):
+      return try await prepareRead(.blobInventory(nodeID, cursor, limit))
     case .get(let key): return try await prepareRead(.value(key))
     case .values(let keys): return try await prepareRead(.values(keys))
     case .scan(let range, let cursor, let limit): return try await prepareRead(.scan(range, cursor, limit))
@@ -358,6 +370,9 @@ actor RaftHost {
       operation = .noOp
     } else {
       switch try JSONDecoder().decode(LoggedMutation.self, from: entry.command) {
+      case .recordBlob(let blob, let nodeID, let copies):
+        outcome = try await inspectedOutcome(of: entry, at: index)
+        operation = .recordBlob(sha256: blob.sha256, nodeID: nodeID, targetCopies: copies)
       case .put(let key, let reference):
         let value = try await storage.tree.withReadSnapshot { view in
           try await RaftStorage.readValue(.value(reference), in: view)
@@ -516,6 +531,10 @@ actor RaftHost {
 
   private func read(_ query: ReadQuery) async throws -> RaftReply {
     switch query {
+    case .blobReplicas(let sha256): return try await .blobReplicas(storage.blobReplicas(of: sha256))
+    case .blobInventory(let nodeID, let cursor, let limit):
+      return try await .blobInventory(
+        storage.blobInventory(on: nodeID, after: cursor, limit: limit, identity: identity))
     case .value(let key): return .value(try await storage.value(for: key))
     case .values(let keys): return try await .values(storage.values(for: keys))
     case .scan(let range, let cursor, let limit):

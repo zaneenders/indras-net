@@ -448,7 +448,8 @@ struct JobStorageTests {
       var writer = RaftSnapshotFile.Writer(draft: invalidDraft)
       try await writer.writeBoundary(next)
       try await writer.write(JobSnapshotRow(partition: .jobLease, key: running.id.uuidString, row: .id(running.id)))
-      let invalidImage = try await writer.finish(values: 0, receipts: 0, stateGeneration: 0)
+      let invalidImage = try await writer.finish(
+        values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await replica.sealSnapshotDraft(invalidDraft)
       let invalidFile = try await replica.withSnapshotHandle(invalidImage) {
         try await RaftSnapshotFile.read(invalidImage, from: $0)

@@ -88,6 +88,10 @@ swift run indra daemon --blob-directory /absolute/blobs
 swift run indra blob put /absolute/file --copies 2
 # Download and verify the blob at an unused local path.
 swift run indra blob get SHA256 --bytes BYTE_COUNT --output /absolute/destination
+# Show recorded replicas, current reachability, and copy-count risks.
+swift run indra blob replicas SHA256
+# Check the impact of stopping a storage node. Pass --cursor TOKEN to continue.
+swift run indra blob inventory NODE_UUID --limit 50 --json
 # Enable file transfers on the node's existing TCP port.
 swift run indra daemon --setu-directory /absolute/shared
 # Send a file and print its verified receipt.

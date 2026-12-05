@@ -1,16 +1,45 @@
 import ArgumentParser
 import Foundation
+import IndraBlob
 import IndraNode
 import _NIOFileSystem
 
 struct BlobCommand: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
-    commandName: "blob", abstract: "Store and retrieve immutable files.", subcommands: [Put.self, Get.self])
+    commandName: "blob", abstract: "Store and retrieve immutable files.",
+    subcommands: [Put.self, Get.self, Replicas.self, Inventory.self])
 
   fileprivate static let controlName = "indra.blob.control"
+  fileprivate static let catalogName = "indra.blob.catalog"
   static let install: ServiceInstaller = { context in
-    let transfers = try await BlobTransfers(store: context.blobs)
+    let store = try await context.blobs
+    let transfers = BlobTransfers(store: store)
     try await context.receptionist.registerCommand(controlName) { request in try await transfers.handle(request) }
+    let receptionist = context.receptionist
+    let serviceKey = BlobService.serviceKey(storeID: context.storeID)
+    try await receptionist.registerCommand(catalogName) { (query: CatalogQuery) in
+      let entries: [BlobReplicas]
+      let next: StateCursor?
+      switch query {
+      case .replicas(let sha256):
+        guard let record = try await store.replicas(of: sha256) else {
+          throw IndraError("No replica record for this blob")
+        }
+        (entries, next) = ([record], nil)
+      case .inventory(let node, let after, let limit):
+        do {
+          let page = try await store.inventory(on: node, after: after, limit: limit)
+          (entries, next) = (page.entries, page.nextCursor)
+        } catch StateReadError.snapshotChanged {
+          throw IndraError("Inventory changed. Restart the listing from its first page.")
+        }
+      }
+      let registrations = await receptionist.services(for: serviceKey)
+      let recorded = Set(entries.flatMap(\.nodeIDs))
+      return try CatalogPage(
+        entries: entries, registered: recorded.intersection(registrations.map(\.node.id)),
+        nextCursor: next.map { try JSONEncoder().encode($0).base64EncodedString() })
+    }
     try await context.onShutdown { await transfers.stop() }
   }
 }
@@ -93,6 +122,140 @@ private struct BlobControl: ParsableArguments {
   }
 }
 
+private struct CatalogPage: Codable, Sendable {
+  let entries: [BlobReplicas]
+  let registered: Set<UUID>
+  let nextCursor: String?
+}
+
+private enum CatalogQuery: Codable, Sendable {
+  case replicas(String)
+  case inventory(UUID, after: StateCursor?, limit: Int)
+
+  func read(socket: String?) async throws -> ReportPage {
+    let socket = try await NodePaths.socket(override: socket)
+    let page = try await NodeControl.command(
+      BlobCommand.catalogName, input: self, returning: CatalogPage.self, socket: socket,
+      timeout: NodeControl.commandTimeout)
+    guard
+      case .status(let status) = try await NodeControl.request(
+        .status, socket: socket, timeout: NodeControl.commandTimeout)
+    else { throw IndraError("Unexpected daemon response") }
+    var membership: [UUID: String] = [:]
+    for member in status.members { membership[member.node.id] = member.state.rawValue }
+    membership[status.node.id] = "local"
+    let stopping: UUID? = if case .inventory(let id, _, _) = self { id } else { nil }
+    let entries = page.entries.map { record in
+      let nodes = record.nodeIDs.map { id in
+        ReplicaReport.Node(id: id, membership: membership[id] ?? "unknown", registered: page.registered.contains(id))
+      }
+      let reachable = nodes.filter { $0.registered && ($0.membership == "alive" || $0.membership == "local") }
+      return ReplicaReport(
+        blob: record.blob, targetCopies: record.targetCopies, recordedReplicas: nodes,
+        current: CopyHealth(reachable: reachable.count, target: record.targetCopies),
+        ifNodeStops: stopping.map { node in
+          CopyHealth(reachable: reachable.count { $0.id != node }, target: record.targetCopies)
+        })
+    }
+    return ReportPage(node: stopping, entries: entries, nextCursor: page.nextCursor)
+  }
+}
+
+private struct CopyHealth: Encodable {
+  let reachable: Int
+  let risks: [String]
+
+  init(reachable: Int, target: Int) {
+    self.reachable = reachable
+    var risks: [String] = []
+    if reachable == 0 { risks.append("no reachable copies") }
+    if reachable == 1 { risks.append("last reachable copy") }
+    if reachable < target { risks.append("below target") }
+    self.risks = risks
+  }
+}
+
+private struct ReplicaReport: Encodable {
+  struct Node: Encodable {
+    let id: UUID
+    let membership: String
+    let registered: Bool
+  }
+  let blob: BlobRef
+  let targetCopies: Int
+  let recordedReplicas: [Node]
+  let current: CopyHealth
+  let ifNodeStops: CopyHealth?
+}
+
+private struct ReportPage: Encodable {
+  let node: UUID?
+  let entries: [ReplicaReport]
+  let nextCursor: String?
+}
+
+private struct Replicas: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    abstract: "Show recorded copies and current blob-host reachability.",
+    discussion: "Reachable counts recorded nodes that advertise blob storage and are local or marked alive.")
+  @OptionGroup var options: LocalOptions
+  @Argument(help: "Lowercase SHA-256 digest.") var sha256: String
+
+  func run() async throws {
+    guard BlobRef.isValidSHA256(sha256) else { throw ValidationError("Expected a lowercase SHA-256 digest") }
+    guard let report = try await CatalogQuery.replicas(sha256).read(socket: options.socket).entries.first else {
+      throw IndraError("Missing blob replica record")
+    }
+    if options.json { return try printBlobJSON(report) }
+    print("sha256=\(report.blob.sha256) bytes=\(report.blob.byteCount)")
+    print(
+      "target=\(report.targetCopies) recorded=\(report.recordedReplicas.count) reachable=\(report.current.reachable)")
+    if !report.current.risks.isEmpty { print("Risk: " + report.current.risks.joined(separator: ", ")) }
+    print("RECORDED NODE  MEMBERSHIP  BLOB SERVICE")
+    for node in report.recordedReplicas {
+      print("\(node.id)  \(node.membership)  \(node.registered ? "registered" : "unregistered")")
+    }
+  }
+}
+
+private struct Inventory: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    abstract: "Show one page of recorded blobs and how stopping this node affects their reachable copies.",
+    discussion: "Reachable counts recorded nodes that advertise blob storage and are local or marked alive.")
+  @OptionGroup var options: LocalOptions
+  @Argument(help: "Storage node UUID.") var node: String
+  @Option(help: "Maximum blobs per page (1...100).") var limit: Int = 100
+  @Option(help: "Continuation token from the preceding page.") var cursor: String?
+
+  func run() async throws {
+    guard let node = UUID(uuidString: node) else { throw ValidationError("Expected a storage node UUID") }
+    guard (1...100).contains(limit) else { throw ValidationError("--limit must be between 1 and 100") }
+    let after = try cursor.map { token in
+      guard let data = Data(base64Encoded: token), let cursor = try? JSONDecoder().decode(StateCursor.self, from: data)
+      else { throw ValidationError("Invalid inventory cursor") }
+      return cursor
+    }
+    let page = try await CatalogQuery.inventory(node, after: after, limit: limit).read(socket: options.socket)
+    if options.json { return try printBlobJSON(page) }
+    print("SHA256  BYTES  TARGET  RECORDED  REGISTERED  REACHABLE  AFTER STOP  RISK AFTER STOP")
+    for entry in page.entries {
+      guard let after = entry.ifNodeStops else { throw IndraError("Missing shutdown projection") }
+      let risk = after.risks.isEmpty ? "-" : after.risks.joined(separator: ", ")
+      print(
+        "\(entry.blob.sha256)  \(entry.blob.byteCount)  \(entry.targetCopies)  \(entry.recordedReplicas.count)  "
+          + "\(entry.recordedReplicas.count(where: \.registered))  \(entry.current.reachable)  \(after.reachable)  \(risk)"
+      )
+    }
+    if let cursor = page.nextCursor { print("next_cursor=\(cursor)") }
+  }
+}
+
+private func printBlobJSON(_ value: some Encodable) throws {
+  let encoder = JSONEncoder()
+  encoder.outputFormatting = [.sortedKeys]
+  print(String(decoding: try encoder.encode(value), as: UTF8.self))
+}
+
 private struct Put: AsyncParsableCommand {
   static let configuration = CommandConfiguration(abstract: "Store a file and print its blob reference as JSON.")
   @OptionGroup var control: BlobControl
@@ -103,9 +266,7 @@ private struct Put: AsyncParsableCommand {
     guard copies > 0 else { throw ValidationError("--copies must be positive") }
     let path = try await absolutePath(FilePath(file))
     let ref = try await control.run(.put(path: path.string, copies: copies))
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys]
-    print(String(decoding: try encoder.encode(ref), as: UTF8.self))
+    try printBlobJSON(ref)
   }
 }
 

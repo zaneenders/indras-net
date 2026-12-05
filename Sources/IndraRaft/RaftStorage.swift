@@ -54,6 +54,7 @@ enum StoreMutation<Value: Codable & Equatable & Sendable>: Codable, Sendable {
   case delete(key: String)
   case batch(MutationBatch<Value>)
   case job(JobMutation)
+  case recordBlob(BlobRef, nodeID: UUID, targetCopies: Int)
 
   func encode() throws -> Data {
     let encoder = JSONEncoder()
@@ -112,6 +113,8 @@ struct RaftStorage: Sendable {
     case bodyUses(count: Int, length: Int)
     case receipt(RaftReceipt)
     case job(JobRow)
+    case blob(BlobReplicas)
+    case blobPlacement
 
     var appliedIndex: LogIndex? {
       if case .applied(let index) = self { return index }
@@ -169,7 +172,8 @@ struct RaftStorage: Sendable {
     let (state, applied, snapshot) = try await tree.withReadSnapshot { view in
       let applied = try Self.readApplied(try await view.value(for: "meta", sortKey: "applied"))
       let generation = try Self.readApplied(try await view.value(for: "meta", sortKey: "stateGeneration"))
-      guard generation <= applied else { throw RaftServiceError.invalidState }
+      let catalogGeneration = try Self.readApplied(try await view.value(for: "meta", sortKey: "blobGeneration"))
+      guard generation <= applied, catalogGeneration <= applied else { throw RaftServiceError.invalidState }
       let header: Header
       switch try await view.value(for: "meta", sortKey: "raft") {
       case nil:
@@ -427,6 +431,7 @@ struct RaftStorage: Sendable {
           }
           after = page.nextAfter
         } while after != nil
+        let blobCount = try await Self.writeBlobSnapshot(from: view, to: &writer)
         for partition in JobPartition.allCases {
           repeat {
             let page = try await view.scan(
@@ -439,11 +444,14 @@ struct RaftStorage: Sendable {
           } while after != nil
         }
         let generation = try Self.readApplied(try await view.value(for: "meta", sortKey: "stateGeneration"))
-        let image = try await writer.finish(values: values, receipts: receipts, stateGeneration: generation)
+        let catalogGeneration = try Self.readApplied(try await view.value(for: "meta", sortKey: "blobGeneration"))
+        let image = try await writer.finish(
+          values: values, receipts: receipts, blobs: blobCount, stateGeneration: generation,
+          catalogGeneration: catalogGeneration)
         try await sealSnapshotDraft(draft)
         return RaftSnapshotFile(
           image: image, boundary: boundary, stateGeneration: generation, valueCount: values, receiptCount: receipts,
-          entriesOffset: entriesOffset)
+          entriesOffset: entriesOffset, blobCount: blobCount, catalogGeneration: catalogGeneration)
       } catch {
         await discardSnapshotDraft(draft)
         throw error
@@ -461,8 +469,11 @@ struct RaftStorage: Sendable {
       try await transaction.updateValue(.retiredVoter, for: "retiredVoter", sortKey: peer)
     }
     try await transaction.updateValue(.applied(snapshot.stateGeneration), for: "meta", sortKey: "stateGeneration")
+    try await transaction.updateValue(.applied(snapshot.catalogGeneration), for: "meta", sortKey: "blobGeneration")
     try await Self.clear("data", in: &transaction)
     try await Self.clear("request", in: &transaction)
+    try await Self.clear("blob", in: &transaction)
+    try await Self.clear("blobPlacement", in: &transaction)
     for partition in JobPartition.allCases { try await Self.clear(partition.rawValue, in: &transaction) }
     for _ in 0..<snapshot.valueCount {
       let record = try await reader.read(RaftSnapshotValue.self)
@@ -483,6 +494,9 @@ struct RaftStorage: Sendable {
       guard receipt.index > 0, receipt.index <= snapshot.boundary.index, receipt.digest.count == 32,
         try await transaction.updateValue(.receipt(receipt), for: "request", sortKey: key) == nil
       else { throw RaftServiceError.invalidState }
+    }
+    for _ in 0..<snapshot.blobCount {
+      try await Self.restoreBlob(reader.read(BlobReplicas.self), in: &transaction)
     }
     while !reader.isAtEnd {
       let entry = try await reader.read(JobSnapshotRow.self)
@@ -615,6 +629,8 @@ struct RaftStorage: Sendable {
     case .job(.enqueue(let job)): try validateSubmission(job)
     case .job(.finish(let id, _, let outcome, _)): try validateFinish(id, outcome: outcome)
     case .job: break
+    case .recordBlob(_, _, let targetCopies):
+      guard targetCopies > 0 else { throw BlobStoreError.invalidCopyCount }
     }
     try validateLog(entry, index: index)
   }
@@ -678,6 +694,9 @@ struct RaftStorage: Sendable {
             stateChanged = outcome == .accepted && !batch.writes.isEmpty
           case .job(let mutation):
             outcome = try await Self.apply(mutation, in: &transaction)
+            stateChanged = false
+          case .recordBlob(let blob, let node, let target):
+            outcome = try await Self.recordBlob(blob, on: node, targetCopies: target, at: index, in: &transaction)
             stateChanged = false
           }
           if stateChanged {

@@ -6,13 +6,13 @@ import RaftCore
 import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
-  // The header is followed by retired voters, values, receipts, job rows, and the footer.
-  private static let formatVersion = 5
+  // The header is followed by retired voters, values, receipts, blob records, job rows, and the footer.
+  private static let formatVersion = 6
   private static let bufferBytes = 64 * 1024
   // Values come from a bounded Raft command. Allow space for the snapshot envelope.
   private static let maximumRecordBytes = ReplicationLimits.maximumPayloadBytes + 4096
   static let checksumLength = SHA256.byteCount
-  private static let footerBytes: Int64 = 24
+  private static let footerBytes: Int64 = 40
   static let namePrefix = "raft-snapshot-"
 
   private struct Header: Codable {
@@ -55,6 +55,8 @@ struct RaftSnapshotFile: Sendable {
   let valueCount: Int
   let receiptCount: Int
   let entriesOffset: Int64
+  let blobCount: Int
+  let catalogGeneration: LogIndex
 
   private var entriesEnd: Int64 { image.length - Self.footerBytes }
 
@@ -67,16 +69,19 @@ struct RaftSnapshotFile: Sendable {
     var footer = try await file.readChunk(fromAbsoluteOffset: end, length: .bytes(footerBytes))
     guard let values = footer.readInteger(as: UInt64.self), let receipts = footer.readInteger(as: UInt64.self),
       let generation = footer.readInteger(as: LogIndex.self),
+      let blobs = footer.readInteger(as: UInt64.self), let catalogGeneration = footer.readInteger(as: LogIndex.self),
       let valueCount = Int(exactly: values), let receiptCount = Int(exactly: receipts),
-      values <= UInt64(end / 5), receipts <= UInt64(end / 5) - values
+      let blobCount = Int(exactly: blobs), values <= UInt64(end / 5),
+      receipts <= UInt64(end / 5) - values, blobs <= UInt64(end / 5) - values - receipts
     else { throw RaftServiceError.invalidState }
     var reader = Reader(file: file, offset: 0, end: end)
     let boundary = try await reader.readBoundary()
-    guard generation <= boundary.index else { throw RaftServiceError.invalidState }
+    guard generation <= boundary.index, catalogGeneration <= boundary.index, (blobs == 0) == (catalogGeneration == 0)
+    else { throw RaftServiceError.invalidState }
     try boundary.consensusSnapshot.validate()
     return Self(
       image: image, boundary: boundary, stateGeneration: generation, valueCount: valueCount, receiptCount: receiptCount,
-      entriesOffset: reader.offset)
+      entriesOffset: reader.offset, blobCount: blobCount, catalogGeneration: catalogGeneration)
   }
 
   static func verifyChecksum(_ image: Image, from file: ReadFileHandle) async throws {
@@ -183,10 +188,14 @@ struct RaftSnapshotFile: Sendable {
       buffer.writeBytes(bytes)
     }
 
-    mutating func finish(values: Int, receipts: Int, stateGeneration: LogIndex) async throws -> Image {
+    mutating func finish(
+      values: Int, receipts: Int, blobs: Int, stateGeneration: LogIndex, catalogGeneration: LogIndex
+    ) async throws -> Image {
       buffer.writeInteger(UInt64(values))
       buffer.writeInteger(UInt64(receipts))
       buffer.writeInteger(stateGeneration)
+      buffer.writeInteger(UInt64(blobs))
+      buffer.writeInteger(catalogGeneration)
       try await flush()
       return draft.image()
     }
