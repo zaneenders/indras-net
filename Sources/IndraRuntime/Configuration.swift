@@ -146,6 +146,7 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
 }
 
 public struct NodeConfiguration: Codable, Sendable, Equatable {
+  public let version: Int
   public var id: UUID
   public var name: String
   public var cluster: String
@@ -165,6 +166,7 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
     listenHost: String, advertisedHost: String,
     port: Int, seeds: [PeerAddress], probeIntervalMilliseconds: Int, requestTimeoutMilliseconds: Int
   ) {
+    self.version = BuildIdentity.releaseMajorVersion
     self.id = id
     self.name = name
     self.cluster = cluster
@@ -181,6 +183,12 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
 
   public init(from decoder: any Decoder) throws {
     let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
+    version = try fields.decode(Int.self, forKey: .version)
+    guard version == BuildIdentity.releaseMajorVersion else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .version, in: fields,
+        debugDescription: "Unsupported configuration version \(version), expected \(BuildIdentity.releaseMajorVersion)")
+    }
     id = try fields.decode(UUID.self, forKey: .id)
     name = try fields.decode(String.self, forKey: .name)
     cluster = try fields.decode(String.self, forKey: .cluster)

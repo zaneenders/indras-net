@@ -1,4 +1,7 @@
 package struct BuildIdentity: Codable, Hashable, Sendable {
+  // Keep this pin aligned with the major version of the Indra release tag.
+  static let releaseMajorVersion = 0
+
   package let commit: String
   package let isDirty: Bool?
 

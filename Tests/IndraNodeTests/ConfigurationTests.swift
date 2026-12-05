@@ -63,7 +63,7 @@ struct ConfigurationTests {
     let node = makeConfiguration(name: "configured", seeds: [])
     let encoded = try JSONEncoder().encode(node)
     let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    #expect(fields["version"] == nil)
+    #expect(fields["version"] as? Int == 0)
     let services = try #require(fields["services"] as? [String: Any])
     #expect(services["blobDirectory"] is NSNull)
     #expect(services["setuDirectory"] is NSNull)
@@ -93,6 +93,17 @@ struct ConfigurationTests {
         #expect(key.stringValue == required)
         #expect(context.codingPath.map(\.stringValue) == ["services"])
       }
+    }
+  }
+
+  @Test func configurationRejectsUnsupportedAndMalformedVersions() throws {
+    let encoded = try JSONEncoder().encode(makeConfiguration(name: "configured", seeds: []))
+    var fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    let invalid: [Any] = [1, -1, "0", false, 0.5, NSNull()]
+    for value in invalid {
+      fields["version"] = value
+      let json = try JSONSerialization.data(withJSONObject: fields)
+      #expect(throws: DecodingError.self) { try JSONDecoder().decode(NodeConfiguration.self, from: json) }
     }
   }
 
