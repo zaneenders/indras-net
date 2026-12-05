@@ -86,7 +86,7 @@ package actor NodeRuntime {
     let membership = startMembership()
     let context = ServiceContext(
       actorSystem: system, receptionist: receptionist, cluster: configuration.cluster,
-      storeID: configuration.storeID, replicaHosting: configuration.replicaHosting,
+      storeID: configuration.storeID, replicaHosting: configuration.services.replicaHosting,
       configurationPath: configurationPath, started: telemetry.started,
       nodeID: configuration.id, runtime: self)
     do {
@@ -174,17 +174,15 @@ package actor NodeRuntime {
 
   func stageReplicaClient(bootstrapNode: UUID) async throws {
     try await updateConfiguration { runtime in
-      var updated = try await NodeConfiguration.load(path: runtime.configurationPath)
-      let onDiskHosting = updated.replicaHosting
+      let active = runtime.configuration
       let client = ReplicaHosting.client(bootstrapNode: bootstrapNode)
-      updated.replicaHosting = runtime.configuration.replicaHosting
-      guard runtime.configuration.canReload(updated),
-        onDiskHosting == updated.replicaHosting || onDiskHosting == client
-      else { throw IndraError("The configuration changed on disk. Check it before retrying.") }
       guard !runtime.stopped else { throw IndraError("Node is stopping") }
-      guard onDiskHosting != client else { return }
-      updated.replicaHosting = client
-      try await updated.save(path: runtime.configurationPath, overwrite: true)
+      _ = try await NodeConfiguration.update(path: runtime.configurationPath) { saved in
+        guard saved.id == active.id, saved.storeID == active.storeID, saved.cluster == active.cluster,
+          saved.services.replicaHosting == active.services.replicaHosting || saved.services.replicaHosting == client
+        else { throw IndraError("The configured node, store, or replica role changed on disk.") }
+        saved.services.replicaHosting = client
+      }
     }
   }
 
@@ -210,12 +208,14 @@ package actor NodeRuntime {
 
   private func applyConfiguration(addingSeed seed: PeerAddress?) async throws {
     guard !stopped else { throw IndraError("Node is stopping") }
-    var updated: NodeConfiguration
+    let active = configuration
+    let updated: NodeConfiguration
     do {
-      updated = try await NodeConfiguration.load(path: configurationPath)
-      guard configuration.canReload(updated) else {
-        throw IndraError(
-          "Identity, store, replica hosting, cluster, address, port, and SWIM timing changes require a restart")
+      updated = try await NodeConfiguration.update(path: configurationPath) { saved in
+        guard active.canReload(saved) else {
+          throw IndraError("Configuration changes beyond the node name and seeds require a restart")
+        }
+        if let seed, !saved.seeds.contains(seed) { saved.seeds.append(seed) }
       }
     } catch is CancellationError {
       throw CancellationError()
@@ -225,10 +225,6 @@ package actor NodeRuntime {
     }
     guard !stopped else { throw IndraError("Node is stopping") }
     configurationError = nil
-    if let seed, !updated.seeds.contains(seed) {
-      updated.seeds.append(seed)
-      try await updated.save(path: configurationPath, overwrite: true)
-    }
     guard updated != configuration else { return }
     let addedSeeds = updated.seeds.filter { !configuration.seeds.contains($0) }
     if updated.name != configuration.name { serviceMembershipChanged = true }

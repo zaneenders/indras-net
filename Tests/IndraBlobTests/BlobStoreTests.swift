@@ -102,8 +102,9 @@ struct BlobStoreTests {
       #expect(try await blobs.inventory(on: otherID, after: nil, limit: 10).entries.isEmpty)
       await reader.stop()
       // A fresh client can fetch by reference from a restarted storage host while the sole voter is down.
-      let restarted = try await BlobNode.start(
-        name: "first", id: firstID, storeID: storeID, seeds: [], storage: firstStorage, root: root)
+      _ = try await NodeConfiguration.update(path: first.context.configurationPath) { $0.seeds = [] }
+      let restarted = try await BlobNode.launch(
+        configuration: NodeConfigurationFile(loading: first.context.configurationPath))
       defer { await restarted.stop() }
       let downloader = try await BlobNode.start(
         name: "downloader", id: UUID(), storeID: storeID, seeds: [restarted.address], storage: nil, root: root)
@@ -170,7 +171,9 @@ struct BlobStoreTests {
       }
       await host.stop()
 
-      let restarted = try await BlobNode.start(name: "host", id: id, storeID: id, seeds: [], storage: nil, root: root)
+      _ = try await NodeConfiguration.update(path: host.context.configurationPath) { $0.services.blobDirectory = nil }
+      let restarted = try await BlobNode.launch(
+        configuration: NodeConfigurationFile(loading: host.context.configurationPath))
       defer { await restarted.stop() }
       let catalog = try await restarted.context.blobs
       let saved = try #require(try await catalog.replicas(of: ref.sha256))
@@ -262,19 +265,24 @@ private struct BlobNode {
     } else {
       hosting = .client(bootstrapNode: storeID)
     }
-    try await NodeConfiguration(
-      version: 1, id: id, name: name, cluster: "blob-tests", storeID: storeID, replicaHosting: hosting,
+    let configuration = NodeConfiguration(
+      id: id, name: name, cluster: "blob-tests", storeID: storeID,
+      services: .init(replicaHosting: hosting, blobDirectory: storage?.string, setuDirectory: nil),
+      controlSocket: socket,
       listenHost: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0, seeds: seeds,
       probeIntervalMilliseconds: 200, requestTimeoutMilliseconds: 500
-    ).save(path: config, overwrite: true)
+    )
+    return try await launch(configuration: configuration.create(path: config))
+  }
+
+  static func launch(configuration: NodeConfigurationFile) async throws -> Self {
     let installed = Mutex<ServiceContext?>(nil)
-    let services: [ServiceInstaller] = storage.map { [blobStorage(directory: $0.string)] } ?? []
     let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
     let task = Task {
       do {
         try await runNode(
-          configurationPath: config, socket: socket,
-          services: services + [{ context in installed.withLock { $0 = context } }]
+          configuration: configuration,
+          services: [{ context in installed.withLock { $0 = context } }]
         ) { identity in
           ready.yield(identity)
           ready.finish()

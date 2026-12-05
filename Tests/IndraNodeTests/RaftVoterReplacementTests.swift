@@ -28,7 +28,7 @@ struct RaftVoterReplacementTests {
       configuration.id = id
       configuration.cluster = group.uuidString
       configuration.storeID = group
-      configuration.replicaHosting = .replica(
+      configuration.services.replicaHosting = .replica(
         directory: root.appending(name).appending("raft").string,
         startup: id == group ? .bootstrap : .join(bootstrapNode: group))
       configuration.requestTimeoutMilliseconds = 1_000
@@ -39,9 +39,9 @@ struct RaftVoterReplacementTests {
     }
 
     let alpha = try await replica("alpha", id: UUID(), seeds: [])
-    try await alpha.runRaft(logName: "daemon.log", stopWith: .terminate) { alphaNode in
+    try await alpha.run(logName: "daemon.log", stopWith: .terminate) { alphaNode in
       let beta = try await replica("beta", id: UUID(), seeds: [alphaNode.address])
-      try await beta.runRaft(logName: "daemon.log", stopWith: .terminate) { betaNode in
+      try await beta.run(logName: "daemon.log", stopWith: .terminate) { betaNode in
         let seeds = [alphaNode.address, betaNode.address]
         let retired = try await replica("original", id: group, seeds: seeds)
         let initialVoters = [alpha.id, beta.id, retired.id].map(\.uuidString).sorted()
@@ -49,7 +49,7 @@ struct RaftVoterReplacementTests {
         let initialValue = RaftValue.string("before failover")
         let requestID = UUID()
         let original = RaftRequest.put(key: key, value: initialValue, requestID: requestID)
-        let receipt = try await retired.runRaft(logName: "before-crash.log", stopWith: .kill) { _ in
+        let receipt = try await retired.run(logName: "before-crash.log", stopWith: .kill) { _ in
           for learner in [alpha, beta] {
             _ = try await retired.forward(.changeMembership(.add(learner.id), requestID: UUID()), group: group)
           }
@@ -82,7 +82,7 @@ struct RaftVoterReplacementTests {
           "--request-id", changeID.uuidString
         ]
 
-        try await replacement.runRaft(logName: "daemon.log", stopWith: .terminate) { _ in
+        try await replacement.run(logName: "daemon.log", stopWith: .terminate) { _ in
           let replacementID = replacement.id.uuidString
           let result = try await operatorNode.command(arguments, timeout: .seconds(15))
           try #require(String(decoding: result, as: UTF8.self).hasSuffix(" request_id=\(changeID)\n"))
@@ -106,7 +106,7 @@ struct RaftVoterReplacementTests {
           try #require(try await alpha.forward(original, group: group) == .applied(receipt))
           try #require(try await beta.forward(.get(key: key), group: group) == .value(updatedValue))
 
-          try await retired.runRaft(logName: "after-restart.log", stopWith: .terminate) { retiredNode in
+          try await retired.run(logName: "after-restart.log", stopWith: .terminate) { retiredNode in
             try await beta.waitForServices(from: retiredNode)
             try #require(try await beta.forward(.get(key: key), group: group) == .value(updatedValue))
             for daemon in [alpha, beta, replacement] {
@@ -123,12 +123,6 @@ struct RaftVoterReplacementTests {
 
 extension DaemonProcess {
   fileprivate var raftDirectory: FilePath { directory.appending("raft") }
-
-  fileprivate func runRaft<Value: Sendable>(
-    logName: String, stopWith signal: Signal, _ body: @Sendable (NodeIdentity) async throws -> Value
-  ) async throws -> Value {
-    try await run(arguments: [], logName: logName, stopWith: signal, body)
-  }
 
   fileprivate func raftStatus(timeout: Duration) async throws -> RaftStatus {
     let reply = try await NodeControl.command(

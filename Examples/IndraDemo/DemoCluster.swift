@@ -268,11 +268,12 @@ actor DemoCluster {
     let config = directory.appending("config.json").string
     let socket = directory.appending("control.sock").string
     let seeds = replicas.filter { tasks[$0.id] != nil }.map(\.address)
-    try await NodeConfiguration(
-      version: 1, id: id, name: name, cluster: "demo-\(storeID)", storeID: storeID, replicaHosting: hosting,
+    let configuration = try await NodeConfiguration(
+      id: id, name: name, cluster: "demo-\(storeID)", storeID: storeID,
+      services: .init(replicaHosting: hosting, blobDirectory: nil, setuDirectory: nil), controlSocket: socket,
       listenHost: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0, seeds: seeds,
       probeIntervalMilliseconds: 300, requestTimeoutMilliseconds: 1_000
-    ).save(path: config, overwrite: false)
+    ).create(path: config)
     try checkActive()
     let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
     tasks[id] = Task {
@@ -281,7 +282,7 @@ actor DemoCluster {
         tasks.removeValue(forKey: id)
       }
       do {
-        try await runNode(configurationPath: config, socket: socket, services: installers) {
+        try await runNode(configuration: configuration, services: installers) {
           ready.yield($0)
           ready.finish()
         }

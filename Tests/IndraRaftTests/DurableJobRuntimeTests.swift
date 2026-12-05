@@ -303,8 +303,10 @@ struct DurableJobRuntimeTests {
         host: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0,
         callTimeout: .seconds(4), connectTimeout: .seconds(1))
       let configuration = NodeConfiguration(
-        version: 1, id: UUID(), name: "worker", cluster: "jobs", storeID: UUID(),
-        replicaHosting: .replica(directory: root.string, startup: .bootstrap), listenHost: "127.0.0.1",
+        id: UUID(), name: "worker", cluster: "jobs", storeID: UUID(),
+        services: .init(
+          replicaHosting: .replica(directory: root.string, startup: .bootstrap), blobDirectory: nil, setuDirectory: nil),
+        controlSocket: root.appending("control.sock").string, listenHost: "127.0.0.1",
         advertisedHost: "127.0.0.1", port: 0, seeds: [], probeIntervalMilliseconds: 200, requestTimeoutMilliseconds: 500
       )
       let runtime = NodeRuntime(

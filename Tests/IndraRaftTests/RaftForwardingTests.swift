@@ -396,9 +396,11 @@ struct RaftForwardingTests {
       try #require(compacted.role == "leader")
 
       let (chunks, resume, beforeSnapshotReply) = Self.pauseFirstSnapshotReply()
-      let returned = try await Daemon.start(
-        name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address, otherVoters[1].address],
-        storeID: replicas[0].id, hosting: offline.context.replicaHosting,
+      _ = try await NodeConfiguration.update(path: offline.context.configurationPath) {
+        $0.seeds = [leader.address, otherVoters[1].address]
+      }
+      let returned = try await Daemon.launch(
+        configurationPath: offline.context.configurationPath,
         hooks: .init(beforeSnapshotReply: beforeSnapshotReply, beforeBodyReceive: nil))
       defer {
         resume.finish()
@@ -822,7 +824,7 @@ struct RaftForwardingTests {
       await original.stop()
 
       let restarted = try await Daemon.launch(
-        configurationPath: root.appending("client.json").string, socket: client.socket, hooks: nil)
+        configurationPath: root.appending("client.json").string, hooks: nil)
       defer { await restarted.stop() }
       let other = try await Daemon.start(
         name: "independent", id: UUID(), root: root, seeds: [restarted.address], storeID: storeID,
@@ -836,9 +838,10 @@ struct RaftForwardingTests {
         try await restarted.forward(.get(key: "message"), to: other.node.id.uuidString)
       }
 
-      let restored = try await Daemon.start(
-        name: "original", id: original.node.id, root: root, seeds: [restarted.address], storeID: storeID,
-        hosting: .replica(directory: directory.string, startup: .bootstrap), hooks: nil)
+      _ = try await NodeConfiguration.update(path: original.context.configurationPath) {
+        $0.seeds = [restarted.address]
+      }
+      let restored = try await Daemon.launch(configurationPath: original.context.configurationPath, hooks: nil)
       defer { await restored.stop() }
       try await restarted.waitForRaft(on: restored.node)
       #expect(try await restarted.forward(request, to: nil) == receipt)
@@ -896,24 +899,26 @@ struct RaftForwardingTests {
       let config = root.appending("\(name).json").string
       let socket = root.appending("run").appending("\(name).sock").string
       try await NodeConfiguration(
-        version: 1, id: id, name: name, cluster: cluster, storeID: storeID,
-        replicaHosting: hosting, listenHost: "127.0.0.1",
+        id: id, name: name, cluster: cluster, storeID: storeID,
+        services: .init(replicaHosting: hosting, blobDirectory: nil, setuDirectory: nil),
+        controlSocket: socket, listenHost: "127.0.0.1",
         advertisedHost: "127.0.0.1", port: 0, seeds: seeds, probeIntervalMilliseconds: 200,
         requestTimeoutMilliseconds: 1000
-      ).save(path: config, overwrite: true)
-      return try await launch(configurationPath: config, socket: socket, hooks: hooks)
+      ).create(path: config)
+      return try await launch(configurationPath: config, hooks: hooks)
     }
 
     static func launch(
-      configurationPath: String, socket: String, hooks: RaftService.TransferHooks?
+      configurationPath: String, hooks: RaftService.TransferHooks?
     ) async throws -> Self {
+      let file = try await NodeConfigurationFile(loading: configurationPath)
       let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(
         bufferingPolicy: .bufferingNewest(1))
       let (contexts, installed) = AsyncStream<ServiceContext>.makeStream(bufferingPolicy: .bufferingNewest(1))
       let task = Task {
         do {
           try await serveNode(
-            configurationPath: configurationPath, socket: socket,
+            configuration: file,
             services: [
               RaftService.installer(hooks: hooks),
               { context in
@@ -935,7 +940,7 @@ struct RaftForwardingTests {
         let node = try #require(try await iterator.next())
         var contexts = contexts.makeAsyncIterator()
         let context = try #require(await contexts.next())
-        return Self(node: node, socket: socket, task: task, context: context)
+        return Self(node: node, socket: file.configuration.controlSocket, task: task, context: context)
       } catch {
         task.cancel()
         _ = await task.result
@@ -1038,7 +1043,7 @@ extension RaftForwardingTests {
 
       let config = worker.context.configurationPath
       var expected = try await NodeConfiguration.load(path: config)
-      expected.replicaHosting = .client(bootstrapNode: bootstrapNode)
+      expected.services.replicaHosting = .client(bootstrapNode: bootstrapNode)
       try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
       try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
       #expect(try await NodeConfiguration.load(path: config) == expected)
@@ -1052,10 +1057,10 @@ extension RaftForwardingTests {
         try await RaftClient.configureWorkerOnly(lastVoter, socket: leader.socket)
       }
       let leaderConfig = try await NodeConfiguration.load(path: leader.context.configurationPath)
-      #expect(leaderConfig.replicaHosting == .replica(directory: leaderDirectory.string, startup: .bootstrap))
+      #expect(leaderConfig.services.replicaHosting == .replica(directory: leaderDirectory.string, startup: .bootstrap))
 
       await worker.stop()
-      let restarted = try await Daemon.launch(configurationPath: config, socket: worker.socket, hooks: nil)
+      let restarted = try await Daemon.launch(configurationPath: config, hooks: nil)
       defer { await restarted.stop() }
       let restartedJobs = try await restarted.context.jobs
       try await restartedJobs.register(Echo.self, queue: "work", maxConcurrent: 1) { input, _ in input }
@@ -1162,9 +1167,8 @@ extension RaftForwardingTests {
       #expect(invocations.withLock { $0.isEmpty })
       _ = try await leader.waitForStatus(timeout: .seconds(6)) { $0.role != "leader" }
 
-      let returned = try await Daemon.start(
-        name: offline.node.name, id: offline.node.id, root: root, seeds: [leader.address],
-        storeID: storeID, hosting: offline.context.replicaHosting, hooks: nil)
+      _ = try await NodeConfiguration.update(path: offline.context.configurationPath) { $0.seeds = [leader.address] }
+      let returned = try await Daemon.launch(configurationPath: offline.context.configurationPath, hooks: nil)
       defer { await returned.stop() }
       _ = try await returned.waitForStatus(timeout: .seconds(15)) { $0.leader != nil }
       let finishBy = ContinuousClock.now + .seconds(35)

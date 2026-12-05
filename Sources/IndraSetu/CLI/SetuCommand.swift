@@ -1,20 +1,8 @@
 package import ArgumentParser
 import Foundation
-package import IndraRuntime
+import IndraRuntime
 import TCPActorSystem
 import _NIOFileSystem
-
-package struct SetuOptions: ParsableArguments {
-  @Option(help: "Absolute directory for files shared by this node.") var setuDirectory: String?
-
-  package init() {}
-
-  package func installer() throws -> ServiceInstaller? {
-    guard let setuDirectory else { return nil }
-    guard setuDirectory.hasPrefix("/") else { throw ValidationError("Specify an absolute --setu-directory") }
-    return SetuService.installer(directory: setuDirectory)
-  }
-}
 
 package struct SetuCommand: AsyncParsableCommand {
   package static let configuration = CommandConfiguration(

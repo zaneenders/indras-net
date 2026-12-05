@@ -16,6 +16,55 @@ import SystemPackage
 
 @Suite(.timeLimit(.minutes(1)))
 final class DaemonRestartTests {
+  @Test func daemonLoadsConfiguredFileServicesOnEachStart() async throws {
+    let executable = try await DaemonProcess.builtExecutable()
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let configuration = makeConfiguration(name: "files", seeds: [])
+      let daemon = try await DaemonProcess(executable: executable, root: root, configuration: configuration)
+      let blob = root.appending("blobs").string
+      let setu = root.appending("shared").string
+      let blobKey = "indra.blobs.v1." + configuration.storeID.uuidString
+      let setuKey = "indra.setu.v1"
+
+      @Sendable func serviceKeys() async throws -> Set<String> {
+        let data = try await daemon.command(["services", "--json"], timeout: .seconds(3))
+        return Set(try JSONDecoder().decode([DiscoveredService].self, from: data).map(\.registration.key))
+      }
+
+      try await daemon.run(logName: "initial.log", stopWith: .terminate) { _ in
+        _ = try await daemon.command(
+          ["configure", "--config", daemon.config, "--blob-directory", blob, "--setu-directory", setu],
+          timeout: .seconds(3))
+        let keys = try await serviceKeys()
+        #expect(keys.contains("indra.health.v1"))
+        #expect(keys.isDisjoint(with: [blobKey, setuKey]))
+      }
+      try await daemon.run(logName: "enabled.log", stopWith: .terminate) { identity in
+        #expect(identity.id == configuration.id)
+        #expect(try await serviceKeys().isSuperset(of: [blobKey, setuKey]))
+        _ = try await daemon.command(["configure", "--config", daemon.config, "--disable-setu"], timeout: .seconds(3))
+      }
+      try await daemon.run(logName: "blob-only.log", stopWith: .terminate) { identity in
+        #expect(identity.id == configuration.id)
+        let keys = try await serviceKeys()
+        #expect(keys.contains(blobKey))
+        #expect(!keys.contains(setuKey))
+      }
+      for option in ["--socket", "--blob-directory", "--setu-directory"] {
+        do {
+          _ = try await daemon.command(
+            ["daemon", "--config", root.appending("missing.json").string, option, blob],
+            timeout: .seconds(3))
+          Issue.record("The daemon accepted \(option)")
+        } catch let failure as DaemonCommandFailure {
+          #expect(failure.standardError.contains("Unknown option '\(option)'"))
+        }
+      }
+    }
+  }
+
   @Test(arguments: [false, true])
   func serviceDiscoveryRecoversAfterDaemonCrash(changePort: Bool) async throws {
     let executable = try await DaemonProcess.builtExecutable()
@@ -27,13 +76,13 @@ final class DaemonRestartTests {
       configuration.cluster = UUID().uuidString
       let cluster = configuration.cluster
       let alpha = try await DaemonProcess(executable: executable, root: root, configuration: configuration)
-      try await alpha.run(arguments: [], logName: "daemon.log", stopWith: .terminate) { alphaIdentity in
+      try await alpha.run(logName: "daemon.log", stopWith: .terminate) { alphaIdentity in
         var configuration = makeConfiguration(name: "beta", seeds: [alphaIdentity.address])
         configuration.cluster = cluster
         let beta = try await DaemonProcess(executable: executable, root: root, configuration: configuration)
 
         let (original, nextListener) = try await beta.run(
-          arguments: [], logName: "before-crash.log", stopWith: .kill
+          logName: "before-crash.log", stopWith: .kill
         ) { identity in
           try await alpha.waitForServices(from: identity)
           let pong = try await alpha.ping(node: identity.id)
@@ -51,10 +100,10 @@ final class DaemonRestartTests {
           services.contains { $0.node.id == alphaIdentity.id } && services.allSatisfy { $0.node.id != original.id }
         }
 
-        configuration.port = nextListener?.channel.localAddress?.port ?? original.endpoint.port
-        try await configuration.save(path: beta.config, overwrite: true)
+        let port = nextListener?.channel.localAddress?.port ?? original.endpoint.port
+        _ = try await NodeConfiguration.update(path: beta.config) { $0.port = port }
         try await nextListener?.channel.close()
-        try await beta.run(arguments: [], logName: "after-crash.log", stopWith: .terminate) { replacement in
+        try await beta.run(logName: "after-crash.log", stopWith: .terminate) { replacement in
           try #require(replacement.id == original.id)
           try #require((replacement.address != original.address) == changePort)
           try #require(replacement.endpoint.systemID != original.endpoint.systemID)
@@ -98,11 +147,13 @@ struct DaemonProcess: Sendable {
     self.executable = executable
     self.directory = root.appending(configuration.name)
     self.id = configuration.id
-    try await configuration.save(path: config, overwrite: false)
+    var configuration = configuration
+    configuration.controlSocket = socket
+    try await configuration.create(path: config)
   }
 
   func run<Value: Sendable>(
-    arguments: [String], logName: String, stopWith signal: Signal,
+    logName: String, stopWith signal: Signal,
     _ body: @Sendable (NodeIdentity) async throws -> Value
   ) async throws -> Value {
     let logPath = directory.appending(logName)
@@ -118,8 +169,7 @@ struct DaemonProcess: Sendable {
     options.teardownSequence = [.gracefulShutDown(toProcessGroup: false, allowedDurationToNextStep: .seconds(2))]
     let result = try await Subprocess.run(
       .path(.init(executable.string)),
-      arguments: Arguments(
-        ["daemon", "--config", config, "--socket", socket] + arguments),
+      arguments: Arguments(["daemon", "--config", config]),
       environment: .inherit, workingDirectory: nil, platformOptions: options, input: .none,
       output: .fileDescriptor(.init(rawValue: log.rawValue), closeAfterSpawningProcess: false),
       error: .combinedWithOutput

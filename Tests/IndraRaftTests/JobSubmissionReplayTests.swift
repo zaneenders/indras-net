@@ -61,8 +61,10 @@ struct JobSubmissionReplayTests {
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
       let configuration = NodeConfiguration(
-        version: 1, id: UUID(), name: "replica", cluster: "replay", storeID: UUID(),
-        replicaHosting: .replica(directory: root.string, startup: .bootstrap), listenHost: "127.0.0.1",
+        id: UUID(), name: "replica", cluster: "replay", storeID: UUID(),
+        services: .init(
+          replicaHosting: .replica(directory: root.string, startup: .bootstrap), blobDirectory: nil, setuDirectory: nil),
+        controlSocket: root.appending("control.sock").string, listenHost: "127.0.0.1",
         advertisedHost: "127.0.0.1", port: 0, seeds: [], probeIntervalMilliseconds: 200, requestTimeoutMilliseconds: 500
       )
       let options = JobOptions(
@@ -84,7 +86,7 @@ struct JobSubmissionReplayTests {
         try await state.commit(second.batch(value: "created"), requestID: second.requestID)
       }
 
-      let saved = try await readNodeJSON([SavedRequest].self, from: path)
+      let saved = try await readNodeJSON([SavedRequest].self, from: path, followFinalSymlink: true)
       try #require(saved == [first, second])
       try await Self.run(configuration, in: root) { context in
         let state = try await context.state

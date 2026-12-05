@@ -70,7 +70,7 @@ struct MembershipCachingTests {
     let path = root.appending("config.json").string
     var configuration = cacheConfiguration(name: "client", port: 0)
     configuration.requestTimeoutMilliseconds = 5000
-    try await configuration.save(path: path, overwrite: false)
+    try await configuration.create(path: path)
     let listener = try await TCP.listen(host: "127.0.0.1", port: 0)
     let endpoint = ActorEndpoint(
       host: "127.0.0.1", port: try #require(listener.channel.localAddress?.port), systemID: UUID())
@@ -98,10 +98,8 @@ struct MembershipCachingTests {
         defer { first.cancel() }
         var arrivals = started.makeAsyncIterator()
         _ = try #require(await arrivals.next())
-        var saved = try await NodeConfiguration.load(path: path)
+        let saved = try await NodeConfiguration.update(path: path) { $0.name = "second-join" }
         #expect(saved.seeds == [peer.address])
-        saved.name = "second-join"
-        try await saved.save(path: path, overwrite: true)
         let second = Task { try await runtime.join(peer.address) }
         defer { second.cancel() }
         let period = await runtime.monitor().protocolPeriod
@@ -557,7 +555,8 @@ func withTestRuntime(
 
 private func cacheConfiguration(name: String, port: Int) -> NodeConfiguration {
   NodeConfiguration(
-    version: 1, id: UUID(), name: name, cluster: "cache-tests", storeID: UUID(),
-    replicaHosting: .client(bootstrapNode: UUID()), listenHost: "127.0.0.1", advertisedHost: "127.0.0.1",
+    id: UUID(), name: name, cluster: "cache-tests", storeID: UUID(),
+    services: .init(replicaHosting: .client(bootstrapNode: UUID()), blobDirectory: nil, setuDirectory: nil),
+    controlSocket: "/tmp/indra-cache-\(name).sock", listenHost: "127.0.0.1", advertisedHost: "127.0.0.1",
     port: port, seeds: [], probeIntervalMilliseconds: 100, requestTimeoutMilliseconds: 1000)
 }

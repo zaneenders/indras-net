@@ -79,7 +79,7 @@ package enum NodeControl: Sendable {
     decodeReply: @escaping @Sendable (Frame) throws -> Value
   ) async throws -> Value {
     guard timeout > .zero else { throw IndraError("Control request timeout must be positive") }
-    try validateSocketPath(socket)
+    try NodePaths.validateSocket(socket)
     return try await withDeadline(
       deadline: .now.advanced(by: timeout), timeoutError: IndraError("Control request timed out")
     ) {
@@ -87,7 +87,7 @@ package enum NodeControl: Sendable {
       do {
         connection = try await TCP.connect(unixDomainSocketPath: socket, connectTimeout: .seconds(2))
       } catch {
-        throw IndraError("Cannot connect to daemon at \(socket). Start 'indra daemon' with the same --socket. \(error)")
+        throw IndraError("Cannot connect to daemon at \(socket). Check its configured control socket. \(error)")
       }
       return try await withTaskCancellationHandler {
         try await connection.executeThenClose { input, output in
@@ -105,32 +105,34 @@ package enum NodeControl: Sendable {
 }
 
 package func serveNode(
-  configurationPath: String, socket: String, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
+  configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
-  let configuration = try await NodeConfiguration.load(path: configurationPath)
-  try await withSocketLease(at: socket) {
-    let config = try await absolutePath(FilePath(configurationPath))
-    try await StagingJournal(parent: config.removingLastComponent()).recover()
-    try await serveNode(
-      configuration: configuration, configurationPath: configurationPath, socket: socket,
-      services: services, onReady: onReady)
+  try await withExclusiveLease(at: source.path + ".daemon.lock", conflict: "Another daemon owns this configuration") {
+    guard try await NodeConfiguration.load(path: source.path) == source.configuration else {
+      throw IndraError("The configuration changed before startup. Load it again.")
+    }
+    try await StagingJournal(parent: FilePath(source.path).removingLastComponent()).recover()
+    try await withSocketLease(at: source.configuration.controlSocket) {
+      try await listen(configuration: source, services: services, onReady: onReady)
+    }
   }
 }
 
-private func serveNode(
-  configuration: NodeConfiguration, configurationPath: String, socket: String, services: [ServiceInstaller],
-  onReady: @Sendable (NodeIdentity) -> Void
+private func listen(
+  configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
+  let configuration = source.configuration
   let transportTimeout = NodeRuntime.transportTimeoutMilliseconds(configuration: configuration)
   let system = try await TCPActorSystem(
     host: configuration.listenHost, advertisedHost: configuration.advertisedHost, port: configuration.port,
     callTimeout: max(NodeControl.commandTimeout, .milliseconds(transportTimeout)),
     connectTimeout: .milliseconds(transportTimeout))
   let runtime = NodeRuntime(
-    configuration: configuration, configurationPath: configurationPath,
-    peerHistoryPath: configurationPath + ".peers.json", system: system)
+    configuration: configuration, configurationPath: source.path,
+    peerHistoryPath: source.path + ".peers.json", system: system)
   do {
     try await runtime.start(services: services)
+    let socket = configuration.controlSocket
     let listener = try await TCP.listen(unixDomainSocketPath: socket)
     defer {
       await withTaskCancellationShield {
@@ -248,7 +250,6 @@ func withDeadline<Value: Sendable>(
 }
 
 private func withSocketLease(at socket: String, execute: @Sendable () async throws -> Void) async throws {
-  try validateSocketPath(socket)
   let fileSystem = FileSystem.shared
   let path = FilePath(socket)
   let parent = path.removingLastComponent()
@@ -257,17 +258,7 @@ private func withSocketLease(at socket: String, execute: @Sendable () async thro
     info.type == .directory, info.permissions.rawValue & 0o077 == 0, info.userID.rawValue == geteuid()
   else { throw IndraError("Control socket directory must belong to this user and have mode 0700") }
 
-  try await fileSystem.withFileHandle(
-    forReadingAndWritingAt: FilePath(socket + ".lock"),
-    options: .init(
-      existingFile: .open, newFile: .init(permissions: .ownerReadWrite, transactionalCreation: false),
-      followSymbolicLinks: false, closeOnExec: true)
-  ) { lease in
-    try await lease.withUnsafeDescriptor { descriptor in
-      guard flock(descriptor.rawValue, LOCK_EX | LOCK_NB) == 0 else {
-        throw IndraError("Another daemon owns this control socket")
-      }
-    }
+  try await withExclusiveLease(at: socket + ".lock", conflict: "Another daemon owns this control socket") {
     if let existing = try await fileSystem.info(forFileAt: path, infoAboutSymbolicLink: true) {
       guard existing.type == .socket else { throw IndraError("Control path exists and is not a socket") }
       try await fileSystem.removeItem(at: path, strategy: .sequential, recursively: false)
@@ -276,8 +267,22 @@ private func withSocketLease(at socket: String, execute: @Sendable () async thro
   }
 }
 
-private func validateSocketPath(_ path: String) throws {
-  guard path.hasPrefix("/"), !path.hasSuffix("/"), !path.utf8.contains(0), path.utf8.count < 104 else {
-    throw IndraError("Control socket requires an absolute path shorter than 104 bytes")
+private func withExclusiveLease(at path: String, conflict: String, execute: @Sendable () async throws -> Void)
+  async throws
+{
+  try await FileSystem.shared.withFileHandle(
+    forReadingAndWritingAt: FilePath(path),
+    options: .init(
+      existingFile: .open, newFile: .init(permissions: .ownerReadWrite, transactionalCreation: false),
+      followSymbolicLinks: false, closeOnExec: true)
+  ) { lease in
+    try await lease.withUnsafeDescriptor { descriptor in
+      while flock(descriptor.rawValue, LOCK_EX | LOCK_NB) != 0 {
+        let error = Errno(rawValue: errno)
+        if error == .wouldBlock { throw IndraError(conflict) }
+        if error != .interrupted { throw error }
+      }
+    }
+    try await execute()
   }
 }

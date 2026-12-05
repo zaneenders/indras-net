@@ -33,7 +33,7 @@ struct PeerHistory: Codable, Sendable {
   static func load(path: String, nodeID: UUID, cluster: String) async throws -> Self {
     let history: Self
     do {
-      history = try await readNodeJSON(Self.self, from: path)
+      history = try await readNodeJSON(Self.self, from: path, followFinalSymlink: true)
     } catch let error as FileSystemError where error.code == .notFound {
       return Self(nodeID: nodeID, cluster: cluster)
     }

@@ -13,7 +13,8 @@ struct RaftWriteCommandTests {
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
       var configuration = makeConfiguration(name: "raft", seeds: [])
-      configuration.replicaHosting = .replica(directory: root.appending("raft/raft").string, startup: .bootstrap)
+      configuration.services.replicaHosting = .replica(
+        directory: root.appending("raft/raft").string, startup: .bootstrap)
       let daemon = try await DaemonProcess(
         executable: executable, root: root, configuration: configuration)
       let put = ["store", "put", "key", "value"]
@@ -35,7 +36,7 @@ struct RaftWriteCommandTests {
       try await FileSystem.shared.createDirectory(
         at: store, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
       try await daemon.run(
-        arguments: [], logName: "daemon.log", stopWith: .terminate
+        logName: "daemon.log", stopWith: .terminate
       ) { _ in
         let putID = UUID().uuidString
         let deleteID = UUID().uuidString

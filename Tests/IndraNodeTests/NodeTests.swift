@@ -18,7 +18,7 @@ struct NodeTests {
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, store in
       var replicaConfiguration = makeConfiguration(name: "replica", seeds: [])
-      replicaConfiguration.replicaHosting = .replica(directory: store.string, startup: .bootstrap)
+      replicaConfiguration.services.replicaHosting = .replica(directory: store.string, startup: .bootstrap)
       let seedGreeting: ServiceInstaller = { context in
         var batch = StateBatch()
         batch.put("greeting", value: .string("Hello"))
@@ -29,7 +29,7 @@ struct NodeTests {
 
       var clientConfiguration = makeConfiguration(name: "client", seeds: [replica.address])
       clientConfiguration.storeID = replicaConfiguration.storeID
-      clientConfiguration.replicaHosting = .client(bootstrapNode: replica.identity.id)
+      clientConfiguration.services.replicaHosting = .client(bootstrapNode: replica.identity.id)
       clientConfiguration.probeIntervalMilliseconds = 60_000
       let installGreeter: ServiceInstaller = { context in
         guard case .string(let greeting) = try await context.state.value(for: "greeting") else {
@@ -173,10 +173,10 @@ struct NodeTests {
 
   @Test func seedsDiscoverTransitivePeersAndPingThroughLocalControl() async throws {
     let first = try await TestDaemon.start(
-      configuration: makeConfiguration(name: "first", seeds: []), services: [HealthService.install])
+      configuration: makeConfiguration(name: "first", seeds: []), services: [])
     do {
       let second = try await TestDaemon.start(
-        configuration: makeConfiguration(name: "second", seeds: [first.address]), services: [HealthService.install])
+        configuration: makeConfiguration(name: "second", seeds: [first.address]), services: [])
       do {
         let third = try await TestDaemon.start(
           configuration: makeConfiguration(name: "third", seeds: [second.address]), services: [])
@@ -193,7 +193,7 @@ struct NodeTests {
               else {
                 throw IndraError("Expected service listing")
               }
-              return services.count == 8 && Set(services.map(\.node.id)).count == 3
+              return services.count == 9 && Set(services.map(\.node.id)).count == 3
             }
           }
           guard
@@ -212,9 +212,7 @@ struct NodeTests {
           let reports = try await NodeControl.query(
             HealthService.key.name, returning: HealthMetrics.self, socket: first.socket, timeout: .seconds(4))
           #expect(Set(reports.map(\.node.id)) == Set([first.identity.id, second.identity.id, third.identity.id]))
-          let withoutHealth = try #require(reports.first { $0.node.id == third.identity.id })
-          guard case .unavailable = withoutHealth.outcome else { throw IndraError("Expected health to be unavailable") }
-          for report in reports where report.node.id != third.identity.id {
+          for report in reports {
             guard case .responded(let metrics) = report.outcome else {
               throw IndraError("Expected health metrics from \(report.node.name)")
             }
@@ -254,7 +252,7 @@ struct NodeTests {
 
   @Test func serviceReportFrameContainsTypedJSON() async throws {
     let daemon = try await TestDaemon.start(
-      configuration: makeConfiguration(name: "report", seeds: []), services: [HealthService.install])
+      configuration: makeConfiguration(name: "report", seeds: []), services: [])
     do {
       let connection = try await TCP.connect(unixDomainSocketPath: daemon.socket, connectTimeout: .seconds(2))
       try await connection.executeThenClose { input, output in
@@ -289,15 +287,15 @@ struct NodeTests {
     try await bytes.write(
       toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
 
-    let first = try await TestDaemon.start(
-      configuration: makeConfiguration(name: "sender", seeds: []),
-      services: [SetuService.installer(directory: root.appending("sender").string)])
+    var sender = makeConfiguration(name: "sender", seeds: [])
+    sender.services.setuDirectory = root.appending("sender").string
+    let first = try await TestDaemon.start(configuration: sender, services: [])
     do {
       let destination = root.appending("receiver")
       let received = destination.appending(name)
-      let second = try await TestDaemon.start(
-        configuration: makeConfiguration(name: "receiver", seeds: [first.address]),
-        services: [SetuService.installer(directory: destination.string)])
+      var receiver = makeConfiguration(name: "receiver", seeds: [first.address])
+      receiver.services.setuDirectory = destination.string
+      let second = try await TestDaemon.start(configuration: receiver, services: [])
       do {
         let service = SetuService.key.name
         try await eventually {
@@ -373,10 +371,10 @@ struct NodeTests {
     do {
       let second = try await TestDaemon.start(configuration: makeConfiguration(name: "second", seeds: []), services: [])
       do {
-        var updated = try await NodeConfiguration.load(path: first.config)
-        updated.name = "renamed"
-        updated.seeds = [second.address]
-        try await updated.save(path: first.config, overwrite: true)
+        let updated = try await NodeConfiguration.update(path: first.config) {
+          $0.name = "renamed"
+          $0.seeds = [second.address]
+        }
         try await Task.sleep(for: .milliseconds(1100))
         #expect(try await first.status().node.name == "first")
         _ = try await NodeControl.request(.reload, socket: first.socket, timeout: .seconds(3))
@@ -390,22 +388,23 @@ struct NodeTests {
           }
           let local = services.filter { $0.node.id == first.identity.id }
           return status.node.name == "renamed" && status.members.contains { $0.node.id == second.identity.id }
-            && local.count == 2 && local.allSatisfy { $0.node.name == "renamed" }
+            && local.count == 3 && local.allSatisfy { $0.node.name == "renamed" }
         }
         #expect(try await first.status().node.id == first.identity.id)
-        var changedPort = updated
-        changedPort.port = 9999
-        var changedInterval = updated
-        changedInterval.probeIntervalMilliseconds = 60_000
-        for invalid in [changedPort, changedInterval] {
-          try await invalid.save(path: first.config, overwrite: true)
+        for (port, interval) in [(9999, updated.probeIntervalMilliseconds), (updated.port, 60_000)] {
+          _ = try await NodeConfiguration.update(path: first.config) {
+            $0.port = port
+            $0.probeIntervalMilliseconds = interval
+          }
           await #expect(throws: IndraError.self) {
             try await NodeControl.request(.reload, socket: first.socket, timeout: .seconds(3))
           }
           #expect(try await first.status().configurationError?.contains("require a restart") == true)
         }
         #expect(try await first.status().node.endpoint == first.identity.endpoint)
-        try await updated.save(path: first.config, overwrite: true)
+        _ = try await NodeConfiguration.update(path: first.config) {
+          $0.probeIntervalMilliseconds = updated.probeIntervalMilliseconds
+        }
         _ = try await NodeControl.request(.reload, socket: first.socket, timeout: .seconds(3))
         #expect(try await first.status().configurationError == nil)
         try await second.stop()
@@ -429,9 +428,7 @@ struct NodeTests {
         try await eventually { try await first.status().members.first?.state == .alive }
         let third = try await TestDaemon.start(configuration: makeConfiguration(name: "third", seeds: []), services: [])
         do {
-          var configuration = try await NodeConfiguration.load(path: first.config)
-          configuration.seeds = [third.address]
-          try await configuration.save(path: first.config, overwrite: true)
+          _ = try await NodeConfiguration.update(path: first.config) { $0.seeds = [third.address] }
           _ = try await NodeControl.request(.reload, socket: first.socket, timeout: .seconds(3))
           try await eventually {
             try await first.status().members.contains { $0.node.id == third.identity.id && $0.state == .alive }
@@ -472,8 +469,9 @@ struct NodeTests {
       #expect(try await daemon.status().configurationError != nil)
       #expect(try await daemon.status().node == daemon.identity)
       var restored = configuration
+      restored.controlSocket = daemon.socket
       restored.name = "restored"
-      try await restored.save(path: daemon.config, overwrite: true)
+      try await writeNodeJSON(restored, to: daemon.config, overwrite: true)
       _ = try await NodeControl.request(.reload, socket: daemon.socket, timeout: .seconds(3))
       let status = try await daemon.status()
       #expect(status.configurationError == nil)
@@ -500,8 +498,7 @@ struct NodeTests {
       peerConfiguration.probeIntervalMilliseconds = 60_000
       let second = try await TestDaemon.start(configuration: peerConfiguration, services: [])
       do {
-        configuration.seeds = [second.address]
-        try await configuration.save(path: first.config, overwrite: true)
+        _ = try await NodeConfiguration.update(path: first.config) { $0.seeds = [second.address] }
         _ = try await NodeControl.request(.reload, socket: first.socket, timeout: .seconds(3))
         try await eventually {
           try await first.status().members.first { $0.node.id == second.identity.id }?.state == .alive
@@ -513,7 +510,7 @@ struct NodeTests {
           else {
             throw IndraError("Expected service listing")
           }
-          return services.filter { $0.node.id == second.identity.id }.count == 2
+          return services.filter { $0.node.id == second.identity.id }.count == 3
         }
         try await second.stop()
       } catch {
@@ -624,7 +621,9 @@ struct NodeTests {
     ) { _, root in
       let config = root.appending("node.json").string
       let socket = root.appending("run/control.sock")
-      try await makeConfiguration(name: "installing", seeds: []).save(path: config, overwrite: false)
+      var configuration = makeConfiguration(name: "installing", seeds: [])
+      configuration.controlSocket = socket.string
+      let file = try await configuration.create(path: config)
       let (installation, entered) = AsyncStream<ActorEndpoint>.makeStream(bufferingPolicy: .bufferingOldest(1))
       let stopped = Mutex(false)
       let installer: ServiceInstaller = { context in
@@ -634,7 +633,7 @@ struct NodeTests {
       }
       let node = Task {
         defer { entered.finish() }
-        try await runNode(configurationPath: config, socket: socket.string, services: [installer]) { _ in
+        try await runNode(configuration: file, services: [installer]) { _ in
           Issue.record("A node with an unfinished installer reported readiness")
         }
       }
@@ -656,14 +655,29 @@ struct NodeTests {
   @Test func duplicateDaemonCannotRemoveLiveSocketAndIdleClientsDoNotBlockShutdown() async throws {
     let daemon = try await TestDaemon.start(configuration: makeConfiguration(name: "first", seeds: []), services: [])
     do {
+      let existing = try await NodeConfigurationFile(loading: daemon.config)
       await #expect(throws: IndraError.self) {
-        try await runNode(configurationPath: daemon.config, socket: daemon.socket, services: [], onReady: { _ in })
+        try await runNode(configuration: existing, services: [], onReady: { _ in })
       }
+      let changed = try await NodeConfiguration.update(path: daemon.config) {
+        $0.controlSocket = daemon.root.appending("run/other.sock").string
+      }
+      await #expect(throws: IndraError.self) {
+        try await runNode(
+          configuration: NodeConfigurationFile(loading: daemon.config),
+          services: [{ _ in throw CancellationError() }], onReady: { _ in })
+      }
+      #expect(try await FileSystem.shared.info(forFileAt: FilePath(changed.controlSocket)) == nil)
       #expect(try await daemon.status().node.id == daemon.identity.id)
       let idle = try await TCP.connect(unixDomainSocketPath: daemon.socket, connectTimeout: .seconds(1))
-      try await daemon.stop()
+      try await daemon.shutdown()
       try? await idle.channel.close()
       #expect(try await FileSystem.shared.info(forFileAt: FilePath(daemon.socket), infoAboutSymbolicLink: true) == nil)
+      let error = try await #require(throws: IndraError.self) {
+        try await runNode(configuration: existing, services: [{ _ in throw CancellationError() }], onReady: { _ in })
+      }
+      #expect(error.description == "The configuration changed before startup. Load it again.")
+      try await daemon.stop()
     } catch {
       try? await daemon.stop()
       throw error
@@ -685,12 +699,14 @@ private struct TestDaemon: Sendable {
     let config = root.appending("config.json").string
     let socket = root.appending("run/control.sock").string
     do {
-      try await configuration.save(path: config, overwrite: false)
+      var configuration = configuration
+      configuration.controlSocket = socket
+      let file = try await configuration.create(path: config)
       let (events, ready) = AsyncThrowingStream<NodeIdentity, any Error>.makeStream(
         bufferingPolicy: .bufferingNewest(1))
       let task = Task {
         do {
-          try await runNode(configurationPath: config, socket: socket, services: services) {
+          try await runNode(configuration: file, services: services) {
             ready.yield($0)
             ready.finish()
           }
@@ -729,6 +745,10 @@ private struct TestDaemon: Sendable {
         _ = try? await FileSystem.shared.removeItem(at: root, strategy: .sequential, recursively: true)
       }
     }
+    try await shutdown()
+  }
+
+  func shutdown() async throws {
     task.cancel()
     do { try await task.value } catch is CancellationError {}
   }

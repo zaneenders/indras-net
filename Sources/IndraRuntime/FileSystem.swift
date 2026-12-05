@@ -3,6 +3,35 @@ import NIOCore
 package import SystemPackage
 import _NIOFileSystem
 
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Musl)
+import Musl
+#else
+import Glibc
+#endif
+
+func withDirectoryLock<Value: Sendable>(at path: FilePath, perform: @Sendable () async throws -> Value) async throws
+  -> Value
+{
+  try await FileSystem.shared.withDirectoryHandle(
+    atPath: path, options: .init(followSymbolicLinks: true, closeOnExec: true)
+  ) { directory in
+    while true {
+      try Task.checkCancellation()
+      let acquired = try await directory.withUnsafeDescriptor { fd in
+        if flock(fd.rawValue, LOCK_EX | LOCK_NB) == 0 { return true }
+        let error = Errno(rawValue: errno)
+        guard error == .wouldBlock || error == .interrupted else { throw error }
+        return false
+      }
+      if acquired { break }
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    return try await perform()
+  }
+}
+
 package func absolutePath(_ path: FilePath) async throws -> FilePath {
   if path.isAbsolute { return path }
   return try await FileSystem.shared.currentWorkingDirectory.pushing(path)
@@ -22,14 +51,17 @@ package func createPrivateDirectory(at path: FilePath) async throws {
     at: path, withIntermediateDirectories: true, permissions: .ownerReadWriteExecute)
 }
 
-func readNodeJSON<Value: Decodable>(_ type: Value.Type, from path: String) async throws -> Value {
+func readNodeJSON<Value: Decodable>(_ type: Value.Type, from path: String, followFinalSymlink: Bool) async throws
+  -> Value
+{
   let path = try await absolutePath(FilePath(path))
   guard let name = path.lastComponent, name.kind == .regular else { throw IndraError("Expected a file path: \(path)") }
   let data = try await FileSystem.shared.withDirectoryHandle(
     atPath: path.removingLastComponent(), options: .init(followSymbolicLinks: true, closeOnExec: true)
   ) { directory in
     try await directory.withFileHandle(
-      forReadingAt: FilePath(root: nil, components: name), options: .init(followSymbolicLinks: true, closeOnExec: true)
+      forReadingAt: FilePath(root: nil, components: name),
+      options: .init(followSymbolicLinks: followFinalSymlink, closeOnExec: true)
     ) { file in
       guard try await file.info().type == .regular else { throw IndraError("Expected a regular file: \(path)") }
       let buffer = try await file.readToEnd(fromAbsoluteOffset: 0, maximumSizeAllowed: .unlimited)

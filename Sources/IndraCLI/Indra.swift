@@ -14,7 +14,8 @@ struct Indra: AsyncParsableCommand {
     commandName: "indra", abstract: "Discover and communicate with Indra nodes.",
     version: BuildIdentity.current.summary,
     subcommands: [
-      Initialize.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self, Ping.self,
+      Initialize.self, Configure.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self,
+      Ping.self,
       Join.self, Reload.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
     ])
 }
@@ -24,23 +25,47 @@ struct LocalOptions: ParsableArguments {
   @Flag(help: "Print JSON.") var json = false
 }
 
+struct NodeSettings: ParsableArguments, Sendable {
+  @Option(help: "Node name.") var name: String?
+  @Option(help: "Address to bind.") var listenHost: String?
+  @Option(help: "Address other nodes can reach.") var advertisedHost: String?
+  @Option(help: "TCP port.") var port: Int?
+  @Option(help: "Absolute path for this daemon's private control socket.") var socket: String?
+  @Option(help: "Seed host:port. Repeat to supply the complete seed list.") var seed: [String] = []
+  @Option(help: "SWIM probe interval in milliseconds.") var probeIntervalMilliseconds: Int?
+  @Option(help: "SWIM request timeout in milliseconds.") var requestTimeoutMilliseconds: Int?
+  @Option(help: "Absolute directory for immutable blobs on this node.") var blobDirectory: String?
+  @Option(help: "Absolute directory for files shared through Setu.") var setuDirectory: String?
+
+  var isEmpty: Bool {
+    name == nil && listenHost == nil && advertisedHost == nil && port == nil && socket == nil && seed.isEmpty
+      && probeIntervalMilliseconds == nil && requestTimeoutMilliseconds == nil && blobDirectory == nil
+      && setuDirectory == nil
+  }
+
+  func seeds() throws -> [PeerAddress] { try seed.map { try PeerAddress($0) } }
+}
+
 struct Initialize: AsyncParsableCommand {
   static let configuration = CommandConfiguration(commandName: "init", abstract: "Create a node configuration.")
   @Option(help: "Configuration file.") var config: String?
-  @Option(help: "Node name.") var name = ProcessInfo.processInfo.hostName
+  @OptionGroup var settings: NodeSettings
+  @Option(name: .customLong("node-id"), help: "Existing node UUID to provision. Omit to generate a new identity.")
+  var nodeID: String?
   @Option(help: "Cluster name.") var cluster = "indra"
   @Option(name: .customLong("store-id"), help: "UUID shared by all clients and replicas of this store.")
   var storeID: String
   @Option(help: "Original bootstrap node UUID for a client or joining replica.") var bootstrapNode: String?
   @Option(help: "Existing absolute directory for a local store replica.") var replicaDirectory: String?
   @Option(help: "Replica startup mode (bootstrap or join).") var replicaStartup: String?
-  @Option(help: "Address to bind.") var listenHost = "127.0.0.1"
-  @Option(help: "Address other nodes can reach.") var advertisedHost = "127.0.0.1"
-  @Option(help: "TCP port.") var port = 7331
-  @Option(help: "Seed host:port; repeat for multiple seeds.") var seed: [String] = []
 
   func run() async throws {
     guard let storeID = UUID(uuidString: storeID) else { throw ValidationError("Expected a UUID for --store-id") }
+    let id =
+      try nodeID.map { text in
+        guard let id = UUID(uuidString: text) else { throw ValidationError("Expected a UUID for --node-id") }
+        return id
+      } ?? UUID()
     let hosting: ReplicaHosting
     switch (replicaDirectory, replicaStartup) {
     case (nil, nil):
@@ -57,13 +82,19 @@ struct Initialize: AsyncParsableCommand {
     default:
       throw ValidationError("Specify both --replica-directory and --replica-startup for a replica")
     }
+    let controlSocket = if let socket = settings.socket { socket } else { try await NodePaths.defaultSocket() }
     let configuration = NodeConfiguration(
-      version: 1, id: UUID(), name: name, cluster: cluster, storeID: storeID, replicaHosting: hosting,
-      listenHost: listenHost, advertisedHost: advertisedHost,
-      port: port, seeds: try seed.map { try PeerAddress($0) }, probeIntervalMilliseconds: 3000,
-      requestTimeoutMilliseconds: 2000)
+      id: id, name: settings.name ?? ProcessInfo.processInfo.hostName, cluster: cluster,
+      storeID: storeID,
+      services: NodeServicesConfiguration(
+        replicaHosting: hosting, blobDirectory: settings.blobDirectory, setuDirectory: settings.setuDirectory),
+      controlSocket: controlSocket,
+      listenHost: settings.listenHost ?? "127.0.0.1", advertisedHost: settings.advertisedHost ?? "127.0.0.1",
+      port: settings.port ?? 7331, seeds: try settings.seeds(),
+      probeIntervalMilliseconds: settings.probeIntervalMilliseconds ?? 3000,
+      requestTimeoutMilliseconds: settings.requestTimeoutMilliseconds ?? 2000)
     let config = try await NodePaths.configuration(override: config)
-    try await configuration.save(path: config, overwrite: false)
+    try await configuration.create(path: config)
     print("Created \(config)")
   }
 
@@ -75,26 +106,61 @@ struct Initialize: AsyncParsableCommand {
   }
 }
 
+struct Configure: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    abstract: "Edit settings in an existing node configuration.")
+  @Option(help: "Configuration file.") var config: String?
+  @OptionGroup var settings: NodeSettings
+  @Flag(help: "Disable blob hosting on this node.") var disableBlob = false
+  @Flag(help: "Disable Setu file sharing on this node.") var disableSetu = false
+  @Flag(help: "Remove all seed addresses.") var clearSeeds = false
+
+  func run() async throws {
+    guard !settings.isEmpty || disableBlob || disableSetu || clearSeeds else {
+      throw ValidationError("Specify a setting to change")
+    }
+    guard settings.blobDirectory == nil || !disableBlob else {
+      throw ValidationError("Choose --blob-directory or --disable-blob")
+    }
+    guard settings.setuDirectory == nil || !disableSetu else {
+      throw ValidationError("Choose --setu-directory or --disable-setu")
+    }
+    guard settings.seed.isEmpty || !clearSeeds else { throw ValidationError("Choose --seed or --clear-seeds") }
+    let seeds = try settings.seeds()
+    let path = try await NodePaths.configuration(override: config)
+    _ = try await NodeConfiguration.update(path: path) {
+      [settings, disableBlob, disableSetu, clearSeeds] configuration in
+      if let name = settings.name { configuration.name = name }
+      if let listenHost = settings.listenHost { configuration.listenHost = listenHost }
+      if let advertisedHost = settings.advertisedHost { configuration.advertisedHost = advertisedHost }
+      if let port = settings.port { configuration.port = port }
+      if let socket = settings.socket { configuration.controlSocket = socket }
+      if let interval = settings.probeIntervalMilliseconds { configuration.probeIntervalMilliseconds = interval }
+      if let timeout = settings.requestTimeoutMilliseconds { configuration.requestTimeoutMilliseconds = timeout }
+      if !seeds.isEmpty || clearSeeds { configuration.seeds = seeds }
+      if settings.blobDirectory != nil || disableBlob { configuration.services.blobDirectory = settings.blobDirectory }
+      if settings.setuDirectory != nil || disableSetu { configuration.services.setuDirectory = settings.setuDirectory }
+    }
+    print("Saved \(path). Restart the daemon to apply all settings.")
+  }
+}
+
 struct Daemon: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     abstract: "Run the node in the foreground for launchd/systemd.")
   @Option(help: "Configuration file.") var config: String?
-  @Option(help: "Private control socket (or INDRA_SOCKET).") var socket: String?
-  @OptionGroup var setu: SetuOptions
-  @Option(help: "Store immutable blobs in this node's absolute directory.") var blobDirectory: String?
 
   func run() async throws {
     let config = try await NodePaths.configuration(override: config)
-    let socket = try await NodePaths.socket(override: socket)
-    let setuServices = try setu.installer().map { [$0] } ?? []
-    var services: [ServiceInstaller] = [HealthService.install, BlobCommand.install] + setuServices
-    if let blobDirectory { services.append(blobStorage(directory: blobDirectory)) }
+    let source = try await NodeConfigurationFile(loading: config)
     let signals = await UnixSignalsSequence(trapping: [.sigint, .sigterm])
     do {
       try await withThrowingTaskGroup(of: Void.self) { tasks in
-        tasks.addTask { [services] in
-          try await runNode(configurationPath: config, socket: socket, services: services) { node in
-            print("indra \(node.name) ready at \(node.address.host):\(node.address.port); control: \(socket)")
+        tasks.addTask {
+          try await runNode(configuration: source, services: [BlobCommand.install]) { node in
+            print(
+              "indra \(node.name) ready at \(node.address.host):\(node.address.port); control: \(source.configuration.controlSocket)"
+            )
           }
         }
         tasks.addTask {

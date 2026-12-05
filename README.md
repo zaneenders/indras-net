@@ -34,7 +34,7 @@ swift run -c release BTreeBenchmarks profile lookup --output .build/btree-lookup
 swift run -c release swipr-sample-conv --format perf-script --demangle true --output .build/btree-lookup.perf .build/btree-lookup.swipr
 # Create the bootstrap replica's private directory.
 mkdir -m 700 /absolute/raft
-# Set a shared store UUID. For a legacy store without an ID, use its original bootstrap node UUID.
+# Create a bootstrap config. Add --node-id NODE_UUID to reuse a known node identity.
 swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup bootstrap --name alpha --listen-host 0.0.0.0 --advertised-host 192.168.1.10
 # Run the foreground daemon.
 swift run indra daemon
@@ -82,8 +82,8 @@ swift run indra jobs show JOB_UUID
 swift run indra store put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
 # Click Raft or press Shift+L to compare replicas in the monitor.
 swift run indra monitor
-# Enable immutable blob storage on each participating node with its own directory.
-swift run indra daemon --blob-directory /absolute/blobs
+# Enable immutable blob storage on this node at its next start.
+swift run indra configure --blob-directory /absolute/blobs
 # Upload to two storage nodes in this store and print the SHA-256 digest and byte count.
 swift run indra blob put /absolute/file --copies 2
 # Download and verify the blob at an unused local path.
@@ -92,8 +92,8 @@ swift run indra blob get SHA256 --bytes BYTE_COUNT --output /absolute/destinatio
 swift run indra blob replicas SHA256
 # Check the impact of stopping a storage node. Pass --cursor TOKEN to continue.
 swift run indra blob inventory NODE_UUID --limit 50 --json
-# Enable file transfers on the node's existing TCP port.
-swift run indra daemon --setu-directory /absolute/shared
+# Enable Setu file transfers at the next daemon start.
+swift run indra configure --setu-directory /absolute/shared
 # Send a file and print its verified receipt.
 swift run indra setu send /absolute/file --peer beta
 # List shared file names on a peer.
@@ -108,16 +108,24 @@ swift run indra setu wait JOB_ID
 swift run indra setu cancel JOB_ID
 # Query a recent commit by its transfer ID on the receiving node.
 swift run indra setu receipt TRANSFER_ID --peer beta
+# Disable both file services at the next daemon start.
+swift run indra configure --disable-blob --disable-setu
 # Ping by node name, UUID, or host:port.
 swift run indra ping beta
 # Persist another seed and register with it.
 swift run indra join 192.168.1.12:7331
+# Replace a node's saved seed list and name.
+swift run indra configure --name delta --seed 192.168.1.10:7331 --seed 192.168.1.11:7331
+# Clear its saved seed list.
+swift run indra configure --clear-seeds
 # Inspect membership and configuration errors as JSON.
 swift run indra status --json
-# Reload the config. Changes to identity, store, hosting, binding, cluster, or SWIM timing require a restart.
+# Reload the node name and seeds. Service, control socket, and transport changes require a restart.
 swift run indra reload
-# Use separate configurations and private socket directories for multiple local nodes.
-swift run indra daemon --config /absolute/path/config.json --socket /absolute/private/run/control.sock
+# Configure a client with its own control socket and SWIM timings.
+swift run indra init --config /absolute/path/config.json --store-id STORE_UUID --bootstrap-node BOOTSTRAP_UUID --socket /absolute/private/run/control.sock --probe-interval-milliseconds 3000 --request-timeout-milliseconds 2000
+# Start the node using its saved configuration.
+swift run indra daemon --config /absolute/path/config.json
 # Select that daemon from the CLI; INDRA_SOCKET also sets the socket path.
 swift run indra nodes --socket /absolute/private/run/control.sock
 # Build static Linux x86-64 with Swift 6.4.2 and its matching Static Linux SDK.

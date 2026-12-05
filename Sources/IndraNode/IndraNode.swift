@@ -1,10 +1,8 @@
 import IndraBlob
+import IndraHealth
 import IndraRaft
 @_exported public import IndraRuntime
-
-public func blobStorage(directory: String) -> ServiceInstaller {
-  { context in try await BlobService.install(in: context, directory: directory) }
-}
+import IndraSetu
 
 extension ServiceContext {
   public var blobs: any BlobStore {
@@ -13,8 +11,14 @@ extension ServiceContext {
 }
 
 public func runNode(
-  configurationPath: String, socket: String, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
+  configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
-  try await serveNode(
-    configurationPath: configurationPath, socket: socket, services: [StoreService.install] + services, onReady: onReady)
+  var builtIns: [ServiceInstaller] = [StoreService.install, HealthService.install]
+  if let path = source.configuration.services.blobDirectory {
+    builtIns.append { context in try await BlobService.install(in: context, directory: path) }
+  }
+  if let path = source.configuration.services.setuDirectory {
+    builtIns.append(SetuService.installer(directory: path))
+  }
+  try await serveNode(configuration: source, services: builtIns + services, onReady: onReady)
 }

@@ -85,13 +85,39 @@ public enum ReplicaStartup: Codable, Sendable, Equatable {
   }
 }
 
+public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
+  public var replicaHosting: ReplicaHosting
+  public var blobDirectory: String?
+  public var setuDirectory: String?
+
+  public init(replicaHosting: ReplicaHosting, blobDirectory: String?, setuDirectory: String?) {
+    self.replicaHosting = replicaHosting
+    self.blobDirectory = blobDirectory
+    self.setuDirectory = setuDirectory
+  }
+
+  fileprivate func validate() throws {
+    if case .replica(let directory, _) = replicaHosting { try Self.validateDirectory(directory, service: "replica") }
+    if let blobDirectory { try Self.validateDirectory(blobDirectory, service: "blob") }
+    if let setuDirectory { try Self.validateDirectory(setuDirectory, service: "Setu") }
+  }
+
+  private static func validateDirectory(_ directory: String, service: String) throws {
+    guard directory.hasPrefix("/"), !directory.utf8.contains(0) else {
+      throw IndraError("Specify an absolute \(service) directory")
+    }
+  }
+}
+
 public struct NodeConfiguration: Codable, Sendable, Equatable {
-  public var version: Int
+  private static let schemaVersion = 2
+  public let version: Int
   public var id: UUID
   public var name: String
   public var cluster: String
   public var storeID: UUID
-  public var replicaHosting: ReplicaHosting
+  public var services: NodeServicesConfiguration
+  public var controlSocket: String
   public var listenHost: String
   public var advertisedHost: String
   public var port: Int
@@ -100,16 +126,18 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   public var requestTimeoutMilliseconds: Int
 
   public init(
-    version: Int, id: UUID, name: String, cluster: String, storeID: UUID, replicaHosting: ReplicaHosting,
+    id: UUID, name: String, cluster: String, storeID: UUID, services: NodeServicesConfiguration,
+    controlSocket: String,
     listenHost: String, advertisedHost: String,
     port: Int, seeds: [PeerAddress], probeIntervalMilliseconds: Int, requestTimeoutMilliseconds: Int
   ) {
-    self.version = version
+    self.version = Self.schemaVersion
     self.id = id
     self.name = name
     self.cluster = cluster
     self.storeID = storeID
-    self.replicaHosting = replicaHosting
+    self.services = services
+    self.controlSocket = controlSocket
     self.listenHost = listenHost
     self.advertisedHost = advertisedHost
     self.port = port
@@ -119,12 +147,9 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   }
 
   public func validate() throws {
-    guard version == 1 else { throw IndraError("Unsupported configuration version") }
-    if case .replica(let directory, _) = replicaHosting {
-      guard directory.hasPrefix("/"), !directory.utf8.contains(0) else {
-        throw IndraError("Specify an absolute replica directory")
-      }
-    }
+    guard version == Self.schemaVersion else { throw IndraError("Unsupported configuration version") }
+    try services.validate()
+    try NodePaths.validateSocket(controlSocket)
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       !cluster.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
       name.utf8.count <= 128, cluster.utf8.count <= 128
@@ -140,22 +165,65 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   }
 
   public static func load(path: String) async throws -> Self {
-    let configuration = try await readNodeJSON(Self.self, from: path)
-    try configuration.validate()
-    return configuration
+    try await NodeConfigurationFile(loading: path).configuration
   }
 
-  public func save(path: String, overwrite: Bool) async throws {
+  @discardableResult
+  public func create(path: String) async throws -> NodeConfigurationFile {
     try validate()
-    try await writeNodeJSON(self, to: path, overwrite: overwrite)
+    let path = try await NodeConfigurationFile.absoluteFilePath(path).string
+    try await writeNodeJSON(self, to: path, overwrite: false)
+    return NodeConfigurationFile(configuration: self, path: path)
+  }
+
+  @discardableResult
+  public static func update(path: String, edit: @Sendable (inout Self) throws -> Void) async throws -> Self {
+    let file = try await NodeConfigurationFile.absoluteFilePath(path)
+    // Publishing a replacement changes the file's inode. Its parent stays locked across read, edit, and publication.
+    return try await withDirectoryLock(at: file.removingLastComponent()) {
+      let previous = try await Self.load(path: file.string)
+      var next = previous
+      try edit(&next)
+      guard next != previous else { return previous }
+      guard next.id == previous.id, next.cluster == previous.cluster, next.storeID == previous.storeID else {
+        throw IndraError("The node ID, cluster and store ID are fixed at creation")
+      }
+      try next.validate()
+      try Task.checkCancellation()
+      try await writeNodeJSON(next, to: file.string, overwrite: true)
+      return next
+    }
   }
 
   func canReload(_ other: Self) -> Bool {
-    version == other.version && id == other.id && cluster == other.cluster && listenHost == other.listenHost
-      && storeID == other.storeID && replicaHosting == other.replicaHosting
-      && advertisedHost == other.advertisedHost && port == other.port
-      && probeIntervalMilliseconds == other.probeIntervalMilliseconds
-      && requestTimeoutMilliseconds == other.requestTimeoutMilliseconds
+    var reloaded = self
+    reloaded.name = other.name
+    reloaded.seeds = other.seeds
+    return reloaded == other
+  }
+}
+
+public struct NodeConfigurationFile: Sendable {
+  public let configuration: NodeConfiguration
+  package let path: String
+
+  public init(loading path: String) async throws {
+    let path = try await Self.absoluteFilePath(path).string
+    let configuration = try await readNodeJSON(NodeConfiguration.self, from: path, followFinalSymlink: false)
+    try configuration.validate()
+    self.init(configuration: configuration, path: path)
+  }
+
+  fileprivate init(configuration: NodeConfiguration, path: String) {
+    self.configuration = configuration
+    self.path = path
+  }
+
+  static func absoluteFilePath(_ path: String) async throws -> FilePath {
+    guard !path.utf8.contains(0), !path.hasSuffix("/"), FilePath(path).lastComponent?.kind == .regular else {
+      throw IndraError("Expected a configuration file path")
+    }
+    return try await absolutePath(FilePath(path))
   }
 }
 
@@ -166,13 +234,28 @@ package enum NodePaths: Sendable {
   }
 
   package static func socket(override: String?) async throws -> String {
-    if let override { return override }
-    let environment = ProcessInfo.processInfo.environment
-    if let configured = environment["INDRA_SOCKET"], configured.hasPrefix("/") { return configured }
-    if let runtime = environment["XDG_RUNTIME_DIR"], runtime.hasPrefix("/") {
+    if let socket = override ?? ProcessInfo.processInfo.environment["INDRA_SOCKET"] {
+      try validateSocket(socket)
+      return socket
+    }
+    let path = try await configuration(override: nil)
+    if try await FileSystem.shared.info(forFileAt: FilePath(path), infoAboutSymbolicLink: true) != nil {
+      return try await NodeConfiguration.load(path: path).controlSocket
+    }
+    return try await defaultSocket()
+  }
+
+  package static func defaultSocket() async throws -> String {
+    if let runtime = ProcessInfo.processInfo.environment["XDG_RUNTIME_DIR"], runtime.hasPrefix("/") {
       return runtime + "/indra/control.sock"
     }
     return try await base(variable: "XDG_STATE_HOME", fallback: "/.local/state") + "/indra/run/control.sock"
+  }
+
+  static func validateSocket(_ path: String) throws {
+    guard path.hasPrefix("/"), !path.hasSuffix("/"), !path.utf8.contains(0), path.utf8.count < 104,
+      FilePath(path).lastComponent?.kind == .regular
+    else { throw IndraError("Control socket requires an absolute file path shorter than 104 bytes") }
   }
 
   private static func base(variable: String, fallback: String) async throws -> String {

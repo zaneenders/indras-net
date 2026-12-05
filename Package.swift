@@ -85,7 +85,7 @@ let package = Package(
     ),
     .target(
       name: "IndraNode",
-      dependencies: ["IndraBlob", "IndraRaft", "IndraRuntime"],
+      dependencies: ["IndraBlob", "IndraHealth", "IndraRaft", "IndraRuntime", "IndraSetu"],
       swiftSettings: sharedSwiftSettings
     ),
     .target(
