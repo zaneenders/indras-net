@@ -34,7 +34,7 @@ final class DaemonRestartTests {
       let bytes = try await [UInt8](contentsOf: client, maximumSizeAllowed: .unlimited)
       let fields = try #require(try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any])
       let services = try #require(fields["services"] as? [String: Any])
-      #expect(fields["version"] as? Int == 3)
+      #expect(fields["version"] == nil)
       #expect(services["blobDirectory"] is NSNull)
       #expect(services["setuDirectory"] is NSNull)
       let defaults = try await NodeConfiguration.load(path: client.string)
@@ -116,8 +116,8 @@ final class DaemonRestartTests {
       var null = fields
       null["name"] = NSNull()
       var unknown = fields
-      unknown["extraSetting"] = true
-      for (key, malformed) in [("blobDirectory", missing), ("name", null), ("extraSetting", unknown)] {
+      unknown["version"] = 3
+      for (key, malformed) in [("blobDirectory", missing), ("name", null), ("version", unknown)] {
         let data = try JSONSerialization.data(withJSONObject: malformed)
         try await Array(data).write(
           toFileAt: path, absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))

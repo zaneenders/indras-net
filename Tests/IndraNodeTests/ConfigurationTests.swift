@@ -59,11 +59,11 @@ struct ConfigurationTests {
     #expect(!configuration.canReload(updated))
   }
 
-  @Test func versionThreeWritesEverySettingAndRequiresEachKey() throws {
+  @Test func configurationWritesEverySettingAndRequiresEachKey() throws {
     let node = makeConfiguration(name: "configured", seeds: [])
     let encoded = try JSONEncoder().encode(node)
     let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    #expect(fields["version"] as? Int == 3)
+    #expect(fields["version"] == nil)
     let services = try #require(fields["services"] as? [String: Any])
     #expect(services["blobDirectory"] is NSNull)
     #expect(services["setuDirectory"] is NSNull)
@@ -93,14 +93,6 @@ struct ConfigurationTests {
         #expect(key.stringValue == required)
         #expect(context.codingPath.map(\.stringValue) == ["services"])
       }
-    }
-    let previousVersion = Data(#"{"version":2}"#.utf8)
-    do {
-      _ = try JSONDecoder().decode(NodeConfiguration.self, from: previousVersion)
-      Issue.record("Decoded unsupported configuration version")
-    } catch DecodingError.dataCorrupted(let context) {
-      #expect(context.codingPath.map(\.stringValue) == ["version"])
-      #expect(context.debugDescription.contains("version 2, expected 3"))
     }
   }
 
