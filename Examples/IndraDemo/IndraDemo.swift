@@ -53,7 +53,7 @@ struct IndraDemo: AsyncParsableCommand {
     } else {
       guard voterWorker.isEmpty else { throw ValidationError("--voter-worker applies to live and start.") }
       guard slots == nil || action == .addVoter else { throw ValidationError("--slots applies to add-voter.") }
-      guard let path = socket ?? ProcessInfo.processInfo.environment["INDRA_SOCKET"], path.hasPrefix("/") else {
+      guard let path = try NodePaths.current.explicitSocket(override: socket) else {
         throw ValidationError("Set INDRA_SOCKET to the demo's client socket, or pass --socket.")
       }
       if let slots {

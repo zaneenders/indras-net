@@ -25,6 +25,7 @@ let package = Package(
     .package(url: "https://github.com/apple/swift-nio.git", from: "2.105.0"),
     .package(url: "https://github.com/apple/swift-log.git", from: "1.17.0"),
     .package(url: "https://github.com/apple/swift-argument-parser.git", from: "1.6.0"),
+    .package(url: "https://github.com/apple/swift-configuration.git", from: "1.5.0", traits: []),
     .package(url: "https://github.com/swift-server/swift-service-lifecycle", from: "2.13.0"),
     .package(url: "https://github.com/apple/swift-system.git", from: "1.7.0"),
     .package(url: "https://github.com/apple/swift-cluster-membership.git", from: "0.4.0"),
@@ -108,6 +109,7 @@ let package = Package(
       name: "IndraRuntime",
       dependencies: [
         "BTree", "Networking", "TCPActorSystem",
+        .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "SWIM", package: "swift-cluster-membership"),
         .product(name: "ClusterMembership", package: "swift-cluster-membership"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -199,6 +201,7 @@ let package = Package(
       name: "IndraNodeTests",
       dependencies: [
         "IndraNode", "IndraHealth", "IndraRaft", "IndraRuntime", "IndraSetu", "TCPActorSystem", "Networking",
+        .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "Subprocess", package: "swift-subprocess"),
         .product(name: "SystemPackage", package: "swift-system"),

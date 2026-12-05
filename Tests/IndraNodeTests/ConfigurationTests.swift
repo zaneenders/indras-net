@@ -1,3 +1,4 @@
+import Configuration
 import Foundation
 import Testing
 import _NIOFileSystem
@@ -58,21 +59,99 @@ struct ConfigurationTests {
     #expect(!configuration.canReload(updated))
   }
 
-  @Test func versionTwoRequiresServicesAndControlSocket() throws {
+  @Test func versionThreeWritesEverySettingAndRequiresEachKey() throws {
     let node = makeConfiguration(name: "configured", seeds: [])
     let encoded = try JSONEncoder().encode(node)
     let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    for required in ["services", "controlSocket"] {
+    #expect(fields["version"] as? Int == 3)
+    let services = try #require(fields["services"] as? [String: Any])
+    #expect(services["blobDirectory"] is NSNull)
+    #expect(services["setuDirectory"] is NSNull)
+    #expect(try JSONDecoder().decode(NodeConfiguration.self, from: encoded) == node)
+    for required in fields.keys {
       var missing = fields
       missing.removeValue(forKey: required)
       let json = try JSONSerialization.data(withJSONObject: missing)
+      do {
+        _ = try JSONDecoder().decode(NodeConfiguration.self, from: json)
+        Issue.record("Decoded node configuration without \(required)")
+      } catch DecodingError.keyNotFound(let key, let context) {
+        #expect(key.stringValue == required)
+        #expect(context.codingPath.isEmpty)
+      }
+    }
+    for required in services.keys {
+      var missing = services
+      missing.removeValue(forKey: required)
+      var changed = fields
+      changed["services"] = missing
+      let json = try JSONSerialization.data(withJSONObject: changed)
+      do {
+        _ = try JSONDecoder().decode(NodeConfiguration.self, from: json)
+        Issue.record("Decoded node configuration without services.\(required)")
+      } catch DecodingError.keyNotFound(let key, let context) {
+        #expect(key.stringValue == required)
+        #expect(context.codingPath.map(\.stringValue) == ["services"])
+      }
+    }
+    let previousVersion = Data(#"{"version":2}"#.utf8)
+    do {
+      _ = try JSONDecoder().decode(NodeConfiguration.self, from: previousVersion)
+      Issue.record("Decoded unsupported configuration version")
+    } catch DecodingError.dataCorrupted(let context) {
+      #expect(context.codingPath.map(\.stringValue) == ["version"])
+      #expect(context.debugDescription.contains("version 2, expected 3"))
+    }
+  }
+
+  @Test func unknownConfigurationKeysIncludeTheirExactLocation() throws {
+    let unknown = "blob.directory"
+    func insertingUnknownKey(in object: [String: Any], at path: ArraySlice<String>) throws -> [String: Any] {
+      var changed = object
+      if let field = path.first {
+        let child = try #require(object[field] as? [String: Any])
+        changed[field] = try insertingUnknownKey(in: child, at: path.dropFirst())
+      } else {
+        changed[unknown] = true
+      }
+      return changed
+    }
+    let cases: [(ReplicaHosting, [String])] = [
+      (.client(bootstrapNode: UUID()), ["services", "replicaHosting", "client"]),
+      (
+        .replica(directory: "/data", startup: .join(bootstrapNode: UUID())),
+        ["services", "replicaHosting", "replica", "startup", "join"]
+      )
+    ]
+    for (role, path) in cases {
+      var node = makeConfiguration(name: "configured", seeds: [])
+      node.services.replicaHosting = role
+      let encoded = try JSONEncoder().encode(node)
+      let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      for depth in 0...path.count {
+        let prefix = path.prefix(depth)
+        let changed = try insertingUnknownKey(in: fields, at: prefix)
+        let json = try JSONSerialization.data(withJSONObject: changed)
+        do {
+          _ = try JSONDecoder().decode(NodeConfiguration.self, from: json)
+          Issue.record("Decoded unexpected key at \(prefix + [unknown])")
+        } catch DecodingError.dataCorrupted(let context) {
+          #expect(context.codingPath.map(\.stringValue) == Array(prefix) + [unknown])
+          #expect(context.debugDescription.contains(unknown))
+        }
+      }
+    }
+  }
+
+  @Test func nodePortRequiresAJSONInteger() throws {
+    let encoded = try JSONEncoder().encode(makeConfiguration(name: "configured", seeds: []))
+    var fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+    let invalid: [Any] = [true, "7331", 7331.5]
+    for value in invalid {
+      fields["port"] = value
+      let json = try JSONSerialization.data(withJSONObject: fields)
       #expect(throws: DecodingError.self) { try JSONDecoder().decode(NodeConfiguration.self, from: json) }
     }
-    var unsupported = fields
-    unsupported["version"] = 1
-    let json = try JSONSerialization.data(withJSONObject: unsupported)
-    let decoded = try JSONDecoder().decode(NodeConfiguration.self, from: json)
-    #expect(throws: IndraError.self) { try decoded.validate() }
   }
 
   @Test(arguments: ["", "relative", "/invalid\0name"])
@@ -104,7 +183,15 @@ struct ConfigurationTests {
     }
   }
 
-  @Test(arguments: [#""join""#, #"{"join":{}}"#, #"{"join":{"bootstrapNode":"invalid"}}"#])
+  @Test(arguments: [
+    "{}", #"{"client":{},"replica":{}}"#,
+    #"{"replica":{"directory":"/data"}}"#, #"{"replica":{"startup":"bootstrap"}}"#
+  ])
+  func hostingRequiresOneRoleAndAllItsSettings(json: String) {
+    #expect(throws: DecodingError.self) { try JSONDecoder().decode(ReplicaHosting.self, from: Data(json.utf8)) }
+  }
+
+  @Test(arguments: [#""join""#, "{}", #"{"join":{}}"#, #"{"join":{"bootstrapNode":"invalid"}}"#])
   func joinStartupRequiresABootstrapUUID(json: String) {
     #expect(throws: DecodingError.self) {
       try JSONDecoder().decode(ReplicaStartup.self, from: Data(json.utf8))
@@ -214,46 +301,47 @@ struct ConfigurationTests {
     }
   }
 
-  @Test func clientSocketPrecedenceAndInvalidDefaultConfiguration() async throws {
+  @Test func clientSocketPrecedenceRequiresAConfiguredSocket() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
-      // Change the environment in a dedicated process so parallel tests keep their own socket selection.
+      var environment = ["XDG_CONFIG_HOME": root.string, "XDG_RUNTIME_DIR": "/run/user/test"]
+      let paths = NodePaths(environment: .init(environmentVariables: environment))
+      let path = try await paths.configuration(override: nil)
+      #expect(try await paths.defaultSocket() == "/run/user/test/indra/control.sock")
+      await #expect(throws: FileSystemError.self) { try await paths.socket(override: nil) }
+      var configuration = makeConfiguration(name: "default", seeds: [])
+      configuration.controlSocket = "/run/configured/control.sock"
+      try await configuration.create(path: path)
+      #expect(try await paths.socket(override: nil) == configuration.controlSocket)
+
+      environment["INDRA_SOCKET"] = "/run/environment/control.sock"
+      let overridden = NodePaths(environment: .init(environmentVariables: environment))
+      #expect(try await overridden.socket(override: nil) == "/run/environment/control.sock")
+      #expect(try await overridden.socket(override: "/run/explicit/control.sock") == "/run/explicit/control.sock")
+      try await [UInt8]("invalid".utf8).write(
+        toFileAt: FilePath(path), absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))
+      #expect(try await overridden.socket(override: nil) == "/run/environment/control.sock")
+      await #expect(throws: DecodingError.self) { try await paths.socket(override: nil) }
+    }
+  }
+
+  @Test func relativeConfigurationPathsBindToTheWorkingDirectory() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
       _ = try await #require(processExitsWith: .success) { [configHome = root.string as String] in
-        try setSocketTestEnvironment("XDG_CONFIG_HOME", value: configHome)
-        try setSocketTestEnvironment("XDG_RUNTIME_DIR", value: "/run/user/test")
-        try setSocketTestEnvironment("INDRA_SOCKET", value: nil)
-        let fallback = "/run/user/test/indra/control.sock"
-        try #require(try await NodePaths.socket(override: nil) == fallback)
-        let path = try await NodePaths.configuration(override: nil)
-        var configuration = makeConfiguration(name: "default", seeds: [])
-        configuration.controlSocket = "/run/configured/control.sock"
         let changedDirectory = unsafe chdir(configHome)
         try #require(changedDirectory == 0)
         let relative = "indra/config.json"
         let expectedPath = try await FileSystem.shared.currentWorkingDirectory.appending(relative).string
-        let created = try await configuration.create(path: relative)
+        let created = try await makeConfiguration(name: "relative", seeds: []).create(path: relative)
         let loaded = try await NodeConfigurationFile(loading: relative)
         try #require(created.path == expectedPath && loaded.path == expectedPath)
         try #require(loaded.configuration == created.configuration)
-        try #require(try await NodePaths.socket(override: nil) == configuration.controlSocket)
-        try setSocketTestEnvironment("INDRA_SOCKET", value: "/run/environment/control.sock")
-        try #require(try await NodePaths.defaultSocket() == fallback)
-        try #require(try await NodePaths.socket(override: nil) == "/run/environment/control.sock")
-        try #require(try await NodePaths.socket(override: "/run/explicit/control.sock") == "/run/explicit/control.sock")
-        try await [UInt8]("invalid".utf8).write(
-          toFileAt: FilePath(path), absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))
-        try #require(try await NodePaths.socket(override: nil) == "/run/environment/control.sock")
-        try setSocketTestEnvironment("INDRA_SOCKET", value: nil)
-        try await #require(throws: DecodingError.self) { try await NodePaths.socket(override: nil) }
       }
     }
   }
-}
-
-private func setSocketTestEnvironment(_ variable: String, value: String?) throws {
-  let result = if let value { unsafe setenv(variable, value, 1) } else { unsafe unsetenv(variable) }
-  guard result == 0 else { throw IndraError("Failed to set test environment variable \(variable)") }
 }
 
 func makeConfiguration(name: String, seeds: [PeerAddress]) -> NodeConfiguration {

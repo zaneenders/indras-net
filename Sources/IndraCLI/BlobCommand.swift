@@ -106,7 +106,7 @@ private struct BlobControl: ParsableArguments {
   @Option(help: "Private daemon control socket (or INDRA_SOCKET).") var socket: String?
 
   func run(_ request: BlobRequest) async throws -> BlobRef {
-    let socket = try await NodePaths.socket(override: socket)
+    let socket = try await NodePaths.current.socket(override: socket)
     var next = request
     while true {
       let reply = try await NodeControl.command(
@@ -133,7 +133,7 @@ private enum CatalogQuery: Codable, Sendable {
   case inventory(UUID, after: StateCursor?, limit: Int)
 
   func read(socket: String?) async throws -> ReportPage {
-    let socket = try await NodePaths.socket(override: socket)
+    let socket = try await NodePaths.current.socket(override: socket)
     let page = try await NodeControl.command(
       BlobCommand.catalogName, input: self, returning: CatalogPage.self, socket: socket,
       timeout: NodeControl.commandTimeout)

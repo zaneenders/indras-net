@@ -1,3 +1,4 @@
+import Configuration
 public import Foundation
 import _NIOFileSystem
 
@@ -47,15 +48,33 @@ public struct PeerAddress: Codable, Hashable, Sendable, CustomStringConvertible 
 public enum ReplicaHosting: Codable, Sendable, Equatable {
   case client(bootstrapNode: UUID)
   case replica(directory: String, startup: ReplicaStartup)
+
+  public init(from decoder: any Decoder) throws {
+    let roles = try decoder.configurationContainer(keyedBy: CodingKeys.self)
+    guard roles.allKeys.count == 1, let role = roles.allKeys.first else {
+      throw DecodingError.dataCorrupted(
+        .init(codingPath: decoder.codingPath, debugDescription: "Specify exactly one of client or replica"))
+    }
+    let payload = try roles.superDecoder(forKey: role)
+    switch role {
+    case .client:
+      let client = try payload.configurationContainer(keyedBy: ClientCodingKeys.self)
+      self = .client(bootstrapNode: try client.decode(UUID.self, forKey: .bootstrapNode))
+    case .replica:
+      let replica = try payload.configurationContainer(keyedBy: ReplicaCodingKeys.self)
+      self = .replica(
+        directory: try replica.decode(String.self, forKey: .directory),
+        startup: try replica.decode(ReplicaStartup.self, forKey: .startup))
+    }
+  }
 }
 
 public enum ReplicaStartup: Codable, Sendable, Equatable {
   case bootstrap
   case join(bootstrapNode: UUID)
 
-  private enum CodingKeys: CodingKey {
-    case join, bootstrapNode
-  }
+  private enum ModeKey: CodingKey { case join }
+  private enum JoinKey: CodingKey { case bootstrapNode }
 
   public init(from decoder: any Decoder) throws {
     let value = try decoder.singleValueContainer()
@@ -66,8 +85,9 @@ public enum ReplicaStartup: Codable, Sendable, Equatable {
       }
       self = .bootstrap
     } else {
-      let mode = try decoder.container(keyedBy: CodingKeys.self)
-      let join = try mode.nestedContainer(keyedBy: CodingKeys.self, forKey: .join)
+      let mode = try decoder.configurationContainer(keyedBy: ModeKey.self)
+      let payload = try mode.superDecoder(forKey: .join)
+      let join = try payload.configurationContainer(keyedBy: JoinKey.self)
       self = .join(bootstrapNode: try join.decode(UUID.self, forKey: .bootstrapNode))
     }
   }
@@ -78,8 +98,8 @@ public enum ReplicaStartup: Codable, Sendable, Equatable {
       var value = encoder.singleValueContainer()
       try value.encode("bootstrap")
     case .join(let bootstrapNode):
-      var mode = encoder.container(keyedBy: CodingKeys.self)
-      var join = mode.nestedContainer(keyedBy: CodingKeys.self, forKey: .join)
+      var mode = encoder.container(keyedBy: ModeKey.self)
+      var join = mode.nestedContainer(keyedBy: JoinKey.self, forKey: .join)
       try join.encode(bootstrapNode, forKey: .bootstrapNode)
     }
   }
@@ -96,6 +116,22 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
     self.setuDirectory = setuDirectory
   }
 
+  private enum CodingKeys: CodingKey { case replicaHosting, blobDirectory, setuDirectory }
+
+  public init(from decoder: any Decoder) throws {
+    let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
+    replicaHosting = try fields.decode(ReplicaHosting.self, forKey: .replicaHosting)
+    blobDirectory = try fields.decode(String?.self, forKey: .blobDirectory)
+    setuDirectory = try fields.decode(String?.self, forKey: .setuDirectory)
+  }
+
+  public func encode(to encoder: any Encoder) throws {
+    var fields = encoder.container(keyedBy: CodingKeys.self)
+    try fields.encode(replicaHosting, forKey: .replicaHosting)
+    try fields.encode(blobDirectory, forKey: .blobDirectory)
+    try fields.encode(setuDirectory, forKey: .setuDirectory)
+  }
+
   fileprivate func validate() throws {
     if case .replica(let directory, _) = replicaHosting { try Self.validateDirectory(directory, service: "replica") }
     if let blobDirectory { try Self.validateDirectory(blobDirectory, service: "blob") }
@@ -110,7 +146,7 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
 }
 
 public struct NodeConfiguration: Codable, Sendable, Equatable {
-  private static let schemaVersion = 2
+  private static let schemaVersion = 3
   public let version: Int
   public var id: UUID
   public var name: String
@@ -146,8 +182,29 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
     self.requestTimeoutMilliseconds = requestTimeoutMilliseconds
   }
 
+  public init(from decoder: any Decoder) throws {
+    let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
+    version = try fields.decode(Int.self, forKey: .version)
+    guard version == Self.schemaVersion else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .version, in: fields,
+        debugDescription: "Unsupported configuration version \(version), expected \(Self.schemaVersion)")
+    }
+    id = try fields.decode(UUID.self, forKey: .id)
+    name = try fields.decode(String.self, forKey: .name)
+    cluster = try fields.decode(String.self, forKey: .cluster)
+    storeID = try fields.decode(UUID.self, forKey: .storeID)
+    services = try fields.decode(NodeServicesConfiguration.self, forKey: .services)
+    controlSocket = try fields.decode(String.self, forKey: .controlSocket)
+    listenHost = try fields.decode(String.self, forKey: .listenHost)
+    advertisedHost = try fields.decode(String.self, forKey: .advertisedHost)
+    port = try fields.decode(Int.self, forKey: .port)
+    seeds = try fields.decode([PeerAddress].self, forKey: .seeds)
+    probeIntervalMilliseconds = try fields.decode(Int.self, forKey: .probeIntervalMilliseconds)
+    requestTimeoutMilliseconds = try fields.decode(Int.self, forKey: .requestTimeoutMilliseconds)
+  }
+
   public func validate() throws {
-    guard version == Self.schemaVersion else { throw IndraError("Unsupported configuration version") }
     try services.validate()
     try NodePaths.validateSocket(controlSocket)
     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -203,6 +260,26 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   }
 }
 
+private struct ConfigurationField: CodingKey {
+  let stringValue: String
+  init(stringValue: String) { self.stringValue = stringValue }
+  var intValue: Int? { nil }
+  init?(intValue: Int) { return nil }
+}
+
+extension Decoder {
+  fileprivate func configurationContainer<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key>
+  {
+    // A typed container hides unknown names. Inspect every original key before decoding the fields.
+    let fields = try container(keyedBy: ConfigurationField.self)
+    if let unexpected = fields.allKeys.first(where: { Key(stringValue: $0.stringValue) == nil }) {
+      throw DecodingError.dataCorruptedError(
+        forKey: unexpected, in: fields, debugDescription: "Unexpected configuration key '\(unexpected.stringValue)'")
+    }
+    return try container(keyedBy: type)
+  }
+}
+
 public struct NodeConfigurationFile: Sendable {
   public let configuration: NodeConfiguration
   package let path: String
@@ -227,26 +304,30 @@ public struct NodeConfigurationFile: Sendable {
   }
 }
 
-package enum NodePaths: Sendable {
-  package static func configuration(override: String?) async throws -> String {
+package struct NodePaths: Sendable {
+  let environment: EnvironmentVariablesProvider
+
+  package static var current: Self { Self(environment: EnvironmentVariablesProvider()) }
+
+  package func configuration(override: String?) async throws -> String {
     if let override { return override }
     return try await base(variable: "XDG_CONFIG_HOME", fallback: "/.config") + "/indra/config.json"
   }
 
-  package static func socket(override: String?) async throws -> String {
-    if let socket = override ?? ProcessInfo.processInfo.environment["INDRA_SOCKET"] {
-      try validateSocket(socket)
-      return socket
-    }
-    let path = try await configuration(override: nil)
-    if try await FileSystem.shared.info(forFileAt: FilePath(path), infoAboutSymbolicLink: true) != nil {
-      return try await NodeConfiguration.load(path: path).controlSocket
-    }
-    return try await defaultSocket()
+  package func explicitSocket(override: String?) throws -> String? {
+    guard let socket = try override ?? environment.environmentValue(forName: "INDRA_SOCKET") else { return nil }
+    try Self.validateSocket(socket)
+    return socket
   }
 
-  package static func defaultSocket() async throws -> String {
-    if let runtime = ProcessInfo.processInfo.environment["XDG_RUNTIME_DIR"], runtime.hasPrefix("/") {
+  package func socket(override: String?) async throws -> String {
+    if let socket = try explicitSocket(override: override) { return socket }
+    let path = try await configuration(override: nil)
+    return try await NodeConfiguration.load(path: path).controlSocket
+  }
+
+  package func defaultSocket() async throws -> String {
+    if let runtime = try environment.environmentValue(forName: "XDG_RUNTIME_DIR"), runtime.hasPrefix("/") {
       return runtime + "/indra/control.sock"
     }
     return try await base(variable: "XDG_STATE_HOME", fallback: "/.local/state") + "/indra/run/control.sock"
@@ -258,8 +339,8 @@ package enum NodePaths: Sendable {
     else { throw IndraError("Control socket requires an absolute file path shorter than 104 bytes") }
   }
 
-  private static func base(variable: String, fallback: String) async throws -> String {
-    if let value = ProcessInfo.processInfo.environment[variable], value.hasPrefix("/") { return value }
+  private func base(variable: String, fallback: String) async throws -> String {
+    if let value = try environment.environmentValue(forName: variable), value.hasPrefix("/") { return value }
     return try await FileSystem.shared.homeDirectory.string + fallback
   }
 }

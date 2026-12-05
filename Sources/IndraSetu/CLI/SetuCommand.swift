@@ -18,7 +18,7 @@ private struct Control: ParsableArguments {
   func request(_ command: FileCommand) async throws -> FileReply {
     try await NodeControl.command(
       SetuService.key.name, input: command, returning: FileReply.self,
-      socket: NodePaths.socket(override: socket), timeout: NodeControl.commandTimeout)
+      socket: NodePaths.current.socket(override: socket), timeout: NodeControl.commandTimeout)
   }
 
   func display(_ reply: FileReply) throws {

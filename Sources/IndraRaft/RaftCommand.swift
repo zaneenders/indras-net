@@ -15,7 +15,7 @@ struct StoreControl: ParsableArguments {
   @Option(help: "Name or UUID of the Indra node hosting Raft.") var peer: String?
 
   func request(_ request: RaftRequest) async throws -> RaftReply {
-    let socket = try await NodePaths.socket(override: socket)
+    let socket = try await NodePaths.current.socket(override: socket)
     return try await NodeControl.command(
       RaftForward.commandName, input: RaftForward(peer: peer, group: nil, request: request), returning: RaftReply.self,
       socket: socket, timeout: NodeControl.commandTimeout)

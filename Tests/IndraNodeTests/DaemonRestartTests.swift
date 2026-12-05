@@ -16,6 +16,126 @@ import SystemPackage
 
 @Suite(.timeLimit(.minutes(1)))
 final class DaemonRestartTests {
+  @Test func initializeAndConfigureThroughCLI() async throws {
+    let executable = try await DaemonProcess.builtExecutable()
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let environment = Environment.inherit.updating(["XDG_CONFIG_HOME": root.string, "XDG_RUNTIME_DIR": root.string])
+      @Sendable func run(_ arguments: [String]) async throws {
+        _ = try await runIndra(
+          executable: executable, arguments: arguments, environment: environment, timeout: .seconds(3))
+      }
+
+      let store = UUID()
+      let bootstrap = UUID()
+      let client = root.appending("indra/config.json")
+      try await run(["init", "--store-id", store.uuidString, "--bootstrap-node", bootstrap.uuidString])
+      let bytes = try await [UInt8](contentsOf: client, maximumSizeAllowed: .unlimited)
+      let fields = try #require(try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any])
+      let services = try #require(fields["services"] as? [String: Any])
+      #expect(fields["version"] as? Int == 3)
+      #expect(services["blobDirectory"] is NSNull)
+      #expect(services["setuDirectory"] is NSNull)
+      let defaults = try await NodeConfiguration.load(path: client.string)
+      #expect(
+        defaults
+          == NodeConfiguration(
+            id: defaults.id, name: ProcessInfo.processInfo.hostName, cluster: "indra", storeID: store,
+            services: .init(replicaHosting: .client(bootstrapNode: bootstrap), blobDirectory: nil, setuDirectory: nil),
+            controlSocket: root.appending("indra/control.sock").string, listenHost: "127.0.0.1",
+            advertisedHost: "127.0.0.1",
+            port: 7331, seeds: [], probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000))
+
+      let replica = root.appending("replica.json")
+      let node = UUID()
+      let storeDirectory = root.appending("raft").string
+      let original = root.appending("original.json").string
+      try await run([
+        "init", "--config", original, "--node-id", bootstrap.uuidString, "--store-id", store.uuidString,
+        "--replica-directory", storeDirectory, "--replica-startup", "bootstrap"
+      ])
+      let voter = try await NodeConfiguration.load(path: original)
+      #expect(voter.id == bootstrap)
+      #expect(voter.services.replicaHosting == .replica(directory: storeDirectory, startup: .bootstrap))
+      let blob = root.appending("blobs").string
+      let setu = root.appending("shared").string
+      let socket = root.appending("replica.sock").string
+      try await run([
+        "init", "--config", replica.string, "--node-id", node.uuidString, "--store-id", store.uuidString,
+        "--replica-directory", storeDirectory, "--replica-startup", "join", "--bootstrap-node", bootstrap.uuidString,
+        "--name", "beta", "--cluster", "test", "--socket", socket, "--listen-host", "0.0.0.0",
+        "--advertised-host", "beta.test", "--port", "7432", "--seed", "[::1]:7431", "--seed", "alpha.test:7432",
+        "--probe-interval-milliseconds", "450", "--request-timeout-milliseconds", "350",
+        "--blob-directory", blob, "--setu-directory", setu
+      ])
+      var expected = NodeConfiguration(
+        id: node, name: "beta", cluster: "test", storeID: store,
+        services: .init(
+          replicaHosting: .replica(directory: storeDirectory, startup: .join(bootstrapNode: bootstrap)),
+          blobDirectory: blob, setuDirectory: setu),
+        controlSocket: socket, listenHost: "0.0.0.0", advertisedHost: "beta.test", port: 7432,
+        seeds: [PeerAddress(host: "::1", port: 7431), PeerAddress(host: "alpha.test", port: 7432)],
+        probeIntervalMilliseconds: 450, requestTimeoutMilliseconds: 350)
+      #expect(try await NodeConfiguration.load(path: replica.string) == expected)
+
+      let configure = ["configure", "--config", replica.string]
+      try await run(configure + ["--disable-blob", "--name", "renamed"])
+      expected.name = "renamed"
+      expected.services.blobDirectory = nil
+      #expect(try await NodeConfiguration.load(path: replica.string) == expected)
+      try await run(configure + ["--clear-seeds", "--disable-setu"])
+      expected.services.setuDirectory = nil
+      expected.seeds = []
+      #expect(try await NodeConfiguration.load(path: replica.string) == expected)
+
+      // A no-op edit should preserve even the existing file's formatting.
+      let formatted = try await [UInt8](contentsOf: replica, maximumSizeAllowed: .unlimited) + [10]
+      try await formatted.write(
+        toFileAt: replica, absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))
+      try await run(configure + ["--name", "renamed", "--disable-setu", "--clear-seeds"])
+      await #expect(throws: DaemonCommandFailure.self) { try await run(configure) }
+      #expect(try await [UInt8](contentsOf: replica, maximumSizeAllowed: .unlimited) == formatted)
+    }
+  }
+
+  @Test func configureAndDaemonRejectMalformedSavedSettings() async throws {
+    let executable = try await DaemonProcess.builtExecutable()
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let daemon = try await DaemonProcess(
+        executable: executable, root: root, configuration: makeConfiguration(name: "invalid", seeds: []))
+      let path = FilePath(daemon.config)
+      let bytes = try await [UInt8](contentsOf: path, maximumSizeAllowed: .unlimited)
+      let fields = try #require(try JSONSerialization.jsonObject(with: Data(bytes)) as? [String: Any])
+      var missing = fields
+      var services = try #require(fields["services"] as? [String: Any])
+      services.removeValue(forKey: "blobDirectory")
+      missing["services"] = services
+      var null = fields
+      null["name"] = NSNull()
+      var unknown = fields
+      unknown["extraSetting"] = true
+      for (key, malformed) in [("blobDirectory", missing), ("name", null), ("extraSetting", unknown)] {
+        let data = try JSONSerialization.data(withJSONObject: malformed)
+        try await Array(data).write(
+          toFileAt: path, absoluteOffset: 0, options: .newFile(replaceExisting: true, permissions: nil))
+        for command in [["configure", "--name", "renamed"], ["daemon"]] {
+          do {
+            _ = try await daemon.command(command + ["--config", path.string], timeout: .seconds(2))
+            Issue.record("Command \(command) accepted invalid setting \(key)")
+          } catch let failure as DaemonCommandFailure {
+            #expect(failure.standardError.contains(key))
+          }
+        }
+        #expect(try await [UInt8](contentsOf: path, maximumSizeAllowed: .unlimited) == Array(data))
+        #expect(
+          try await FileSystem.shared.info(forFileAt: FilePath(daemon.socket), infoAboutSymbolicLink: true) == nil)
+      }
+    }
+  }
+
   @Test func daemonLoadsConfiguredFileServicesOnEachStart() async throws {
     let executable = try await DaemonProcess.builtExecutable()
     try await FileSystem.shared.withTemporaryDirectory(
@@ -241,21 +361,28 @@ struct DaemonProcess: Sendable {
   }
 
   func command(_ arguments: [String], timeout: Duration) async throws -> Data {
-    let command = arguments.joined(separator: " ")
-    return try await withDeadline(
-      deadline: .now.advanced(by: timeout), timeoutError: IndraError("indra \(command) timed out")
-    ) {
-      let result = try await Subprocess.run(
-        .path(.init(executable.string)), arguments: Arguments(arguments),
-        environment: .inherit.updating(["INDRA_SOCKET": socket]), workingDirectory: nil,
-        platformOptions: PlatformOptions(), input: .none,
-        output: .data(limit: 65_536), error: .string(limit: 16_384))
-      guard result.terminationStatus.isSuccess else {
-        throw DaemonCommandFailure(
-          arguments: arguments, status: result.terminationStatus, standardError: result.standardError)
-      }
-      return result.standardOutput
+    try await runIndra(
+      executable: executable, arguments: arguments, environment: .inherit.updating(["INDRA_SOCKET": socket]),
+      timeout: timeout)
+  }
+}
+
+private func runIndra(
+  executable: FilePath, arguments: [String], environment: Environment, timeout: Duration
+) async throws -> Data {
+  let command = arguments.joined(separator: " ")
+  return try await withDeadline(
+    deadline: .now.advanced(by: timeout), timeoutError: IndraError("indra \(command) timed out")
+  ) {
+    let result = try await Subprocess.run(
+      .path(.init(executable.string)), arguments: Arguments(arguments), environment: environment,
+      workingDirectory: nil, platformOptions: PlatformOptions(), input: .none,
+      output: .data(limit: 65_536), error: .string(limit: 16_384))
+    guard result.terminationStatus.isSuccess else {
+      throw DaemonCommandFailure(
+        arguments: arguments, status: result.terminationStatus, standardError: result.standardError)
     }
+    return result.standardOutput
   }
 }
 

@@ -23,86 +23,98 @@ struct Indra: AsyncParsableCommand {
 struct LocalOptions: ParsableArguments {
   @Option(help: "Private daemon control socket (or INDRA_SOCKET).") var socket: String?
   @Flag(help: "Print JSON.") var json = false
+
+  func controlSocket() async throws -> String { try await NodePaths.current.socket(override: socket) }
 }
 
 struct NodeSettings: ParsableArguments, Sendable {
+  typealias Edit = @Sendable (inout NodeConfiguration) -> Void
+
   @Option(help: "Node name.") var name: String?
   @Option(help: "Address to bind.") var listenHost: String?
   @Option(help: "Address other nodes can reach.") var advertisedHost: String?
   @Option(help: "TCP port.") var port: Int?
   @Option(help: "Absolute path for this daemon's private control socket.") var socket: String?
-  @Option(help: "Seed host:port. Repeat to supply the complete seed list.") var seed: [String] = []
+  @Option(help: "Seed host:port. Repeat to supply the complete seed list.", transform: PeerAddress.init(_:))
+  var seed: [PeerAddress] = []
   @Option(help: "SWIM probe interval in milliseconds.") var probeIntervalMilliseconds: Int?
   @Option(help: "SWIM request timeout in milliseconds.") var requestTimeoutMilliseconds: Int?
   @Option(help: "Absolute directory for immutable blobs on this node.") var blobDirectory: String?
   @Option(help: "Absolute directory for files shared through Setu.") var setuDirectory: String?
 
-  var isEmpty: Bool {
-    name == nil && listenHost == nil && advertisedHost == nil && port == nil && socket == nil && seed.isEmpty
-      && probeIntervalMilliseconds == nil && requestTimeoutMilliseconds == nil && blobDirectory == nil
-      && setuDirectory == nil
+  var edits: [Edit] {
+    var edits: [Edit] = []
+    if let name { edits.append { $0.name = name } }
+    if let listenHost { edits.append { $0.listenHost = listenHost } }
+    if let advertisedHost { edits.append { $0.advertisedHost = advertisedHost } }
+    if let port { edits.append { $0.port = port } }
+    if let socket { edits.append { $0.controlSocket = socket } }
+    if !seed.isEmpty { edits.append { [seed] in $0.seeds = seed } }
+    if let probeIntervalMilliseconds { edits.append { $0.probeIntervalMilliseconds = probeIntervalMilliseconds } }
+    if let requestTimeoutMilliseconds { edits.append { $0.requestTimeoutMilliseconds = requestTimeoutMilliseconds } }
+    if let blobDirectory { edits.append { $0.services.blobDirectory = blobDirectory } }
+    if let setuDirectory { edits.append { $0.services.setuDirectory = setuDirectory } }
+    return edits
   }
+}
 
-  func seeds() throws -> [PeerAddress] { try seed.map { try PeerAddress($0) } }
+private func parseUUID(_ text: String) throws -> UUID {
+  guard let id = UUID(uuidString: text) else { throw ValidationError("Expected a UUID") }
+  return id
 }
 
 struct Initialize: AsyncParsableCommand {
+  enum ReplicaMode: String, CaseIterable, ExpressibleByArgument, Sendable { case bootstrap, join }
+
   static let configuration = CommandConfiguration(commandName: "init", abstract: "Create a node configuration.")
   @Option(help: "Configuration file.") var config: String?
   @OptionGroup var settings: NodeSettings
-  @Option(name: .customLong("node-id"), help: "Existing node UUID to provision. Omit to generate a new identity.")
-  var nodeID: String?
+  @Option(
+    name: .customLong("node-id"), help: "Existing node UUID to provision. Omit to generate a new identity.",
+    transform: parseUUID)
+  var nodeID: UUID?
   @Option(help: "Cluster name.") var cluster = "indra"
-  @Option(name: .customLong("store-id"), help: "UUID shared by all clients and replicas of this store.")
-  var storeID: String
-  @Option(help: "Original bootstrap node UUID for a client or joining replica.") var bootstrapNode: String?
+  @Option(
+    name: .customLong("store-id"), help: "UUID shared by all clients and replicas of this store.", transform: parseUUID)
+  var storeID: UUID
+  @Option(help: "Original bootstrap node UUID for a client or joining replica.", transform: parseUUID)
+  var bootstrapNode: UUID?
   @Option(help: "Existing absolute directory for a local store replica.") var replicaDirectory: String?
-  @Option(help: "Replica startup mode (bootstrap or join).") var replicaStartup: String?
+  @Option(help: "Replica startup mode.") var replicaStartup: ReplicaMode?
 
   func run() async throws {
-    guard let storeID = UUID(uuidString: storeID) else { throw ValidationError("Expected a UUID for --store-id") }
-    let id =
-      try nodeID.map { text in
-        guard let id = UUID(uuidString: text) else { throw ValidationError("Expected a UUID for --node-id") }
-        return id
-      } ?? UUID()
     let hosting: ReplicaHosting
     switch (replicaDirectory, replicaStartup) {
     case (nil, nil):
       hosting = .client(bootstrapNode: try requiredBootstrapNode())
-    case (let directory?, "join"):
+    case (let directory?, .join):
       hosting = .replica(directory: directory, startup: .join(bootstrapNode: try requiredBootstrapNode()))
-    case (let directory?, "bootstrap"):
+    case (let directory?, .bootstrap):
       guard bootstrapNode == nil else {
         throw ValidationError("--bootstrap-node applies only to clients and joining replicas")
       }
       hosting = .replica(directory: directory, startup: .bootstrap)
-    case (_?, _?):
-      throw ValidationError("Specify bootstrap or join with --replica-startup")
     default:
       throw ValidationError("Specify both --replica-directory and --replica-startup for a replica")
     }
-    let controlSocket = if let socket = settings.socket { socket } else { try await NodePaths.defaultSocket() }
-    let configuration = NodeConfiguration(
-      id: id, name: settings.name ?? ProcessInfo.processInfo.hostName, cluster: cluster,
-      storeID: storeID,
-      services: NodeServicesConfiguration(
-        replicaHosting: hosting, blobDirectory: settings.blobDirectory, setuDirectory: settings.setuDirectory),
-      controlSocket: controlSocket,
-      listenHost: settings.listenHost ?? "127.0.0.1", advertisedHost: settings.advertisedHost ?? "127.0.0.1",
-      port: settings.port ?? 7331, seeds: try settings.seeds(),
-      probeIntervalMilliseconds: settings.probeIntervalMilliseconds ?? 3000,
-      requestTimeoutMilliseconds: settings.requestTimeoutMilliseconds ?? 2000)
-    let config = try await NodePaths.configuration(override: config)
+    let paths = NodePaths.current
+    let controlSocket = if let socket = settings.socket { socket } else { try await paths.defaultSocket() }
+    var configuration = NodeConfiguration(
+      id: nodeID ?? UUID(), name: ProcessInfo.processInfo.hostName, cluster: cluster, storeID: storeID,
+      services: NodeServicesConfiguration(replicaHosting: hosting, blobDirectory: nil, setuDirectory: nil),
+      controlSocket: controlSocket, listenHost: "127.0.0.1", advertisedHost: "127.0.0.1", port: 7331,
+      seeds: [], probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000)
+    for edit in settings.edits { edit(&configuration) }
+    let config = try await paths.configuration(override: config)
     try await configuration.create(path: config)
     print("Created \(config)")
   }
 
   private func requiredBootstrapNode() throws -> UUID {
-    guard let bootstrapNode, let id = UUID(uuidString: bootstrapNode) else {
+    guard let bootstrapNode else {
       throw ValidationError("Specify the store's original bootstrap node UUID with --bootstrap-node")
     }
-    return id
+    return bootstrapNode
   }
 }
 
@@ -116,9 +128,6 @@ struct Configure: AsyncParsableCommand {
   @Flag(help: "Remove all seed addresses.") var clearSeeds = false
 
   func run() async throws {
-    guard !settings.isEmpty || disableBlob || disableSetu || clearSeeds else {
-      throw ValidationError("Specify a setting to change")
-    }
     guard settings.blobDirectory == nil || !disableBlob else {
       throw ValidationError("Choose --blob-directory or --disable-blob")
     }
@@ -126,20 +135,14 @@ struct Configure: AsyncParsableCommand {
       throw ValidationError("Choose --setu-directory or --disable-setu")
     }
     guard settings.seed.isEmpty || !clearSeeds else { throw ValidationError("Choose --seed or --clear-seeds") }
-    let seeds = try settings.seeds()
-    let path = try await NodePaths.configuration(override: config)
-    _ = try await NodeConfiguration.update(path: path) {
-      [settings, disableBlob, disableSetu, clearSeeds] configuration in
-      if let name = settings.name { configuration.name = name }
-      if let listenHost = settings.listenHost { configuration.listenHost = listenHost }
-      if let advertisedHost = settings.advertisedHost { configuration.advertisedHost = advertisedHost }
-      if let port = settings.port { configuration.port = port }
-      if let socket = settings.socket { configuration.controlSocket = socket }
-      if let interval = settings.probeIntervalMilliseconds { configuration.probeIntervalMilliseconds = interval }
-      if let timeout = settings.requestTimeoutMilliseconds { configuration.requestTimeoutMilliseconds = timeout }
-      if !seeds.isEmpty || clearSeeds { configuration.seeds = seeds }
-      if settings.blobDirectory != nil || disableBlob { configuration.services.blobDirectory = settings.blobDirectory }
-      if settings.setuDirectory != nil || disableSetu { configuration.services.setuDirectory = settings.setuDirectory }
+    var edits = settings.edits
+    if disableBlob { edits.append { $0.services.blobDirectory = nil } }
+    if disableSetu { edits.append { $0.services.setuDirectory = nil } }
+    if clearSeeds { edits.append { $0.seeds = [] } }
+    guard !edits.isEmpty else { throw ValidationError("Specify a setting to change") }
+    let path = try await NodePaths.current.configuration(override: config)
+    _ = try await NodeConfiguration.update(path: path) { [edits] configuration in
+      for edit in edits { edit(&configuration) }
     }
     print("Saved \(path). Restart the daemon to apply all settings.")
   }
@@ -151,7 +154,7 @@ struct Daemon: AsyncParsableCommand {
   @Option(help: "Configuration file.") var config: String?
 
   func run() async throws {
-    let config = try await NodePaths.configuration(override: config)
+    let config = try await NodePaths.current.configuration(override: config)
     let source = try await NodeConfigurationFile(loading: config)
     let signals = await UnixSignalsSequence(trapping: [.sigint, .sigterm])
     do {
@@ -180,7 +183,7 @@ struct Status: AsyncParsableCommand {
   func run() async throws {
     guard
       case .status(let status) = try await NodeControl.request(
-        .status, socket: NodePaths.socket(override: options.socket), timeout: .seconds(65))
+        .status, socket: options.controlSocket(), timeout: .seconds(65))
     else {
       throw IndraError("Unexpected daemon response")
     }
@@ -196,7 +199,7 @@ struct Nodes: AsyncParsableCommand {
   func run() async throws {
     guard
       case .status(let status) = try await NodeControl.request(
-        .status, socket: NodePaths.socket(override: options.socket), timeout: .seconds(65))
+        .status, socket: options.controlSocket(), timeout: .seconds(65))
     else {
       throw IndraError("Unexpected daemon response")
     }
@@ -221,7 +224,7 @@ struct Monitor: AsyncParsableCommand {
   @OptionGroup var options: LocalOptions
 
   func run() async throws {
-    let socket = try await NodePaths.socket(override: options.socket)
+    let socket = try await options.controlSocket()
     if options.json {
       guard
         case .monitor(let snapshot) = try await NodeControl.request(
@@ -243,7 +246,7 @@ struct Services: AsyncParsableCommand {
   func run() async throws {
     guard
       case .services(let services) = try await NodeControl.request(
-        .services, socket: NodePaths.socket(override: options.socket), timeout: .seconds(65))
+        .services, socket: options.controlSocket(), timeout: .seconds(65))
     else {
       throw IndraError("Unexpected daemon response")
     }
@@ -269,7 +272,7 @@ struct Health: AsyncParsableCommand {
 
   func run() async throws {
     let reports = try await NodeControl.query(
-      HealthService.key.name, returning: HealthMetrics.self, socket: NodePaths.socket(override: options.socket),
+      HealthService.key.name, returning: HealthMetrics.self, socket: options.controlSocket(),
       timeout: .seconds(65))
     if options.json {
       try printJSON(reports)
@@ -304,19 +307,19 @@ struct Ping: AsyncParsableCommand {
   func run() async throws {
     try printPong(
       try await NodeControl.request(
-        .ping(target), socket: NodePaths.socket(override: options.socket), timeout: .seconds(65)), json: options.json)
+        .ping(target), socket: options.controlSocket(), timeout: .seconds(65)), json: options.json)
   }
 }
 
 struct Join: AsyncParsableCommand {
   static let configuration = CommandConfiguration(abstract: "Save a seed in the config and register with it.")
   @OptionGroup var options: LocalOptions
-  @Argument var address: String
+  @Argument(transform: PeerAddress.init(_:)) var address: PeerAddress
 
   func run() async throws {
     try printPong(
       try await NodeControl.request(
-        .join(PeerAddress(address)), socket: NodePaths.socket(override: options.socket), timeout: .seconds(65)),
+        .join(address), socket: options.controlSocket(), timeout: .seconds(65)),
       json: options.json)
   }
 }
@@ -328,7 +331,7 @@ struct Reload: AsyncParsableCommand {
   func run() async throws {
     guard
       case .status(let status) = try await NodeControl.request(
-        .reload, socket: NodePaths.socket(override: options.socket), timeout: .seconds(65))
+        .reload, socket: options.controlSocket(), timeout: .seconds(65))
     else {
       throw IndraError("Unexpected daemon response")
     }
