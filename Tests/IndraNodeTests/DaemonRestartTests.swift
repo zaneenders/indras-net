@@ -37,6 +37,10 @@ final class DaemonRestartTests {
       #expect(fields["version"] as? Int == 0)
       #expect(services["blobDirectory"] is NSNull)
       #expect(services["setuDirectory"] is NSNull)
+      let raft = try #require(services["raft"] as? [String: Any])
+      #expect(raft["mode"] as? String == "client")
+      #expect(raft["bootstrapNode"] as? String == bootstrap.uuidString)
+      #expect(services["replicaHosting"] == nil)
       let defaults = try await NodeConfiguration.load(path: client.string)
       #expect(
         defaults

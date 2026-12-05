@@ -34,7 +34,7 @@ swift run -c release BTreeBenchmarks profile lookup --output .build/btree-lookup
 swift run -c release swipr-sample-conv --format perf-script --demangle true --output .build/btree-lookup.perf .build/btree-lookup.swipr
 # Create the bootstrap replica's private directory.
 mkdir -m 700 /absolute/raft
-# Create a bootstrap config. Add --node-id NODE_UUID to reuse a known node identity.
+# Create services.raft with mode bootstrap and directory; add --node-id NODE_UUID to reuse an identity.
 swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup bootstrap --name alpha --listen-host 0.0.0.0 --advertised-host 192.168.1.10
 # Run the foreground daemon.
 swift run indra daemon
@@ -44,7 +44,7 @@ swift run indra daemon
 launchctl print system/com.indras-net.indra
 # Read the store ID and original bootstrap node UUID on a replica.
 swift run indra store status
-# Prepare the joining replica on another machine.
+# Create services.raft with mode join, directory, and bootstrapNode on another machine.
 mkdir -m 700 /absolute/raft
 swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup join --bootstrap-node BOOTSTRAP_UUID --name beta --listen-host 0.0.0.0 --advertised-host 192.168.1.11 --seed 192.168.1.10:7331
 # Run that machine's daemon in another terminal or under launchd/systemd.
@@ -59,7 +59,7 @@ swift run indra --version
 swift run indra services
 # Check daemon uptime and config filesystem free space. Add --json for raw values.
 swift run indra health
-# Configure a client with the replica's store_id and bootstrap_node values.
+# Create services.raft with mode client and bootstrapNode using the replica's store identity.
 swift run indra init --store-id STORE_UUID --bootstrap-node BOOTSTRAP_UUID --name client --seed 192.168.1.10:7331
 # Commit a value through Raft and reuse the request ID if you retry.
 swift run indra store put example value --request-id 2D1B90D8-AD1A-4CE3-BD3D-76A8A616EFF3

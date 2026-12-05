@@ -120,10 +120,10 @@ struct ConfigurationTests {
       return changed
     }
     let cases: [(ReplicaHosting, [String])] = [
-      (.client(bootstrapNode: UUID()), ["services", "replicaHosting", "client"]),
+      (.client(bootstrapNode: UUID()), ["services", "raft"]),
       (
         .replica(directory: "/data", startup: .join(bootstrapNode: UUID())),
-        ["services", "replicaHosting", "replica", "startup", "join"]
+        ["services", "raft"]
       )
     ]
     for (role, path) in cases {
@@ -179,7 +179,7 @@ struct ConfigurationTests {
     #expect(throws: IndraError.self) { try node.validate() }
   }
 
-  @Test(arguments: [#"{"client":{}}"#, #"{"client":{"bootstrapNode":"invalid"}}"#])
+  @Test(arguments: [#"{"mode":"client"}"#, #"{"mode":"client","bootstrapNode":"invalid"}"#])
   func clientHostingRequiresABootstrapUUID(json: String) {
     #expect(throws: DecodingError.self) {
       try JSONDecoder().decode(ReplicaHosting.self, from: Data(json.utf8))
@@ -188,24 +188,37 @@ struct ConfigurationTests {
 
   @Test(arguments: [
     "{}", #"{"client":{},"replica":{}}"#,
-    #"{"replica":{"directory":"/data"}}"#, #"{"replica":{"startup":"bootstrap"}}"#
+    #"{"mode":"bootstrap"}"#, #"{"mode":"join","directory":"/data"}"#,
+    #"{"mode":"unknown"}"#, #"{"mode":null}"#,
+    #"{"mode":"bootstrap","directory":"/data","bootstrapNode":null}"#,
+    #"{"mode":"client","directory":null}"#,
+    #"{"mode":"join","directory":"/data","bootstrapNode":"invalid"}"#,
+    #"{"mode":"bootstrap","directory":"/data","startup":"bootstrap"}"#
   ])
   func hostingRequiresOneRoleAndAllItsSettings(json: String) {
     #expect(throws: DecodingError.self) { try JSONDecoder().decode(ReplicaHosting.self, from: Data(json.utf8)) }
   }
 
-  @Test(arguments: [#""join""#, "{}", #"{"join":{}}"#, #"{"join":{"bootstrapNode":"invalid"}}"#])
-  func joinStartupRequiresABootstrapUUID(json: String) {
-    #expect(throws: DecodingError.self) {
-      try JSONDecoder().decode(ReplicaStartup.self, from: Data(json.utf8))
+  @Test func raftModesUseFlatSettingsAndRoundTrip() throws {
+    let bootstrap = UUID()
+    let cases: [(ReplicaHosting, String, Set<String>)] = [
+      (.client(bootstrapNode: bootstrap), "client", ["mode", "bootstrapNode"]),
+      (.replica(directory: "/data", startup: .bootstrap), "bootstrap", ["mode", "directory"]),
+      (.replica(directory: "/data", startup: .join(bootstrapNode: bootstrap)), "join",
+       ["mode", "directory", "bootstrapNode"])
+    ]
+    for (hosting, mode, keys) in cases {
+      var node = makeConfiguration(name: "flat", seeds: [])
+      node.services.replicaHosting = hosting
+      let encoded = try JSONEncoder().encode(node)
+      let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+      let services = try #require(fields["services"] as? [String: Any])
+      #expect(services["replicaHosting"] == nil)
+      let raft = try #require(services["raft"] as? [String: Any])
+      #expect(Set(raft.keys) == keys)
+      #expect(raft["mode"] as? String == mode)
+      #expect(try JSONDecoder().decode(NodeConfiguration.self, from: encoded) == node)
     }
-  }
-
-  @Test func replicaStartupRoundTripsTheOriginalBootstrap() throws {
-    let startup = ReplicaStartup.join(bootstrapNode: UUID())
-    let encoded = try JSONEncoder().encode(startup)
-    #expect(try JSONDecoder().decode(ReplicaStartup.self, from: encoded) == startup)
-    #expect(try JSONDecoder().decode(ReplicaStartup.self, from: Data(#""bootstrap""#.utf8)) == .bootstrap)
   }
 
   @Test func stagingUsesTheFilesystemResolvedConfigurationParent() async throws {

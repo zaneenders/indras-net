@@ -49,60 +49,55 @@ public enum ReplicaHosting: Codable, Sendable, Equatable {
   case client(bootstrapNode: UUID)
   case replica(directory: String, startup: ReplicaStartup)
 
+  private enum CodingKeys: CodingKey { case mode, directory, bootstrapNode }
+  private enum Mode: String, Codable { case client, bootstrap, join }
+
   public init(from decoder: any Decoder) throws {
-    let roles = try decoder.configurationContainer(keyedBy: CodingKeys.self)
-    guard roles.allKeys.count == 1, let role = roles.allKeys.first else {
-      throw DecodingError.dataCorrupted(
-        .init(codingPath: decoder.codingPath, debugDescription: "Specify exactly one of client or replica"))
-    }
-    let payload = try roles.superDecoder(forKey: role)
-    switch role {
+    let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
+    let mode = try fields.decode(Mode.self, forKey: .mode)
+    switch mode {
     case .client:
-      let client = try payload.configurationContainer(keyedBy: ClientCodingKeys.self)
-      self = .client(bootstrapNode: try client.decode(UUID.self, forKey: .bootstrapNode))
-    case .replica:
-      let replica = try payload.configurationContainer(keyedBy: ReplicaCodingKeys.self)
+      try Self.reject(.directory, in: fields, mode: mode)
+      self = .client(bootstrapNode: try fields.decode(UUID.self, forKey: .bootstrapNode))
+    case .bootstrap:
+      try Self.reject(.bootstrapNode, in: fields, mode: mode)
+      self = .replica(directory: try fields.decode(String.self, forKey: .directory), startup: .bootstrap)
+    case .join:
       self = .replica(
-        directory: try replica.decode(String.self, forKey: .directory),
-        startup: try replica.decode(ReplicaStartup.self, forKey: .startup))
+        directory: try fields.decode(String.self, forKey: .directory),
+        startup: .join(bootstrapNode: try fields.decode(UUID.self, forKey: .bootstrapNode)))
     }
   }
-}
 
-public enum ReplicaStartup: Codable, Sendable, Equatable {
-  case bootstrap
-  case join(bootstrapNode: UUID)
-
-  private enum ModeKey: CodingKey { case join }
-  private enum JoinKey: CodingKey { case bootstrapNode }
-
-  public init(from decoder: any Decoder) throws {
-    let value = try decoder.singleValueContainer()
-    if let mode = try? value.decode(String.self) {
-      guard mode == "bootstrap" else {
-        throw DecodingError.dataCorruptedError(
-          in: value, debugDescription: "Joining replicas require a bootstrapNode UUID")
-      }
-      self = .bootstrap
-    } else {
-      let mode = try decoder.configurationContainer(keyedBy: ModeKey.self)
-      let payload = try mode.superDecoder(forKey: .join)
-      let join = try payload.configurationContainer(keyedBy: JoinKey.self)
-      self = .join(bootstrapNode: try join.decode(UUID.self, forKey: .bootstrapNode))
+  private static func reject(_ key: CodingKeys, in fields: KeyedDecodingContainer<CodingKeys>, mode: Mode) throws {
+    guard !fields.contains(key) else {
+      throw DecodingError.dataCorruptedError(
+        forKey: key, in: fields, debugDescription: "\(key.stringValue) is not valid for Raft mode \(mode.rawValue)")
     }
   }
 
   public func encode(to encoder: any Encoder) throws {
+    var fields = encoder.container(keyedBy: CodingKeys.self)
     switch self {
-    case .bootstrap:
-      var value = encoder.singleValueContainer()
-      try value.encode("bootstrap")
-    case .join(let bootstrapNode):
-      var mode = encoder.container(keyedBy: ModeKey.self)
-      var join = mode.nestedContainer(keyedBy: JoinKey.self, forKey: .join)
-      try join.encode(bootstrapNode, forKey: .bootstrapNode)
+    case .client(let bootstrapNode):
+      try fields.encode(Mode.client, forKey: .mode)
+      try fields.encode(bootstrapNode, forKey: .bootstrapNode)
+    case .replica(let directory, let startup):
+      try fields.encode(directory, forKey: .directory)
+      switch startup {
+      case .bootstrap:
+        try fields.encode(Mode.bootstrap, forKey: .mode)
+      case .join(let bootstrapNode):
+        try fields.encode(Mode.join, forKey: .mode)
+        try fields.encode(bootstrapNode, forKey: .bootstrapNode)
+      }
     }
   }
+}
+
+public enum ReplicaStartup: Sendable, Equatable {
+  case bootstrap
+  case join(bootstrapNode: UUID)
 }
 
 public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
@@ -116,7 +111,7 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
     self.setuDirectory = setuDirectory
   }
 
-  private enum CodingKeys: CodingKey { case replicaHosting, blobDirectory, setuDirectory }
+  private enum CodingKeys: String, CodingKey { case replicaHosting = "raft", blobDirectory, setuDirectory }
 
   public init(from decoder: any Decoder) throws {
     let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
