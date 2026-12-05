@@ -265,6 +265,11 @@ struct RaftSnapshotTests {
       await #expect(throws: RaftServiceError.invalidState) {
         try await storage.withSnapshotHandle(image) { file in try await RaftSnapshotFile.read(image, from: file) }
       }
+      let report = try await UpgradePreflight.check(
+        current: .current, target: .current,
+        snapshots: [directory.appending(RaftSnapshotFile.namePrefix + image.id.uuidString).string])
+      #expect(report.snapshots.first?.formatVersion == 2)
+      #expect(!report.compatible)
     }
   }
 }

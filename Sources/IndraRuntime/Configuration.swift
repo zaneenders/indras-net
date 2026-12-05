@@ -111,7 +111,10 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
     self.setuDirectory = setuDirectory
   }
 
-  private enum CodingKeys: String, CodingKey { case replicaHosting = "raft", blobDirectory, setuDirectory }
+  private enum CodingKeys: String, CodingKey {
+    case replicaHosting = "raft"
+    case blobDirectory, setuDirectory
+  }
 
   public init(from decoder: any Decoder) throws {
     let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
@@ -141,6 +144,7 @@ public struct NodeServicesConfiguration: Codable, Sendable, Equatable {
 }
 
 public struct NodeConfiguration: Codable, Sendable, Equatable {
+  public static let schemaRevision = 1
   public let version: Int
   public var id: UUID
   public var name: String
@@ -161,7 +165,7 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
     listenHost: String, advertisedHost: String,
     port: Int, seeds: [PeerAddress], probeIntervalMilliseconds: Int, requestTimeoutMilliseconds: Int
   ) {
-    self.version = BuildIdentity.releaseMajorVersion
+    self.version = Self.schemaRevision
     self.id = id
     self.name = name
     self.cluster = cluster
@@ -177,13 +181,28 @@ public struct NodeConfiguration: Codable, Sendable, Equatable {
   }
 
   public init(from decoder: any Decoder) throws {
-    let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
-    version = try fields.decode(Int.self, forKey: .version)
-    guard version == BuildIdentity.releaseMajorVersion else {
+    // Check the schema before interpreting any settings, including unknown keys.
+    let header = try decoder.container(keyedBy: CodingKeys.self)
+    do {
+      version = try header.decode(Int.self, forKey: .version)
+    } catch DecodingError.keyNotFound(let key, let context) {
+      throw DecodingError.keyNotFound(
+        key,
+        .init(
+          codingPath: context.codingPath,
+          debugDescription: "Missing configuration version; expected schema revision \(Self.schemaRevision)"))
+    } catch {
       throw DecodingError.dataCorruptedError(
-        forKey: .version, in: fields,
-        debugDescription: "Unsupported configuration version \(version), expected \(BuildIdentity.releaseMajorVersion)")
+        forKey: .version, in: header,
+        debugDescription: "Invalid configuration version; expected schema revision \(Self.schemaRevision)")
     }
+    guard version == Self.schemaRevision else {
+      throw DecodingError.dataCorruptedError(
+        forKey: .version, in: header,
+        debugDescription:
+          "Unsupported configuration version \(version); expected schema revision \(Self.schemaRevision)")
+    }
+    let fields = try decoder.configurationContainer(keyedBy: CodingKeys.self)
     id = try fields.decode(UUID.self, forKey: .id)
     name = try fields.decode(String.self, forKey: .name)
     cluster = try fields.decode(String.self, forKey: .cluster)

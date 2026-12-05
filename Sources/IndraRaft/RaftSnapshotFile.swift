@@ -7,7 +7,7 @@ import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
   // The header is followed by retired voters, values, receipts, blob records, job rows, and the footer.
-  private static let formatVersion = 6
+  static let formatVersion = 6
   private static let bufferBytes = 64 * 1024
   // Values come from a bounded Raft command. Allow space for the snapshot envelope.
   private static let maximumRecordBytes = ReplicationLimits.maximumPayloadBytes + 4096
@@ -59,6 +59,20 @@ struct RaftSnapshotFile: Sendable {
   let catalogGeneration: LogIndex
 
   private var entriesEnd: Int64 { image.length - Self.footerBytes }
+
+  static func inspectFormat(at path: FilePath) async throws -> Int {
+    struct Version: Decodable { let version: Int }
+    return try await FileSystem.shared.withFileHandle(
+      forReadingAt: path, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { file in
+      let info = try await file.info()
+      guard info.type == .regular else { throw RaftServiceError.invalidState }
+      var reader = Reader(file: file, offset: 0, end: info.size)
+      let header = try await reader.read(Version.self)
+      guard header.version > 0 else { throw RaftServiceError.invalidState }
+      return header.version
+    }
+  }
 
   static func read(_ image: Image, from file: ReadFileHandle) async throws -> Self {
     let info = try await file.info()

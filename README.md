@@ -57,6 +57,16 @@ swift run indra monitor
 swift run indra monitor --json
 # Show this CLI build’s commit and dirty status.
 swift run indra --version
+# Capture the current formats, including the last clean build before upgrade describe.
+if [ "$(/path/to/current/indra --version)" = "a1fb684dea42 clean" ]; then
+  printf '%s\n' '{"build":{"commit":"a1fb684dea426cd2f27e50ddfa0dddfc2a07f02b","isDirty":false},"configSchemaRevision":0,"snapshotReadVersions":[6],"snapshotWriteVersion":6}' > current-build.json
+else
+  /path/to/current/indra upgrade describe --json > current-build.json
+fi
+# Capture the target binary's formats.
+/path/to/target/indra upgrade describe --json > target-build.json
+# Compare formats before restart; repeat --snapshot for existing files (headers only, no integrity check).
+swift run indra upgrade preflight --current current-build.json --target target-build.json --snapshot /absolute/raft/raft-snapshot-UUID --json
 # List available services and their hosting nodes; add --json for actor addresses.
 swift run indra services
 # Check daemon uptime and config filesystem free space. Add --json for raw values.

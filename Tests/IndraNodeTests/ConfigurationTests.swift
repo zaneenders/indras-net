@@ -63,7 +63,7 @@ struct ConfigurationTests {
     let node = makeConfiguration(name: "configured", seeds: [])
     let encoded = try JSONEncoder().encode(node)
     let fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    #expect(fields["version"] as? Int == 0)
+    #expect(fields["version"] as? Int == NodeConfiguration.schemaRevision)
     let services = try #require(fields["services"] as? [String: Any])
     #expect(services["blobDirectory"] is NSNull)
     #expect(services["setuDirectory"] is NSNull)
@@ -99,11 +99,29 @@ struct ConfigurationTests {
   @Test func configurationRejectsUnsupportedAndMalformedVersions() throws {
     let encoded = try JSONEncoder().encode(makeConfiguration(name: "configured", seeds: []))
     var fields = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-    let invalid: [Any] = [1, -1, "0", false, 0.5, NSNull()]
+    let invalid: [Any] = [0, NodeConfiguration.schemaRevision + 1, -1, "1", false, 0.5, NSNull()]
     for value in invalid {
       fields["version"] = value
       let json = try JSONSerialization.data(withJSONObject: fields)
       #expect(throws: DecodingError.self) { try JSONDecoder().decode(NodeConfiguration.self, from: json) }
+    }
+  }
+
+  @Test func schemaDiagnosticsPrecedeUnknownAndMissingSettings() throws {
+    for json in [
+      #"{"version":0,"oldSetting":true}"#, #"{"version":2,"futureSetting":true}"#,
+      #"{"version":"1","name":null}"#, #"{"version":null}"#, "{}"
+    ] {
+      do {
+        _ = try JSONDecoder().decode(NodeConfiguration.self, from: Data(json.utf8))
+        Issue.record("Accepted an invalid schema")
+      } catch DecodingError.dataCorrupted(let context) {
+        #expect(context.codingPath.map(\.stringValue) == ["version"])
+        #expect(context.debugDescription.contains("expected schema revision \(NodeConfiguration.schemaRevision)"))
+      } catch DecodingError.keyNotFound(let key, let context) {
+        #expect(key.stringValue == "version")
+        #expect(context.debugDescription.contains("expected schema revision \(NodeConfiguration.schemaRevision)"))
+      }
     }
   }
 
@@ -204,8 +222,10 @@ struct ConfigurationTests {
     let cases: [(ReplicaHosting, String, Set<String>)] = [
       (.client(bootstrapNode: bootstrap), "client", ["mode", "bootstrapNode"]),
       (.replica(directory: "/data", startup: .bootstrap), "bootstrap", ["mode", "directory"]),
-      (.replica(directory: "/data", startup: .join(bootstrapNode: bootstrap)), "join",
-       ["mode", "directory", "bootstrapNode"])
+      (
+        .replica(directory: "/data", startup: .join(bootstrapNode: bootstrap)), "join",
+        ["mode", "directory", "bootstrapNode"]
+      )
     ]
     for (hosting, mode, keys) in cases {
       var node = makeConfiguration(name: "flat", seeds: [])

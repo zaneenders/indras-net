@@ -16,7 +16,7 @@ struct Indra: AsyncParsableCommand {
     subcommands: [
       Initialize.self, Configure.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self, Health.self,
       Ping.self,
-      Join.self, Reload.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
+      Join.self, Reload.self, Upgrade.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
     ])
 }
 
@@ -333,7 +333,7 @@ struct Reload: AsyncParsableCommand {
   }
 }
 
-private func printJSON<Value: Encodable>(_ value: Value) throws {
+func printJSON<Value: Encodable>(_ value: Value) throws {
   let encoder = JSONEncoder()
   encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
   print(String(decoding: try encoder.encode(value), as: UTF8.self))
