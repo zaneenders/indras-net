@@ -29,6 +29,9 @@ struct MonitorView: Block {
       Column(gap: 0, alignment: .topLeading) {
         header
         tabs
+        if model.tab == .swim {
+          MonitorLine(text: model.status != nil ? buildCounts : "", style: MonitorPalette.normal)
+        }
         if let raftOverlay {
           switch raftOverlay {
           case .inspection(let inspection):
@@ -44,7 +47,9 @@ struct MonitorView: Block {
           MonitorLine(text: raftControls, style: MonitorPalette.muted)
         } else if model.showDetails {
           details.frame(width: .fill, height: .fill, alignment: .topLeading)
-          MonitorLine(text: "N/P node  ←→ services  Esc back  Q quit", style: MonitorPalette.muted)
+          MonitorLine(
+            text: "\(swimLocalAction)\(retainedLogAction)N/P node  ←→ services  Esc back  Q quit",
+            style: MonitorPalette.muted)
         } else {
           summary.frame(width: .fill, height: .fixed(4), alignment: .topLeading)
           memberPanels.frame(width: .fill, height: .fill, alignment: .topLeading)
@@ -53,7 +58,7 @@ struct MonitorView: Block {
             lines(activityLines)
           }.frame(width: .fill, height: .fixed(activityHeight), alignment: .topLeading)
           MonitorLine(
-            text: "N/P node  \(size.columns >= 110 ? "←→ services  " : "")p ping  ↵ info  Q quit",
+            text: "\(swimLocalAction)N/P node  \(size.columns >= 110 ? "←→ services  " : "")p ping  ↵ info  Q quit",
             style: MonitorPalette.muted)
         }
       }.padding(horizontal: 2, vertical: 0)
@@ -61,6 +66,13 @@ struct MonitorView: Block {
   }
 
   private var blankLine: some Block { MonitorLine(text: "", style: MonitorPalette.normal) }
+
+  private var swimLocalAction: String { model.membershipEditor == nil ? "" : "M local worker setup  " }
+
+  private var retainedLogAction: String {
+    guard let node = model.serviceNode, model.nonmemberGroup(for: node) != nil else { return "" }
+    return "l retained log  "
+  }
 
   private var tabs: some Block {
     Row(gap: 1, alignment: .topLeading) {
@@ -93,6 +105,7 @@ struct MonitorView: Block {
     let hasGroups = (model.raftGroups?.count ?? 0) > 1
     let hasMembership = model.membershipEditor != nil
     let write = model.canWriteRaftGroup ? "W write  " : ""
+    if model.selectedRaftReplica == nil { return "\(hasGroups ? "←→ group  " : "")\(write)Q quit" }
     if size.columns < 86 {
       let group = hasGroups ? "←→ " : ""
       let membership = hasMembership ? "M members  " : ""
@@ -121,7 +134,7 @@ struct MonitorView: Block {
       }.frame(width: .fill, height: .fixed(1), alignment: .topLeading)
       if let status = model.status {
         let role = model.tab == .raft && model.isRaftClient ? " / Raft client" : ""
-        let worker = model.isWorker(status.node) ? " / Job worker" : ""
+        let worker = model.tab == .swim && model.isWorker(status.node) ? " / Job worker" : ""
         MonitorLine(
           text:
             "\(status.cluster) / \(status.node.name) / \(address(status.node))\(role)\(worker)",
@@ -129,9 +142,7 @@ struct MonitorView: Block {
         MonitorLine(
           text: "Daemon \(status.node.build?.summary ?? "unknown build")   Client \(BuildIdentity.current.summary)",
           style: MonitorPalette.muted)
-        MonitorLine(text: buildCounts, style: MonitorPalette.normal)
       } else {
-        blankLine
         blankLine
         blankLine
       }
@@ -249,7 +260,7 @@ struct MonitorView: Block {
     if model.isWorker(node) { summary.append("Jobs: worker") }
     if case .responded(let status) = model.selectedRaftReport {
       let group = model.raftGroups?.first { $0.id == status.store }
-      if group?.replicas.contains(where: { $0.id == status.node && $0.isNonmember }) == true {
+      if group?.isNonmember(status.node) == true {
         summary.append("Raft nonmember / last applied \(status.appliedIndex)")
       } else {
         summary.append("Raft: \(status.role) / term \(status.term) / voters \(status.voters)")
@@ -318,8 +329,10 @@ struct MonitorView: Block {
       raftSummary(group)
         .frame(width: .fill, height: .fixed(group.configuration?.previousVoters == nil ? 5 : 6), alignment: .topLeading)
       raftReplicas(group).frame(width: .fill, height: .fill, alignment: .topLeading)
-      raftDetail(group.replicas[model.selectedRaftReplicaIndex], in: group)
-        .frame(width: .fill, height: .fixed(6), alignment: .topLeading)
+      if let replica = model.selectedRaftReplica {
+        raftDetail(replica, in: group)
+          .frame(width: .fill, height: .fixed(6), alignment: .topLeading)
+      }
     } else {
       MonitorPanel(title: "RAFT") {
         lines([
@@ -367,7 +380,7 @@ struct MonitorView: Block {
     } else {
       summary.append(
         MonitorLine(
-          text: "\(group.voters) voters / \(group.learners) learners / \(response.count) reporting",
+          text: "\(group.voters) voters / \(group.learners) learners / membership unavailable",
           style: MonitorPalette.normal))
     }
     return MonitorPanel(title: "RAFT / \(group.name)") { lines(summary) }
@@ -376,11 +389,11 @@ struct MonitorView: Block {
   private func raftReplicas(_ group: MonitorRaftGroup) -> some Block {
     let wide = size.columns >= 100
     let selected = model.selectedRaftReplicaIndex
-    let capacity = max(1, size.rows - (group.configuration?.previousVoters == nil ? 20 : 21))
+    let capacity = max(1, size.rows - (group.configuration?.previousVoters == nil ? 19 : 20))
     let first = max(0, selected - capacity + 1)
     let rows = group.replicas.indices.dropFirst(first).prefix(capacity).map { index in
       let peer = group.replicas[index]
-      let status = peer.isNonmember ? nil : peer.status
+      let status = peer.status
       let style =
         index == selected
         ? MonitorPalette.selected
@@ -404,31 +417,23 @@ struct MonitorView: Block {
   }
 
   private func raftDetail(_ replica: MonitorRaftGroup.Replica, in group: MonitorRaftGroup) -> some Block {
-    let role = replica.membership == nil ? replica.role : replica.status?.role ?? replica.role
+    let role = replica.status?.role ?? replica.role
     var content = [
       MonitorLine(
-        text: [replica.membership?.rawValue, role].compactMap { $0 }.joined(separator: " / "),
+        text: "\(replica.membership.rawValue) / \(role)",
         style: replica.status == nil ? MonitorPalette.warning : MonitorPalette.normal)
     ]
-    if let status = replica.status {
-      if let lag = replica.lag(behind: group.commit) {
+    if let status = replica.status, let lag = replica.lag(behind: group.commit) {
+      content.append(
+        MonitorLine(
+          text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
+      content.append(
+        MonitorLine(
+          text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)",
+          style: MonitorPalette.normal))
+      if let bar = replica.progress(to: group.commit, width: size.columns >= 100 ? 24 : 10) {
         content.append(
-          MonitorLine(
-            text: "Commit \(status.commitIndex) / applied \(status.appliedIndex)", style: MonitorPalette.normal))
-        content.append(
-          MonitorLine(
-            text: "Snapshot \(status.snapshotIndex) / lag \(lag) / group commit \(group.commit)",
-            style: MonitorPalette.normal))
-        if let bar = replica.progress(to: group.commit, width: size.columns >= 100 ? 24 : 10) {
-          content.append(
-            MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
-        }
-      } else {
-        content += [
-          MonitorLine(
-            text: "Last applied \(status.appliedIndex) / commit \(status.commitIndex)", style: MonitorPalette.muted),
-          MonitorLine(text: "Last snapshot \(status.snapshotIndex)", style: MonitorPalette.muted)
-        ]
+          MonitorLine(text: "\(bar)  ░ snap  █ applied  ▒ to apply  · behind", style: MonitorPalette.accent))
       }
     }
     return MonitorPanel(title: replica.name) { lines(content) }

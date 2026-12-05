@@ -161,7 +161,18 @@ struct MonitorModel: Sendable {
 
   var selectedRaftReport: ServiceReport<RaftStatus>.Outcome? {
     guard let node = serviceNode else { return nil }
-    return raft?.first { $0.node.id == node.id && $0.node.endpoint == node.endpoint }?.outcome
+    return raftReport(for: node)
+  }
+
+  private func raftReport(for node: NodeIdentity) -> ServiceReport<RaftStatus>.Outcome? {
+    raft?.first { $0.node.id == node.id && $0.node.endpoint == node.endpoint }?.outcome
+  }
+
+  func nonmemberGroup(for node: NodeIdentity) -> MonitorRaftGroup? {
+    guard case .responded(let report) = raftReport(for: node),
+      let group = raftGroups?.first(where: { $0.id == report.store }), group.isNonmember(node.id.uuidString)
+    else { return nil }
+    return group
   }
 
   private var lastServiceIndex: Int { max(0, (selectedNodeServices?.count ?? 0) - 1) }
@@ -179,7 +190,8 @@ struct MonitorModel: Sendable {
   }
 
   var selectedRaftReplica: MonitorRaftGroup.Replica? {
-    raftGroup?.replicas[selectedRaftReplicaIndex]
+    guard let replicas = raftGroup?.replicas, !replicas.isEmpty else { return nil }
+    return replicas[selectedRaftReplicaIndex]
   }
 
   func raftPeerName(_ id: String) -> String {
@@ -188,6 +200,13 @@ struct MonitorModel: Sendable {
   }
 
   var membershipEditor: MonitorRaftMembership? {
+    if tab == .swim {
+      guard error == nil, let node = status?.node, isWorker(node), let group = nonmemberGroup(for: node),
+        group.id == configuredStore, group.configuration?.previousVoters == nil
+      else { return nil }
+      return MonitorRaftMembership(
+        group: group.id, node: node.id, name: node.name, canRemove: false, canConfigureWorker: true, votersAfter: nil)
+    }
     guard error == nil, canWriteRaftGroup, let group = raftGroup, let configuration = group.configuration,
       configuration.previousVoters == nil,
       let replica = selectedRaftReplica, let id = UUID(uuidString: replica.id)
@@ -309,7 +328,7 @@ struct MonitorModel: Sendable {
       }
       switch key {
       case .character("q"): return .quit
-      case .character("b") where modifiers.withoutLocks.isEmpty: model.nextBuild()
+      case .character("b") where model.tab == .swim && modifiers.withoutLocks.isEmpty: model.nextBuild()
       case .escape where model.tab == .raft: model.selectTab(.swim)
       case .escape:
         if model.showDetails { model.showDetails = false } else { return .quit }
@@ -320,15 +339,23 @@ struct MonitorModel: Sendable {
       case .left: model.moveService(-1)
       case .right: model.moveService(1)
       case .character("l"), .character("s"), .character("S"), .character("d"), .character("D"):
-        guard model.tab == .raft, let kind = MonitorRaftInspection.Kind(key: key) else { return .none }
-        openRaftInspection(kind)
+        guard let kind = MonitorRaftInspection.Kind(key: key) else { return .none }
+        if model.tab == .raft, let group = model.raftGroup, let replica = model.selectedRaftReplica {
+          openRaftInspection(kind, group: group.id, peer: replica.id, name: replica.name)
+        } else if model.tab == .swim, model.showDetails, let node = model.serviceNode,
+          let group = model.nonmemberGroup(for: node)
+        {
+          openRaftInspection(kind, group: group.id, peer: node.id.uuidString, name: node.name)
+        } else {
+          return .none
+        }
       case .character("w"), .character("W"):
         guard model.tab == .raft, model.canWriteRaftGroup, let group = model.raftGroup,
           let write = try? MonitorRaftWrite(group: group.id, name: group.name)
         else { return .none }
         raftOverlay = .write(write)
       case .character("m"), .character("M"):
-        guard model.tab == .raft, let membership = model.membershipEditor else { return .none }
+        guard let membership = model.membershipEditor else { return .none }
         raftOverlay = .membership(membership)
       case .enter:
         guard model.tab == .swim else { return .none }
@@ -372,10 +399,10 @@ struct MonitorModel: Sendable {
     model.selectTab(model.tab == .swim ? .raft : .swim)
   }
 
-  private func openRaftInspection(_ kind: MonitorRaftInspection.Kind) {
-    guard let group = model.raftGroup else { return }
-    let replica = group.replicas[model.selectedRaftReplicaIndex]
-    var inspection = MonitorRaftInspection(kind: kind, group: group.id, peer: replica.id, name: replica.name)
+  private func openRaftInspection(
+    _ kind: MonitorRaftInspection.Kind, group: RaftStoreIdentity, peer: String, name: String
+  ) {
+    var inspection = MonitorRaftInspection(kind: kind, group: group, peer: peer, name: name)
     inspect(&inspection)
     raftOverlay = .inspection(inspection)
   }

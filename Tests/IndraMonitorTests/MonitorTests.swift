@@ -84,6 +84,7 @@ import Testing
       roles: ["leader", "follower", "follower", "follower"],
       terms: [7, 7, 6, 7], applied: [20, 19, 20, 20])
     let groups = MonitorRaftGroup.collect(reports: reports, status: status)
+    #expect(groups.first?.replicas.first { $0.id == nodes[2].id.uuidString }?.membership == .previousVoter)
     let rollout = try #require(groups.first?.rollout)
     #expect(rollout.voters == 3)
     #expect(rollout.caughtUpVoters == 1)
@@ -384,7 +385,7 @@ import Testing
     #expect(dashboard.contains("Leader tower / term 7 / commit 200"))
     #expect(dashboard.contains("voters 2/3   learners 1/1"))
     #expect(dashboard.contains("Caught up voters 1/3"))
-    #expect(dashboard.contains("3 running / 1 suspect / 0 down"))
+    #expect(!dashboard.contains("3 running / 1 suspect / 0 down"))
     #expect(screen.model.rollout?.raft?.first?.caughtUpVoters == 1)
     screen.model.move(-2)
     let offlineView = try render(screen.model, size: size)
@@ -405,10 +406,11 @@ import Testing
     #expect(inspection.kind == .snapshot)
   }
 
-  @Test func removedReplicaReportsShowRetainedStateWithoutLiveProgress() throws {
+  @Test(arguments: [false, true])
+  func removedReplicaIsOnlyShownOnSwim(local: Bool) throws {
     let status = fixtureStatus(process: UUID())
-    let removed = status.node
-    let leader = status.members[0].node
+    let removed = local ? status.node : status.members[0].node
+    let leader = local ? status.members[0].node : status.node
     let store = removed.id.uuidString
     let previous = RaftConfigurationStatus(voters: [store, leader.id.uuidString], previousVoters: nil, readers: [])
     let current = RaftConfigurationStatus(voters: [leader.id.uuidString], previousVoters: nil, readers: [])
@@ -429,30 +431,54 @@ import Testing
             configuration: current)))
     ]
     let screen = MonitorScreen(socket: nil)
-    screen.model.apply(reading(status: status, uptime: 10, inbound: 0, outbound: 0, services: [], raft: reports))
+    let worker = DiscoveredService(
+      node: removed,
+      registration: ServiceRegistration(
+        key: "indra.jobs.worker", actorType: "Worker", address: ActorAddress(endpoint: removed.endpoint, id: UUID())))
+    screen.model.apply(reading(status: status, uptime: 10, inbound: 0, outbound: 0, services: [worker], raft: reports))
+    let size = TerminalSize(columns: 140, rows: 42)
+    var copyBuffer = CopyBuffer()
+    if local {
+      #expect(try render(screen.model, size: size).contains("M local worker setup"))
+      _ = screen.event(.key(.character("m"), modifiers: []), copyBuffer: &copyBuffer)
+      _ = screen.event(.key(.character("o"), modifiers: []), copyBuffer: &copyBuffer)
+      guard case .membership(let edit) = screen.raftOverlay, case .confirm(.workerOnly) = edit.phase else {
+        Issue.record("Expected local worker-only setup on SWIM")
+        return
+      }
+      #expect(edit.node == removed.id && !edit.canRemove)
+    } else {
+      _ = screen.event(.key(.enter, modifiers: []), copyBuffer: &copyBuffer)
+      let details = try render(screen.model, size: size)
+      #expect(details.contains("Raft nonmember / last applied 17"))
+      #expect(details.contains("l retained log"))
+      _ = screen.event(.key(.character("l"), modifiers: []), copyBuffer: &copyBuffer)
+      guard case .inspection(let inspection) = screen.raftOverlay else {
+        Issue.record("Expected the removed peer’s retained log on SWIM")
+        return
+      }
+      #expect(inspection.peer == store)
+    }
+    _ = screen.event(.key(.escape, modifiers: []), copyBuffer: &copyBuffer)
     screen.model.selectTab(.raft)
     screen.model.move(1)
 
-    let replica = try #require(screen.model.selectedRaftReplica)
-    #expect(replica.id == store)
-    #expect(replica.isNonmember)
-    #expect(replica.lag(behind: 18) == nil)
-    #expect(replica.progress(to: 18, width: 12) == nil)
-    let dashboard = try render(screen.model, size: TerminalSize(columns: 140, rows: 42))
-    #expect(dashboard.contains("Leader studio / term 13 / commit 18"))
+    #expect(screen.model.raftGroup?.replicas.map(\.id) == [leader.id.uuidString])
+    #expect(screen.model.selectedRaftReplica?.id == leader.id.uuidString)
+    let dashboard = try render(screen.model, size: size)
+    #expect(dashboard.contains("Leader \(leader.name) / term 13 / commit 18"))
     #expect(dashboard.contains("voters 1/1"))
-    #expect(dashboard.contains("Last applied 17 / commit 17"))
-    #expect(dashboard.contains("Last snapshot 0"))
-    #expect(!dashboard.contains("lag 1"))
+    #expect(!dashboard.contains("nonmember"))
+    #expect(!dashboard.contains("Last applied 17"))
+    if !local { #expect(!dashboard.contains(removed.name)) }
 
-    var copyBuffer = CopyBuffer()
     #expect(screen.event(.key(.character("l"), modifiers: []), copyBuffer: &copyBuffer) == .redraw)
     guard case .inspection(let inspection) = screen.raftOverlay else {
-      Issue.record("Expected the removed replica's retained log to stay inspectable")
+      Issue.record("Expected the selected member’s log")
       return
     }
     #expect(inspection.kind == .log)
-    #expect(inspection.peer == store)
+    #expect(inspection.peer == leader.id.uuidString)
   }
 
   @Test func raftGroupNavigationKeepsSwimSelectionAndShowsAnElection() throws {
@@ -486,6 +512,9 @@ import Testing
     _ = screen.event(.key(.character("L"), modifiers: [.shift]), copyBuffer: &copyBuffer)
     #expect(screen.model.raftGroups?.count == 2)
     #expect(screen.model.canWriteRaftGroup)
+    #expect(screen.model.selectedRaftReplica == nil)
+    #expect(try render(screen.model, size: size).contains("membership unavailable"))
+    #expect(screen.event(.key(.character("l"), modifiers: []), copyBuffer: &copyBuffer) == .none)
     #expect(try render(screen.model, size: size).contains("No leader observed / term 7"))
     _ = screen.event(.key(.right, modifiers: []), copyBuffer: &copyBuffer)
     #expect(try render(screen.model, size: size).contains("Leader pi / term 2"))
@@ -731,7 +760,8 @@ import Testing
     let id = peer.id.uuidString
     let leader = RaftStatus(
       node: id, term: 1, commitIndex: 2, appliedIndex: 2, voters: 1, readers: 0,
-      group: id, bootstrapNode: id, role: "leader", leader: id, snapshotIndex: 0, configuration: nil)
+      group: id, bootstrapNode: id, role: "leader", leader: id, snapshotIndex: 0,
+      configuration: .init(voters: [id], previousVoters: nil, readers: []))
     let screen = MonitorScreen(socket: nil)
     screen.model.apply(
       reading(

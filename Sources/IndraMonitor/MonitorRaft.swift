@@ -13,26 +13,22 @@ struct MonitorRaftGroup: Sendable {
     let id: String
     let name: String
     let status: RaftStatus?
-    let membership: Membership?
-    let hasKnownMembership: Bool
+    let membership: Membership
     let unavailable: String
-
-    var isNonmember: Bool { hasKnownMembership && membership == nil }
 
     var role: String {
       guard let status else { return unavailable }
-      if isNonmember { return "nonmember" }
       if membership == .learner, status.role == "follower" { return "learner" }
       return status.role
     }
 
     func lag(behind commit: UInt64) -> UInt64? {
-      guard !isNonmember, let status else { return nil }
+      guard let status else { return nil }
       return commit - min(commit, status.appliedIndex)
     }
 
     func progress(to commit: UInt64, width: Int) -> String? {
-      guard !isNonmember, let status, commit > 0 else { return nil }
+      guard let status, commit > 0 else { return nil }
       func position(_ index: UInt64) -> Int {
         Int(Double(min(index, commit)) / Double(commit) * Double(width))
       }
@@ -62,6 +58,10 @@ struct MonitorRaftGroup: Sendable {
   let replicas: [Replica]
 
   var responding: Set<String> { Set(replicas.compactMap { $0.status == nil ? nil : $0.id }) }
+
+  func isNonmember(_ id: String) -> Bool {
+    configuration != nil && !replicas.contains { $0.id == id }
+  }
 
   var rollout: RolloutHealth.RaftGroup {
     let voters = configuration.map { Set($0.voters).union($0.previousVoters ?? []) }
@@ -120,35 +120,33 @@ struct MonitorRaftGroup: Sendable {
     let byNode = Dictionary(reports.map { ($0.node, $0) }, uniquingKeysWith: { first, _ in first })
 
     self.id = id
-    let origin = nodes[id.bootstrapNode]?.name ?? String(id.bootstrapNode.prefix(8))
+    let originName = members.contains(id.bootstrapNode) ? nodes[id.bootstrapNode]?.name : nil
+    let origin = originName ?? String(id.bootstrapNode.prefix(8))
     self.name = id.storeID == id.bootstrapNode ? origin : "\(origin) / \(id.storeID.prefix(8))"
     self.term = newest?.term
     self.leader = leader.map { nodes[$0.node]?.name ?? String($0.node.prefix(8)) }
     self.leaderID = leader?.node
     self.leaderCommitIndex = leader?.commitIndex
     self.conflictingLeaders = claims.count > 1
-    self.commit = reports.map(\.commitIndex).max() ?? 0
+    self.commit = memberReports.map(\.commitIndex).max() ?? 0
     self.configuration = configuration
     self.voters = configuration?.voters.count ?? reference?.voters ?? 0
     self.learners = configuration?.readers.count ?? reference?.readers ?? 0
-    self.replicas = members.union(byNode.keys).map { peer in
-      let membership: Membership?
+    self.replicas = members.map { peer in
+      let membership: Membership
       if voters.contains(peer) {
         membership = .voter
       } else if previousVoters.contains(peer) {
         membership = .previousVoter
-      } else if readers.contains(peer) {
-        membership = .learner
       } else {
-        membership = nil
+        membership = .learner
       }
       return Replica(
         id: peer, name: nodes[peer]?.name ?? String(peer.prefix(8)), status: byNode[peer], membership: membership,
-        hasKnownMembership: configuration != nil, unavailable: Self.unavailable(outcomes[peer]))
+        unavailable: Self.unavailable(outcomes[peer]))
     }.sorted { left, right in
       let first = leader?.node
       if (left.id == first) != (right.id == first) { return left.id == first }
-      if left.isNonmember != right.isNonmember { return !left.isNonmember }
       return (left.name, left.id) < (right.name, right.id)
     }
   }
