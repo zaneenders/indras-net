@@ -83,6 +83,13 @@ struct MonitorModel: Sendable {
   private var raftReplicaID: String?
   private var lastSwimSelection: UUID?
   private(set) var raftGroups: [MonitorRaftGroup]?
+  private(set) var rollout: RolloutHealth?
+  private(set) var buildIndex = 0
+
+  mutating func nextBuild() {
+    guard let builds = rollout?.builds, !builds.isEmpty else { return }
+    buildIndex = (buildIndex + 1) % builds.count
+  }
   private var services: [DiscoveredService]?
   private var raft: [ServiceReport<RaftStatus>]?
   var manualPing: ManualPing?
@@ -96,6 +103,9 @@ struct MonitorModel: Sendable {
       self.services = services
       self.raft = raft
       raftGroups = raft.map { MonitorRaftGroup.collect(reports: $0, status: next.status) }
+      let health = RolloutHealth.collect(status: next.status, groups: raftGroups)
+      rollout = health
+      buildIndex = min(buildIndex, max(0, health.builds.count - 1))
       apply(next, receivedAt: receivedAt)
       selectedServiceIndex = previousProcess == selectedProcess ? min(selectedServiceIndex, lastServiceIndex) : 0
     }
@@ -299,6 +309,7 @@ struct MonitorModel: Sendable {
       }
       switch key {
       case .character("q"): return .quit
+      case .character("b") where modifiers.withoutLocks.isEmpty: model.nextBuild()
       case .escape where model.tab == .raft: model.selectTab(.swim)
       case .escape:
         if model.showDetails { model.showDetails = false } else { return .quit }

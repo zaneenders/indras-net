@@ -226,13 +226,7 @@ struct Monitor: AsyncParsableCommand {
   func run() async throws {
     let socket = try await options.controlSocket()
     if options.json {
-      guard
-        case .monitor(let snapshot) = try await NodeControl.request(
-          .monitor, socket: socket, timeout: .seconds(65))
-      else {
-        throw IndraError("Unexpected daemon response")
-      }
-      try printJSON(snapshot)
+      try await printJSON(MonitorReport.read(socket: socket))
     } else {
       try await runMonitor(socket: socket)
     }

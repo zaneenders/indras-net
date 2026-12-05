@@ -53,6 +53,8 @@ swift run indra daemon
 swift run indra nodes
 # Monitor membership, probes, and builds. Press S for the selected node’s services or use --json for one snapshot.
 swift run indra monitor
+# Read telemetry and rollout.builds/raft; caughtUpVoters uses the observed leader's commit, including joint voters.
+swift run indra monitor --json
 # Show this CLI build’s commit and dirty status.
 swift run indra --version
 # List available services and their hosting nodes; add --json for actor addresses.

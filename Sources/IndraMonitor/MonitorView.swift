@@ -27,7 +27,6 @@ struct MonitorView: Block {
       }.padding(horizontal: 1, vertical: 1)
     } else {
       Column(gap: 0, alignment: .topLeading) {
-        blankLine
         header
         tabs
         if let raftOverlay {
@@ -130,11 +129,33 @@ struct MonitorView: Block {
         MonitorLine(
           text: "Daemon \(status.node.build?.summary ?? "unknown build")   Client \(BuildIdentity.current.summary)",
           style: MonitorPalette.muted)
+        MonitorLine(text: buildCounts, style: MonitorPalette.normal)
       } else {
+        blankLine
         blankLine
         blankLine
       }
     }
+  }
+
+  private var buildCounts: String {
+    guard let builds = model.rollout?.builds, !builds.isEmpty else { return "Builds unavailable" }
+    if builds.count == 1 {
+      let count = builds[0]
+      return "\(count.build?.summary ?? "unknown"): \(count.runningNodes) running / \(count.suspectNodes) suspect / \(count.unavailableNodes) down"
+    }
+    var line = "Running: "
+    for (index, count) in builds.enumerated() {
+      let label = "\(count.build?.summary ?? "unknown") ×\(count.runningNodes)"
+      let entry = index == 0 ? label : " · " + label
+      if line.count + entry.count > size.columns - 4 {
+        let index = model.buildIndex
+        let selected = builds[index]
+        return "Build \(index + 1)/\(builds.count) (b next): \(selected.build?.summary ?? "unknown") ×\(selected.runningNodes) running"
+      }
+      line += entry
+    }
+    return line
   }
 
   private var summary: some Block {
@@ -295,7 +316,7 @@ struct MonitorView: Block {
   @BlockBuilder private var raftDashboard: some Block {
     if let group = model.raftGroup {
       raftSummary(group)
-        .frame(width: .fill, height: .fixed(group.configuration?.previousVoters == nil ? 4 : 5), alignment: .topLeading)
+        .frame(width: .fill, height: .fixed(group.configuration?.previousVoters == nil ? 5 : 6), alignment: .topLeading)
       raftReplicas(group).frame(width: .fill, height: .fill, alignment: .topLeading)
       raftDetail(group.replicas[model.selectedRaftReplicaIndex], in: group)
         .frame(width: .fill, height: .fixed(6), alignment: .topLeading)
@@ -322,6 +343,12 @@ struct MonitorView: Block {
         text: "\(leader) / term \(term) / commit \(group.commit)",
         style: group.leader == nil ? MonitorPalette.warning : MonitorPalette.good)
     ]
+    let rollout = group.rollout
+    summary.append(
+      MonitorLine(
+        text:
+          "Caught up voters \(rollout.caughtUpVoters.map(String.init) ?? "unknown")/\(rollout.voters.map(String.init) ?? "unknown")",
+        style: rollout.caughtUpVoters == nil ? MonitorPalette.warning : MonitorPalette.normal))
     if let configuration = group.configuration {
       let voterCount = configuration.voters.filter { response.contains($0) }.count
       let learnerCount = configuration.readers.filter { response.contains($0) }.count
@@ -349,7 +376,7 @@ struct MonitorView: Block {
   private func raftReplicas(_ group: MonitorRaftGroup) -> some Block {
     let wide = size.columns >= 100
     let selected = model.selectedRaftReplicaIndex
-    let capacity = max(1, size.rows - (group.configuration?.previousVoters == nil ? 19 : 20))
+    let capacity = max(1, size.rows - (group.configuration?.previousVoters == nil ? 20 : 21))
     let first = max(0, selected - capacity + 1)
     let rows = group.replicas.indices.dropFirst(first).prefix(capacity).map { index in
       let peer = group.replicas[index]

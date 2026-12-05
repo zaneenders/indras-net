@@ -52,6 +52,8 @@ struct MonitorRaftGroup: Sendable {
   let name: String
   let term: UInt64?
   let leader: String?
+  let leaderID: String?
+  let leaderCommitIndex: UInt64?
   let conflictingLeaders: Bool
   let commit: UInt64
   let configuration: RaftConfigurationStatus?
@@ -60,6 +62,23 @@ struct MonitorRaftGroup: Sendable {
   let replicas: [Replica]
 
   var responding: Set<String> { Set(replicas.compactMap { $0.status == nil ? nil : $0.id }) }
+
+  var rollout: RolloutHealth.RaftGroup {
+    let voters = configuration.map { Set($0.voters).union($0.previousVoters ?? []) }
+    let caughtUp: Int?
+    if let voters, let leaderID, let leaderCommitIndex {
+      caughtUp = replicas.count { replica in
+        guard voters.contains(replica.id), let status = replica.status else { return false }
+        return status.term == term && status.leader == leaderID
+          && status.commitIndex >= leaderCommitIndex && status.appliedIndex >= leaderCommitIndex
+      }
+    } else {
+      caughtUp = nil
+    }
+    return RolloutHealth.RaftGroup(
+      store: id, leaderID: leaderID, leaderName: leader, conflictingLeaders: conflictingLeaders,
+      leaderCommitIndex: leaderCommitIndex, voters: voters?.count, caughtUpVoters: caughtUp)
+  }
 
   static func collect(reports: [ServiceReport<RaftStatus>], status: NodeStatus) -> [Self] {
     let nodes = Dictionary(
@@ -105,6 +124,8 @@ struct MonitorRaftGroup: Sendable {
     self.name = id.storeID == id.bootstrapNode ? origin : "\(origin) / \(id.storeID.prefix(8))"
     self.term = newest?.term
     self.leader = leader.map { nodes[$0.node]?.name ?? String($0.node.prefix(8)) }
+    self.leaderID = leader?.node
+    self.leaderCommitIndex = leader?.commitIndex
     self.conflictingLeaders = claims.count > 1
     self.commit = reports.map(\.commitIndex).max() ?? 0
     self.configuration = configuration

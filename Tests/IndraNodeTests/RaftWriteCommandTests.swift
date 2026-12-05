@@ -49,6 +49,20 @@ struct RaftWriteCommandTests {
           #expect(String(decoding: receipt, as: UTF8.self) == expected)
           #expect(try await daemon.command(command, timeout: .seconds(3)) == receipt)
         }
+        let monitor = try await daemon.command(["monitor", "--json"], timeout: .seconds(5))
+        let fields = try #require(try JSONSerialization.jsonObject(with: monitor) as? [String: Any])
+        let telemetry = try JSONDecoder().decode(MonitorSnapshot.self, from: monitor)
+        #expect(telemetry.status.node.id == daemon.id)
+        let rollout = try #require(fields["rollout"] as? [String: Any])
+        let builds = try #require(rollout["builds"] as? [[String: Any]])
+        #expect(builds.count == 1)
+        #expect(builds.first?["runningNodes"] as? Int == 1)
+        let groups = try #require(rollout["raft"] as? [[String: Any]])
+        #expect(groups.count == 1)
+        #expect(groups.first?["leaderID"] as? String == daemon.id.uuidString)
+        #expect(groups.first?["leaderName"] as? String == "raft")
+        #expect(groups.first?["caughtUpVoters"] as? Int == 1)
+        #expect(groups.first?["voters"] as? Int == 1)
         let job = JobSubmission(
           id: UUID(), queue: "mail", name: "deliver", version: 2, input: Data("42".utf8), notBefore: 0,
           maximumAttempts: 3, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 100)

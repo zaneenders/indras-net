@@ -8,6 +8,108 @@ import Testing
 @testable import IndraRuntime
 
 @MainActor struct MonitorTests {
+  @Test func rolloutCountsBuildsWithoutCountingUnavailableOrDuplicateNodesAsRunning() throws {
+    let original = fixtureStatus(process: UUID())
+    let clean = BuildIdentity(commit: String(repeating: "a", count: 40), isDirty: false)
+    let other = BuildIdentity(commit: String(repeating: "b", count: 40), isDirty: nil)
+    let builds: [BuildIdentity?] = [clean, other, nil, nil]
+    let states: [Member.State] = [.alive, .suspect, .dead, .unreachable]
+    let members = zip(builds, states).enumerated().map { index, pair in
+      Member(
+        node: NodeIdentity(
+          id: UUID(), name: "peer-\(index)", endpoint: original.node.endpoint, build: pair.0), state: pair.1)
+    }
+    let status = NodeStatus(
+      node: original.node, cluster: "test", members: members + [Member(node: original.node, state: .alive)],
+      seeds: [], configurationError: nil, discoveryErrors: [:])
+    let health = RolloutHealth.collect(status: status, groups: nil)
+    #expect(health.builds.count == 4)
+    #expect(health.builds.reduce(0) { $0 + $1.runningNodes } == 2)
+    #expect(health.builds.first { $0.build == other }?.suspectNodes == 1)
+    #expect(health.builds.first { $0.build == nil }?.unavailableNodes == 2)
+    #expect(health.raft == nil)
+    let decoded = try JSONDecoder().decode(RolloutHealth.self, from: JSONEncoder().encode(health))
+    #expect(decoded.builds.map(\.runningNodes) == health.builds.map(\.runningNodes))
+    #expect(decoded.raft == nil)
+    #expect(RolloutHealth.collect(status: status, groups: []).raft?.isEmpty == true)
+  }
+
+  @Test func rolloutShowsBuildCountsAndPagesWhenTheyExceedTerminalWidth() throws {
+    let fixture = fixtureStatus(process: UUID())
+    let screen = MonitorScreen(socket: nil)
+    var copyBuffer = CopyBuffer()
+    let size = TerminalSize(columns: 80, rows: 24)
+    let members = zip(fixture.members, ["b", "c", "d"]).map { member, digit in
+      Member(node: NodeIdentity(
+        id: member.node.id, name: member.node.name, endpoint: member.node.endpoint,
+        build: BuildIdentity(commit: String(repeating: digit, count: 40), isDirty: false)), state: .alive)
+    }
+    func show(_ peers: [Member]) {
+      let status = NodeStatus(
+        node: fixture.node, cluster: fixture.cluster, members: peers, seeds: [], configurationError: nil,
+        discoveryErrors: [:])
+      screen.model.apply(reading(status: status, uptime: 1, inbound: 0, outbound: 0, services: [], raft: nil))
+    }
+    show([members[0]])
+    let compact = try render(screen.model, size: size)
+    #expect(compact.contains("Running: aaaaaaaaaaaa dirty ×1 · bbbbbbbbbbbb clean ×1"))
+    show(members)
+    for (index, member) in ([fixture.node] + members.map(\.node)).enumerated() {
+      let build = try #require(member.build)
+      #expect(try render(screen.model, size: size).contains("Build \(index + 1)/4 (b next): \(build.summary) ×1 running"))
+      _ = screen.event(.key(.character("b"), modifiers: []), copyBuffer: &copyBuffer)
+    }
+    #expect(screen.model.buildIndex == 0)
+  }
+
+  @Test func rolloutRequiresAnUnambiguousLeaderAndCountsJointVotersOnce() throws {
+    let status = fixtureStatus(process: UUID())
+    let nodes = [status.node] + status.members.map(\.node)
+    let roster = RaftConfigurationStatus(
+      voters: [nodes[0].id.uuidString, nodes[1].id.uuidString],
+      previousVoters: [nodes[1].id.uuidString, nodes[2].id.uuidString], readers: [nodes[3].id.uuidString])
+    func reports(roles: [String], terms: [UInt64], applied: [UInt64]) -> [ServiceReport<RaftStatus>] {
+      nodes.enumerated().map { index, node in
+        let leader = roles[index] == "leader" ? node.id.uuidString : nodes[0].id.uuidString
+        return ServiceReport(
+          node: node,
+          outcome: .responded(
+            metrics: RaftStatus(
+              node: node.id.uuidString, term: terms[index], commitIndex: 20, appliedIndex: applied[index],
+              voters: 2, readers: 1, group: nodes[0].id.uuidString, bootstrapNode: nodes[0].id.uuidString,
+              role: roles[index], leader: leader, snapshotIndex: 0, configuration: roster)))
+      }
+    }
+    let reports = reports(
+      roles: ["leader", "follower", "follower", "follower"],
+      terms: [7, 7, 6, 7], applied: [20, 19, 20, 20])
+    let groups = MonitorRaftGroup.collect(reports: reports, status: status)
+    let rollout = try #require(groups.first?.rollout)
+    #expect(rollout.voters == 3)
+    #expect(rollout.caughtUpVoters == 1)
+    #expect(rollout.leaderID == nodes[0].id.uuidString)
+    #expect(rollout.leaderCommitIndex == 20)
+    let decoded = try JSONDecoder().decode(RolloutHealth.RaftGroup.self, from: JSONEncoder().encode(rollout))
+    #expect(decoded.caughtUpVoters == rollout.caughtUpVoters)
+    #expect(decoded.leaderID == rollout.leaderID)
+    for roles in [["candidate", "follower", "follower", "follower"], ["leader", "leader", "follower", "follower"]] {
+      let reports = nodes.enumerated().map { index, node in
+        ServiceReport(
+          node: node,
+          outcome: .responded(
+            metrics: RaftStatus(
+              node: node.id.uuidString, term: 8, commitIndex: 20, appliedIndex: 20, voters: 2, readers: 1,
+              group: nodes[0].id.uuidString, bootstrapNode: nodes[0].id.uuidString,
+              role: roles[index], leader: roles[index] == "leader" ? node.id.uuidString : nil,
+              snapshotIndex: 0, configuration: roster)))
+      }
+      let group = try #require(MonitorRaftGroup.collect(reports: reports, status: status).first)
+      #expect(group.rollout.leaderID == nil)
+      #expect(group.rollout.caughtUpVoters == nil)
+      #expect(group.rollout.conflictingLeaders == (roles[0] == "leader"))
+    }
+  }
+
   @Test func dictionaryFormAcceptsPrettyJSONAndKeepsTheRetryID() throws {
     let write = try MonitorRaftWrite(group: .init(storeID: "group", bootstrapNode: "origin"), name: "test")
     try write.key.input.insert("profile".utf8Span)
@@ -281,8 +383,14 @@ import Testing
     let dashboard = try render(screen.model, size: size)
     #expect(dashboard.contains("Leader tower / term 7 / commit 200"))
     #expect(dashboard.contains("voters 2/3   learners 1/1"))
-    #expect(dashboard.contains("king-dog"))
-    #expect(dashboard.contains("offline"))
+    #expect(dashboard.contains("Caught up voters 1/3"))
+    #expect(dashboard.contains("3 running / 1 suspect / 0 down"))
+    #expect(screen.model.rollout?.raft?.first?.caughtUpVoters == 1)
+    screen.model.move(-2)
+    let offlineView = try render(screen.model, size: size)
+    #expect(offlineView.contains("king-dog"))
+    #expect(offlineView.contains("offline"))
+    screen.model.move(2)
     #expect(dashboard.contains("learner"))
     #expect(dashboard.contains("Commit 180 / applied 140"))
     #expect(dashboard.contains("Snapshot 60 / lag 60"))
