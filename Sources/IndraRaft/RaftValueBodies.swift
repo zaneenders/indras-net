@@ -166,6 +166,7 @@ extension RaftStorage {
     return try await tree.withReadSnapshot { view in
       var missing: Set<ValueReference> = []
       for reference in references {
+        try Task.checkCancellation()
         switch try await view.value(for: "bodyUses", sortKey: reference.key) {
         case nil: missing.insert(reference)
         case .bodyUses(let count, reference.length) where count > 0: break

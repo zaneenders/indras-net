@@ -8,6 +8,49 @@ import _NIOFileSystem
 @testable import IndraRaft
 
 struct RaftValueBodyTests {
+  @Test func largeFollowerAppendRequestsBodiesAndAcknowledgesAnIdenticalRetry() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, directory in
+      let follower = try await RaftHost.open(
+        in: directory, node: "follower", cluster: "test", storeID: "leader", mode: .join("leader"),
+        beforeSnapshotCommit: nil)
+      defer { await follower.stop() }
+
+      func request(_ mutation: LoggedMutation, after index: LogIndex, rpc: UInt64) throws -> AppendEntries.Args {
+        let entry = LogEntry(
+          term: 1, command: try mutation.encode(), request: RequestIdentity(client: UUID().uuidString, requestId: 0),
+          isNoOp: false)
+        return AppendEntries.Args(
+          term: 1, leaderId: "leader", prevLogIndex: index, prevLogTerm: index == 0 ? 0 : 1,
+          entries: [entry][...], leaderCommit: index + 1, rpcId: rpc, traceHeaders: [:])
+      }
+
+      let initial = try RaftMutation.put(key: "shared", value: .string("value-0")).referenced()
+      let first = try request(initial.mutation, after: 0, rpc: 1)
+      #expect(try await follower.append(first, bodies: Array(initial.bodies.values)).success)
+
+      let writes = (0..<64).map { StoreWrite<RaftValue>.put(key: "key-\($0)", value: .string("value-\($0)")) }
+      let proposal = try RaftMutation.batch(.init(conditions: [], writes: writes, jobs: [])).referenced()
+      let append = try request(proposal.mutation, after: 1, rpc: 2)
+
+      do {
+        _ = try await follower.append(append, bodies: [])
+        Issue.record("Expected the follower to request the bodies for the large batch")
+      } catch let missing as MissingValueBodies {
+        // Even the already present body is offered, so this handshake skips the disk lookups.
+        #expect(missing.references == Set(proposal.bodies.keys))
+      }
+      #expect(try await follower.append(append, bodies: Array(proposal.bodies.values)).success)
+      #expect(try await follower.append(append.withRPCId(3, traceHeaders: [:]), bodies: []).success)
+      guard case .status(let status) = try await follower.execute(.status) else {
+        Issue.record("Expected the follower's status")
+        return
+      }
+      #expect(status.appliedIndex == 2)
+    }
+  }
+
   @Test func failedBTreeCommitLeavesNeitherLogEntryNorBody() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)

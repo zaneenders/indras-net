@@ -129,6 +129,7 @@ actor RaftHost {
   static let inspectionPageSize = 8
   static let snapshotRetryDelay: Duration = .seconds(5)
   private static let snapshotIdleTimeout: Duration = .seconds(60)
+  private static let maximumBodyLookupsPerAppend = 32
   private static let timing = NodeTiming(
     heartbeatIntervalMs: 100, electionTimeoutMinMs: 750, electionTimeoutMaxMs: 1_500)
 
@@ -671,7 +672,7 @@ actor RaftHost {
       && instance.lastApplied == instance.commitIndex
       && (min(request.leaderCommit, request.prevLogIndex) <= instance.commitIndex
         || instance.term(at: request.prevLogIndex) != request.prevLogTerm)
-    if !duringSnapshot { await acquireTransition() }
+    if !duringSnapshot { try await acquireRequestTransition() }
     defer { if !duringSnapshot { releaseTransition() } }
     try requireRunning()
     guard request.term < Term.max, request.prevLogIndex < LogIndex.max - LogIndex(request.entries.count) else {
@@ -693,8 +694,19 @@ actor RaftHost {
         _ = try JSONDecoder().decode(RaftValue.self, from: bytes)
         verified[reference] = bytes
       }
-      missing = try await storage.missingBodies(in: transfer.references.subtracting(verified.keys))
+      let unverified = transfer.references.subtracting(verified.keys)
+      let alreadyStored = request.entries.enumerated().allSatisfy { offset, entry in
+        instance.entry(at: request.prevLogIndex + LogIndex(offset) + 1) == entry
+      }
+      if !alreadyStored, !unverified.isEmpty {
+        // A backlog can need more disk seeks than fit in the initial AppendEntries RPC.
+        // The existing body offer can supply all unchecked references within the transfer budget.
+        missing =
+          unverified.count > Self.maximumBodyLookupsPerAppend
+          ? unverified : try await storage.missingBodies(in: unverified)
+      }
     }
+    try Task.checkCancellation()
     // An offer with missing bodies may advance the term and confirm the preceding prefix only.
     let accepted = missing.isEmpty ? request : request.prefix(0)
     advanceClock()
