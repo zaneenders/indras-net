@@ -541,8 +541,7 @@ package struct Instance: Sendable {
       return actions
     }
 
-    if !args.entries.isEmpty {
-      log.appendReplicationEntries(prevLogIndex: args.prevLogIndex - logBaseIndex, entries: args.entries)
+    if log.appendReplicationEntries(prevLogIndex: args.prevLogIndex - logBaseIndex, entries: args.entries) {
       needsPersistence = true
     }
     let newCommit = max(commitIndex, min(args.leaderCommit, args.replicatedThrough))

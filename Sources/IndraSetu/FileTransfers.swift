@@ -50,10 +50,7 @@ actor FileTransfers {
 
   private func service(_ peer: String) async throws -> SetuService {
     let id = UUID(uuidString: peer)
-    let matches = await receptionist.services().filter {
-      $0.registration.key == SetuService.key.name && $0.registration.actorType == String(reflecting: SetuService.self)
-        && ($0.node.id == id || $0.node.name == peer)
-    }
+    let matches = await receptionist.services(for: SetuService.key).filter { $0.node.id == id || $0.node.name == peer }
     guard let match = matches.first else { throw IndraError("No Setu service on \(peer)") }
     guard matches.count == 1 else { throw IndraError("Ambiguous peer. Specify the node UUID.") }
     return try SetuService.resolve(id: match.registration.address, using: system)

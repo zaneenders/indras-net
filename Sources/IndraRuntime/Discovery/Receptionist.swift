@@ -12,6 +12,7 @@ package actor Receptionist {
   private var membershipRevision: UInt64 = 0
   private var local: [ServiceRegistration: any DistributedActor] = [:]
   private var peers: [ActorEndpoint: ServicePeer] = [:]
+  private var cachedListings: [RegistrationKey: [DiscoveredService]]?
   private var watchers: [UUID: ServiceWatcher] = [:]
   private var commands: [String: @Sendable (Data) async throws -> Data] = [:]
   private var queries: [String: @Sendable (isolated Receptionist, NodeStatus) async throws -> Data] = [:]
@@ -64,7 +65,7 @@ package actor Receptionist {
     try requireRegistrationCapacity(for: 1)
     local[registration] = actor
     revision += 1
-    notifyWatchers()
+    listingsDidChange()
   }
 
   package func registerQuery<Act, Value: Codable & Sendable>(
@@ -93,7 +94,7 @@ package actor Receptionist {
     let registration = ServiceRegistration(key: key.name, actorType: String(reflecting: Act.self), address: actor.id)
     guard local.removeValue(forKey: registration) != nil else { return }
     revision += 1
-    notifyWatchers()
+    listingsDidChange()
   }
 
   package func lookup<Act>(_ key: ServiceKey<Act>) throws -> [Act] {
@@ -110,7 +111,7 @@ package actor Receptionist {
     }
     let system = self.system
     watchers[id] = ServiceWatcher(
-      key: key.name, actorType: String(reflecting: Act.self), previous: [],
+      key: RegistrationKey(name: key.name, actorType: String(reflecting: Act.self)), previous: [],
       yield: { registrations in
         continuation.yield(registrations.compactMap { try? Act.resolve(id: $0.address, using: system) })
       }, finish: { continuation.finish() })
@@ -121,26 +122,39 @@ package actor Receptionist {
   }
 
   package func services() -> [DiscoveredService] {
-    let owned = local.keys.map { DiscoveredService(node: node, registration: $0) }
-    let discovered = peers.values.flatMap { peer in
-      (peer.snapshot?.registrations ?? []).map {
-        DiscoveredService(node: peer.identity, registration: $0)
+    serviceListings().sorted {
+      ($0.key.name, $0.key.actorType) < ($1.key.name, $1.key.actorType)
+    }.flatMap(\.value)
+  }
+
+  private func serviceListings() -> [RegistrationKey: [DiscoveredService]] {
+    if let cachedListings { return cachedListings }
+    var listings: [RegistrationKey: [DiscoveredService]] = [:]
+    func add(_ registration: ServiceRegistration, on node: NodeIdentity) {
+      let key = RegistrationKey(name: registration.key, actorType: registration.actorType)
+      listings[key, default: []].append(DiscoveredService(node: node, registration: registration))
+    }
+    for registration in local.keys { add(registration, on: node) }
+    for peer in peers.values {
+      for registration in peer.snapshot?.registrations ?? [] { add(registration, on: peer.identity) }
+    }
+    for key in listings.keys {
+      listings[key]?.sort {
+        if $0.node.id != $1.node.id { return $0.node.id.uuidString < $1.node.id.uuidString }
+        return $0.registration.address.id.uuidString < $1.registration.address.id.uuidString
       }
     }
-    return (owned + discovered).sorted {
-      let left = $0.registration
-      let right = $1.registration
-      if left.key != right.key { return left.key < right.key }
-      if left.actorType != right.actorType { return left.actorType < right.actorType }
-      if $0.node.id != $1.node.id { return $0.node.id.uuidString < $1.node.id.uuidString }
-      return left.address.id.uuidString < right.address.id.uuidString
-    }
+    cachedListings = listings
+    return listings
   }
 
   func update(node: NodeIdentity, reachable: [ActorEndpoint: NodeIdentity], membershipRevision: UInt64) -> Bool {
     guard !stopped, membershipRevision > self.membershipRevision else { return false }
     self.membershipRevision = membershipRevision
-    self.node = node
+    if self.node != node {
+      self.node = node
+      cachedListings = nil
+    }
     let endpointsChanged = reachable.count != peers.count || reachable.keys.contains { peers[$0] == nil }
     guard endpointsChanged || reachable.contains(where: { peers[$0.key]?.identity != $0.value }) else { return false }
     peers = reachable.mapValues { identity in
@@ -148,7 +162,7 @@ package actor Receptionist {
       peer.identity = identity
       return peer
     }
-    notifyWatchers()
+    listingsDidChange()
     return endpointsChanged
   }
 
@@ -197,13 +211,14 @@ package actor Receptionist {
       }
     }
     peers[peer.endpoint]?.snapshot = snapshot
-    if changed { notifyWatchers() }
+    if changed { listingsDidChange() }
   }
 
   func shutdown() {
     stopped = true
     local.removeAll()
     peers.removeAll()
+    cachedListings = nil
     queries.removeAll()
     commands.removeAll()
     for watcher in watchers.values { watcher.finish() }
@@ -224,22 +239,20 @@ package actor Receptionist {
         current.generation == generation, let snapshot = current.snapshot
       else { return }
       peers[peer.endpoint]?.snapshot = nil
-      if !snapshot.registrations.isEmpty { notifyWatchers() }
+      if !snapshot.registrations.isEmpty { listingsDidChange() }
     }
   }
 
   package func services<Act>(for key: ServiceKey<Act>) -> [DiscoveredService] {
-    let actorType = String(reflecting: Act.self)
-    return services().filter { $0.registration.key == key.name && $0.registration.actorType == actorType }
+    serviceListings()[RegistrationKey(name: key.name, actorType: String(reflecting: Act.self))] ?? []
   }
 
-  private func notifyWatchers() {
+  private func listingsDidChange() {
+    cachedListings = nil
     guard !watchers.isEmpty else { return }
-    let registrations = services().map(\.registration)
+    let listings = serviceListings()
     for (id, watcher) in watchers {
-      let listing = registrations.filter {
-        $0.key == watcher.key && $0.actorType == watcher.actorType
-      }
+      let listing = listings[watcher.key]?.map(\.registration) ?? []
       if listing != watcher.previous {
         watchers[id]?.previous = listing
         watcher.yield(listing)
@@ -258,9 +271,13 @@ private struct ServicePeer {
   var snapshot: ServiceSnapshot?
 }
 
-private struct ServiceWatcher {
-  let key: String
+private struct RegistrationKey: Hashable {
+  let name: String
   let actorType: String
+}
+
+private struct ServiceWatcher {
+  let key: RegistrationKey
   var previous: [ServiceRegistration]
   let yield: @Sendable ([ServiceRegistration]) -> Void
   let finish: @Sendable () -> Void

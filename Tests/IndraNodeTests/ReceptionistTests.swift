@@ -9,6 +9,24 @@ import Testing
 
 @Suite(.timeLimit(.minutes(1)))
 struct ReceptionistTests {
+  @Test func serviceListingsFollowLocalRenamesAndShutdown() async throws {
+    let system = try await TCPActorSystem(
+      host: "127.0.0.1", advertisedHost: "127.0.0.1", port: 0, callTimeout: .seconds(2), connectTimeout: .seconds(1))
+    defer { await system.shutdown() }
+    let node = NodeIdentity(id: UUID(), name: "before", endpoint: system.endpoint, build: nil)
+    let registry = Receptionist(system: system, cluster: "test", node: node)
+    let key = ServiceKey<ReceptionistWorker>("workers")
+    try await registry.register(ReceptionistWorker(actorSystem: system, name: "worker"), with: key)
+    #expect(await registry.services(for: key).map(\.node) == [node])
+
+    let renamed = NodeIdentity(id: node.id, name: "after", endpoint: node.endpoint, build: node.build)
+    #expect(!(await registry.update(node: renamed, reachable: [:], membershipRevision: 1)))
+    #expect(await registry.services(for: key).map(\.node) == [renamed])
+    #expect(await registry.services().map(\.node) == [renamed])
+    await registry.shutdown()
+    #expect(await registry.services(for: key).isEmpty)
+  }
+
   @Test func failedInstallerPropagatesItsErrorAfterCleanup() async throws {
     enum InstallationError: Error, Equatable { case failed }
     let system = try await TCPActorSystem(

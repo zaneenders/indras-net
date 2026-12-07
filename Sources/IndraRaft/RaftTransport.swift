@@ -93,15 +93,19 @@ final class RaftTransport: Sendable {
     }
 
     while ContinuousClock.now < deadline {
-      let targets = await targets()
+      let replicas = await replicaServices()
       let cached: ActorAddress? =
         switch command.request {
         case .status: nil
         default: route.withLock { $0.leader }
         }
-      var candidate = targets.first { $0.service.id == cached }
+      var candidate: Target?
+      if let cached, let replica = replicas.first(where: { $0.registration.address == cached }) {
+        candidate = resolve(replica)
+      }
       if candidate == nil {
-        let report = try await discoverLeader(among: targets, for: identity, hint: hint, until: deadline)
+        let report = try await discoverLeader(
+          among: replicas.compactMap(resolve), for: identity, hint: hint, until: deadline)
         if case .status = command.request, let report { return .status(report.status) }
         candidate = report?.target
       }
@@ -204,25 +208,26 @@ final class RaftTransport: Sendable {
     throw RPCError.invalidMessage
   }
 
-  private func targets() async -> [Target] {
+  private func replicaServices() async -> [DiscoveredService] {
     guard let receptionist = route.withLock({ $0.receptionist }) else { return [] }
-    return await receptionist.services().compactMap { candidate in
-      guard candidate.registration.key == RaftService.key.name,
-        candidate.registration.actorType == String(reflecting: RaftService.self),
-        let service = try? RaftService.resolve(id: candidate.registration.address, using: system)
-      else { return nil }
-      return Target(node: candidate.node, service: service)
-    }
+    return await receptionist.services(for: RaftService.key)
+  }
+
+  private func resolve(_ replica: DiscoveredService) -> Target? {
+    guard let service = try? RaftService.resolve(id: replica.registration.address, using: system) else { return nil }
+    return Target(node: replica.node, service: service)
   }
 
   private func target(_ peer: String) async throws -> Target {
     let id = UUID(uuidString: peer)
-    let matches = await targets().filter { target in
-      if let id { return target.node.id == id }
-      return target.node.name == peer
-    }
-    guard let match = matches.first else { throw RPCError.unknownActor }
-    guard matches.count == 1 else { throw IndraError("Ambiguous Raft peer. Specify the node UUID.") }
+    let replicas = await replicaServices()
+    let matches = replicas.lazy.filter { replica in
+      if let id { return replica.node.id == id }
+      return replica.node.name == peer
+    }.compactMap(resolve)
+    var iterator = matches.makeIterator()
+    guard let match = iterator.next() else { throw RPCError.unknownActor }
+    guard iterator.next() == nil else { throw IndraError("Ambiguous Raft peer. Specify the node UUID.") }
     return match
   }
 

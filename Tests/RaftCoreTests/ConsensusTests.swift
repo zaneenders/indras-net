@@ -211,6 +211,30 @@ struct ConsensusTests {
     #expect(leader.receiveAppendEntriesReply("b", prefixOnly, rejected).isEmpty)
   }
 
+  @Test func replayedAppendPersistsOnlyWhenTheTermOrCommitIndexAdvances() {
+    let entry = LogEntry(term: 1, command: Data([1]), request: nil, isNoOp: false)
+    var follower = RaftFixture.follower(membership: RaftFixture.threeVoters, term: 1, entries: [], commitIndex: 0)
+    func request(term: Term, commit: LogIndex) -> AppendEntries.Args {
+      AppendEntries.Args(
+        term: term, leaderId: "b", prevLogIndex: 0, prevLogTerm: 0, entries: [entry],
+        leaderCommit: commit, rpcId: 0, traceHeaders: [:])
+    }
+    let append = request(term: 1, commit: 0)
+    #expect(follower.receiveAppendEntries("b", append).first == .persist)
+    let durable = follower.persistentState
+    #expect(
+      follower.receiveAppendEntries("b", append) == [
+        .sendAppendEntriesReply(to: "b", term: 1, success: true, compactedPrefix: nil),
+        .scheduleNext(delay: .milliseconds(150))
+      ])
+    #expect(follower.persistentState == durable)
+    #expect(follower.receiveAppendEntries("b", request(term: 2, commit: 0)).first == .persist)
+    #expect(follower.currentTerm == 2)
+    let committed = follower.receiveAppendEntries("b", request(term: 2, commit: 1))
+    #expect(Array(committed.prefix(2)) == [.persist, .apply(entry: entry, atIndex: 1)])
+    #expect(follower.commitIndex == 1)
+  }
+
   @Test func boundsFollowerCommitAndReplacesAConflictingSuffix() {
     let committed = LogEntry(term: 1, command: Data([1]), request: nil, isNoOp: false)
     let divergent = LogEntry(term: 1, command: Data([2]), request: nil, isNoOp: false)
