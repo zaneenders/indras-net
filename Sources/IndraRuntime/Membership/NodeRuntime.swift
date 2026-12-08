@@ -337,7 +337,18 @@ package actor NodeRuntime {
       version: message.version, cluster: message.cluster, sender: message.node, payload: message.probe.payload)
     guard isCurrent(message.node) else {
       verifyCandidate(message.node)
-      throw IndraError("Verifying replacement peer process")
+      // Peers restarting at their existing addresses need a direct reply to verify each other's new process.
+      // Keep the sender and its gossip out of membership until our own probe verifies it.
+      guard case .ping(let sequenceNumber, _) = message.probe,
+        peers.incumbent(for: message.node)?.address == message.node.address,
+        let incarnation = swim.status(of: swim.swimNode)?.incarnation
+      else { throw IndraError("Verifying replacement peer process") }
+      let node = identity
+      let response = MembershipResponse.ack(
+        target: node, incarnation: incarnation, payload: [], sequenceNumber: sequenceNumber)
+      record(message.probe, direction: .inbound, peer: message.node.address)
+      record(response, direction: .outbound, peer: message.node.address, roundTripMilliseconds: nil)
+      return MembershipReply(version: 1, cluster: configuration.cluster, node: node, response: response)
     }
     if case .pingRequest(let target, _, _) = message.probe {
       try target.validate()

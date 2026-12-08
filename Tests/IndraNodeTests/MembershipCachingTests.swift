@@ -237,6 +237,36 @@ struct MembershipCachingTests {
     }
   }
 
+  @Test func peersCanVerifyEachOtherWhenBothRememberPreviousProcesses() async throws {
+    let firstConfiguration = cacheConfiguration(name: "first", port: 0)
+    let secondConfiguration = cacheConfiguration(name: "second", port: 0)
+    try await withTestRuntime(configuration: firstConfiguration, configurationPath: "/unused", services: []) { first in
+      try await withTestRuntime(configuration: secondConfiguration, configurationPath: "/unused", services: []) { second in
+        let firstPeer = await first.status().node
+        let secondPeer = await second.status().node
+        let previousFirst = NodeIdentity(
+          id: firstPeer.id, name: firstPeer.name,
+          endpoint: ActorEndpoint(host: firstPeer.endpoint.host, port: firstPeer.endpoint.port, systemID: UUID()),
+          build: nil)
+        let previousSecond = NodeIdentity(
+          id: secondPeer.id, name: secondPeer.name,
+          endpoint: ActorEndpoint(host: secondPeer.endpoint.host, port: secondPeer.endpoint.port, systemID: UUID()),
+          build: nil)
+        _ = try await first.receive(
+          .init(version: 1, cluster: firstConfiguration.cluster, node: previousSecond,
+            probe: .ping(sequenceNumber: 1, payload: [])))
+        _ = try await second.receive(
+          .init(version: 1, cluster: secondConfiguration.cluster, node: previousFirst,
+            probe: .ping(sequenceNumber: 1, payload: [])))
+
+        #expect(try await first.ping(secondPeer.address.description).node == secondPeer)
+        #expect(try await second.ping(firstPeer.address.description).node == firstPeer)
+        #expect(await first.status().members.contains { $0.node == secondPeer && $0.state == .alive })
+        #expect(await second.status().members.contains { $0.node == firstPeer && $0.state == .alive })
+      }
+    }
+  }
+
   @Test func verifiedMoveFencesLateRepliesAndGossipAtTheOldAddress() throws {
     let id = UUID()
     let first = NodeIdentity(
