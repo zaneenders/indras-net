@@ -1,11 +1,80 @@
 import Foundation
 import IndraNode
+import NIOCore
 import Synchronization
 import Testing
 import _NIOFileSystem
 
 @Suite(.timeLimit(.minutes(1)))
 struct BlobStoreTests {
+  @Test func releasingAnAllocationFencesRetriesAndPreservesOtherOwners() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let id = UUID()
+      let directory = root.appending("owned")
+      let host = try await BlobNode.start(name: "host", id: id, storeID: id, seeds: [], storage: directory, root: root)
+      defer { await host.stop() }
+      let store = try await host.context.ownedBlobs
+      for (bytes, digest) in [
+        (Array("abc".utf8), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        ([], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+      ] {
+        let source = root.appending(digest)
+        try await bytes.write(
+          toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+        let content = try BlobRef(sha256: digest, byteCount: Int64(bytes.count))
+        let a = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+        let b = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+        try await store.put(a, from: .file(source.string), progress: { _ in })
+        try await store.put(b, from: .file(source.string), progress: { _ in })
+        try await store.release(a)
+        try await store.release(a)
+        await #expect(throws: BlobStoreError.released) {
+          try await store.put(a, from: .file(source.string), progress: { _ in })
+        }
+        let output = root.appending("get-" + digest)
+        await #expect(throws: BlobStoreError.released) { try await store.get(a, to: output.string, progress: { _ in }) }
+        try await store.get(b, to: output.string, progress: { _ in })
+        #expect(try Data(contentsOf: URL(fileURLWithPath: output.string)) == Data(bytes))
+        if !bytes.isEmpty {
+          let racing = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+          let (started, start) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+          let (resume, unblock) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+          let writer = Task {
+            try await store.put(
+              racing,
+              from: .read { offset, limit in
+                if offset == 0 {
+                  start.yield(())
+                  start.finish()
+                  for await _ in resume { break }
+                }
+                return .init(bytes: bytes.dropFirst(Int(offset)).prefix(limit))
+              }, progress: { _ in })
+          }
+          for await _ in started { break }
+          do { try await store.release(racing) } catch {
+            unblock.finish()
+            _ = await writer.result
+            throw error
+          }
+          unblock.finish()
+          await #expect(throws: BlobStoreError.released) { try await writer.value }
+          await #expect(throws: BlobStoreError.released) {
+            try await store.get(racing, to: root.appending("released").string, progress: { _ in })
+          }
+        }
+        // Releasing an intent before its first successful transfer must also be irreversible.
+        let pending = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+        try await store.release(pending)
+        await #expect(throws: BlobStoreError.released) {
+          try await store.put(pending, from: .file(source.string), progress: { _ in })
+        }
+      }
+    }
+  }
+
   @Test func invalidReferencesAreRejectedByTheInitializerAndDecoder() throws {
     let digest = String(repeating: "a", count: 64)
     let malformed: [(String, Int64)] = [

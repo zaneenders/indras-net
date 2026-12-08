@@ -102,7 +102,7 @@ let package = Package(
     ),
     .testTarget(
       name: "IndraBlobTests",
-      dependencies: ["IndraNode", .product(name: "_NIOFileSystem", package: "swift-nio")],
+      dependencies: ["IndraNode", .product(name: "NIOCore", package: "swift-nio"), .product(name: "_NIOFileSystem", package: "swift-nio")],
       swiftSettings: sharedSwiftSettings
     ),
     .target(

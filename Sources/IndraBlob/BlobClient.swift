@@ -6,7 +6,7 @@ import SystemPackage
 import TCPActorSystem
 import _NIOFileSystem
 
-package struct BlobClient: BlobStore {
+package struct BlobClient: BlobStore, OwnedBlobStore {
   private let receptionist: Receptionist
   private let system: TCPActorSystem
   private let key: ServiceKey<BlobService>
@@ -144,5 +144,58 @@ package struct BlobClient: BlobStore {
     }
     try Task.checkCancellation()
     throw failure
+  }
+}
+
+extension BlobClient {
+  private func host(for ref: OwnedBlobRef) async throws -> BlobService {
+    let hosts = await receptionist.services(for: key)
+    guard let host = hosts.first(where: { $0.node.id == ref.host }) else { throw BlobStoreError.unavailable }
+    return try BlobService.resolve(id: host.registration.address, using: system)
+  }
+
+  package func put(_ ref: OwnedBlobRef, from input: OwnedBlobSource, progress: @escaping BlobTransferProgress)
+    async throws
+  {
+    let service = try await host(for: ref)
+    if try await service.hasOwned(ref) { return }
+    let ticket = try await service.offerOwnedPut(ref, from: system.endpoint)
+    guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
+      throw RPCError.invalidMessage
+    }
+    do {
+      let receipt = try await system.transfers.transfer(ticket) {
+        let source: any DataSource
+        switch input {
+        case .file(let path): source = try await FileSource(path: FilePath(path), followLinks: false)
+        case .read(let read): source = CallerSource(readBytes: read)
+        }
+        return .source(ProgressSource(source: source, progress: progress))
+      }
+      guard receipt.sha256 == ref.content.sha256, receipt.byteCount == ref.content.byteCount else {
+        throw BlobStoreError.integrityMismatch
+      }
+    } catch {
+      // A concurrent retry may have published the same immutable allocation first.
+      try Task.checkCancellation()
+      guard try await service.hasOwned(ref) else { throw error }
+    }
+  }
+
+  package func get(_ ref: OwnedBlobRef, to path: String, progress: @escaping BlobTransferProgress) async throws {
+    let service = try await host(for: ref)
+    let ticket = try await service.offerOwnedGet(ref, for: system.endpoint)
+    guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
+      throw RPCError.invalidMessage
+    }
+    _ = try await system.transfers.transfer(ticket) {
+      let sink = try await BlobFileSink(
+        path: FilePath(path), expected: ref.content, journal: journal, publication: .createOnly)
+      return .sink(ProgressSink(sink: sink, progress: progress))
+    }
+  }
+
+  package func release(_ ref: OwnedBlobRef) async throws {
+    try await host(for: ref).releaseOwned(ref)
   }
 }

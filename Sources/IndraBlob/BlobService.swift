@@ -8,6 +8,7 @@ import _NIOFileSystem
 
 package distributed actor BlobService {
   package typealias ActorSystem = TCPActorSystem
+  private let hostID: UUID
   private let directory: FilePath
   private let journal: StagingJournal
 
@@ -15,8 +16,9 @@ package distributed actor BlobService {
     ServiceKey("indra.blobs.v1." + storeID.uuidString)
   }
 
-  private init(actorSystem: TCPActorSystem, directory: FilePath, journal: StagingJournal) {
+  private init(actorSystem: TCPActorSystem, hostID: UUID, directory: FilePath, journal: StagingJournal) {
     self.actorSystem = actorSystem
+    self.hostID = hostID
     self.directory = directory
     self.journal = journal
   }
@@ -39,7 +41,8 @@ package distributed actor BlobService {
     let journal = StagingJournal(parent: directory)
     try await bind(directory, storeID: context.storeID, nodeID: context.nodeID, journal: journal)
     try await journal.recover()
-    let service = BlobService(actorSystem: context.actorSystem, directory: directory, journal: journal)
+    let service = BlobService(
+      actorSystem: context.actorSystem, hostID: context.nodeID, directory: directory, journal: journal)
     try await context.receptionist.register(service, with: serviceKey(storeID: context.storeID))
   }
 
@@ -105,6 +108,60 @@ package distributed actor BlobService {
     let path = directory.appending(ref.sha256)
     return try await actorSystem.transfers.offer(to: peer, byteCount: ref.byteCount) {
       .source(try await FileSource(path: path, followLinks: false))
+    }
+  }
+}
+
+extension BlobService {
+  private func ownedPath(_ ref: OwnedBlobRef) throws -> FilePath {
+    guard ref.host == hostID else { throw BlobStoreError.invalidReference }
+    return directory.appending("owned-\(ref.allocation.uuidString)-\(ref.content.sha256)-\(ref.content.byteCount)")
+  }
+
+  // Create-only publication cannot overwrite a release marker, even if the upload ticket is already in flight.
+  // The marker length is distinct from the promised payload length, including for an empty payload.
+  private func ownedExists(_ ref: OwnedBlobRef, at path: FilePath) async throws -> Bool {
+    guard let info = try await FileSystem.shared.info(forFileAt: path, infoAboutSymbolicLink: true) else {
+      return false
+    }
+    guard info.type == .regular else { throw BlobStoreError.integrityMismatch }
+    if info.size == (ref.content.byteCount == 0 ? 1 : 0) { throw BlobStoreError.released }
+    guard info.size == ref.content.byteCount else { throw BlobStoreError.integrityMismatch }
+    return true
+  }
+
+  package distributed func hasOwned(_ ref: OwnedBlobRef) async throws -> Bool {
+    let path = try ownedPath(ref)
+    guard try await ownedExists(ref, at: path) else { return false }
+    try await verifyPublishedBlob(at: path, expected: ref.content)
+    return true
+  }
+
+  package distributed func offerOwnedGet(_ ref: OwnedBlobRef, for peer: ActorEndpoint) async throws -> TransferTicket {
+    let path = try ownedPath(ref)
+    guard try await ownedExists(ref, at: path) else { throw BlobStoreError.unavailable }
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount) {
+      .source(try await FileSource(path: path, followLinks: false))
+    }
+  }
+
+  package distributed func offerOwnedPut(_ ref: OwnedBlobRef, from peer: ActorEndpoint) async throws -> TransferTicket {
+    let path = try ownedPath(ref)
+    let journal = self.journal
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount) {
+      .sink(try await BlobFileSink(path: path, expected: ref.content, journal: journal, publication: .createOnly))
+    }
+  }
+
+  package distributed func releaseOwned(_ ref: OwnedBlobRef) async throws {
+    let path = try ownedPath(ref)
+    let marker = try await StagedFile(path: path, publication: .replace, journal: journal)
+    do {
+      if ref.content.byteCount == 0 { try await marker.write(ByteBuffer(bytes: [0]), at: 0) }
+      try await marker.commit()
+    } catch {
+      await marker.abort()
+      throw error
     }
   }
 }

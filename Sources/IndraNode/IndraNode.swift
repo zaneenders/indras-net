@@ -5,6 +5,10 @@ import IndraRaft
 import IndraSetu
 
 extension ServiceContext {
+  public var ownedBlobs: any OwnedBlobStore {
+    get async throws { try await BlobClient(context: self) }
+  }
+
   public var blobs: any BlobStore {
     get async throws { try await BlobClient(context: self) }
   }

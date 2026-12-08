@@ -56,3 +56,41 @@ struct BlobFileSink: DataSink {
 
   func abort() async { await staged.abort() }
 }
+
+struct CallerSource: DataSource {
+  let readBytes: @Sendable (Int64, Int) async throws -> ByteBuffer
+
+  func read(at offset: Int64, maximumBytes: Int) async throws -> ByteBuffer {
+    let bytes = try await readBytes(offset, maximumBytes)
+    guard bytes.readableBytes <= maximumBytes else { throw BlobStoreError.integrityMismatch }
+    return bytes
+  }
+
+  func close() async {}
+}
+
+struct ProgressSource: DataSource {
+  let source: any DataSource
+  let progress: BlobTransferProgress
+
+  func read(at offset: Int64, maximumBytes: Int) async throws -> ByteBuffer {
+    let bytes = try await source.read(at: offset, maximumBytes: maximumBytes)
+    if bytes.readableBytes > 0 { try progress(offset + Int64(bytes.readableBytes)) }
+    return bytes
+  }
+
+  func close() async { await source.close() }
+}
+
+struct ProgressSink: DataSink {
+  let sink: BlobFileSink
+  let progress: BlobTransferProgress
+
+  func write(_ bytes: ByteBuffer, at offset: Int64) async throws {
+    try await sink.write(bytes, at: offset)
+    try progress(offset + Int64(bytes.readableBytes))
+  }
+
+  func commit(receipt: TransferReceipt) async throws { try await sink.commit(receipt: receipt) }
+  func abort() async { await sink.abort() }
+}

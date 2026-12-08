@@ -25,6 +25,7 @@ public struct BlobRef: Codable, Hashable, Sendable {
 
 public enum BlobStoreError: Error, Codable, Equatable, Sendable {
   case invalidReference
+  case released
   case invalidCopyCount
   case insufficientCopies
   case unavailable
