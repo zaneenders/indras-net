@@ -91,7 +91,7 @@ swift run indra store add-node NODE_UUID --request-id ADD_REQUEST_UUID
 swift run indra store add-node REPLACEMENT_UUID --replace OLD_VOTER_UUID --request-id SWAP_REQUEST_UUID
 # Remove a replica from the store.
 swift run indra store drop-node NODE_UUID --request-id DROP_REQUEST_UUID
-# List jobs in a queue or inspect a job's attempts.
+# List jobs in a queue or inspect a job's progress and retained attempts.
 swift run indra jobs list --queue QUEUE
 swift run indra jobs show JOB_UUID
 # Submit a write to the current leader from any daemon.

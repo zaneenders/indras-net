@@ -9,8 +9,15 @@ private enum PackingSlip: JobDefinition {
   }
 
   typealias Output = String
+  enum Stage: UInt8, JobStage {
+    case packing = 1
+    case labeling = 2
+  }
+
   static let name = "packing-slip"
-  static let version: UInt32 = 1
+  static let version: UInt32 = 2
+  static let attemptPolicy = JobAttemptPolicy<Stage>.whileProgressing(
+    startWithin: .seconds(9), stallAfter: [.packing: .seconds(9), .labeling: .seconds(9)])
 }
 
 actor DemoOrders {
@@ -75,8 +82,10 @@ actor DemoOrders {
         let active = RunningAttempt(job: attempt.jobID, attempt: attempt.attempt)
         await self.beganWork(active, on: name)
         defer { await self.finishedWork(active, on: name) }
-        // Leave time for a real lease renewal before returning the packing slip.
-        try await Task.sleep(for: .seconds(8))
+        try attempt.report(stage: .packing, completed: 0)
+        try await Task.sleep(for: .seconds(4))
+        try attempt.report(stage: .labeling, completed: 0)
+        try await Task.sleep(for: .seconds(4))
         return "\(name) packed \(input.quantity) \(input.item) for order \(input.order)"
       }
     }
@@ -131,8 +140,9 @@ actor DemoOrders {
       return "Awaiting commit"
     case .queued(_, let attempts):
       return "Queued  ·  attempts \(attempts)"
-    case .running(let attempt, _):
-      return "Running  ·  attempt \(attempt)"
+    case .running(let attempt, _, let progress):
+      let stage = progress.map { "  ·  \($0.stage)" } ?? ""
+      return "Running  ·  attempt \(attempt)\(stage)"
     case .succeeded(let output, let attempts):
       let state = "Done  ·  attempts \(attempts)  ·  \(output)"
       terminalStates[id] = state

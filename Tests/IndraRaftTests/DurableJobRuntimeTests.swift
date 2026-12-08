@@ -11,6 +11,7 @@ struct DurableJobRuntimeTests {
   private enum Echo: JobDefinition {
     typealias Input = String
     typealias Output = String
+    static let attemptPolicy: JobAttemptPolicy<NoJobStage> = .fixedTimeout(.seconds(300))
     static let name = "echo"
     static let version: UInt32 = 1
   }
@@ -18,8 +19,23 @@ struct DurableJobRuntimeTests {
   private enum EchoV2: JobDefinition {
     typealias Input = String
     typealias Output = String
+    static let attemptPolicy: JobAttemptPolicy<NoJobStage> = .fixedTimeout(.seconds(300))
     static let name = "echo"
     static let version: UInt32 = 2
+  }
+
+  private enum Video: JobDefinition {
+    enum Stage: UInt8, JobStage {
+      case decode = 1
+      case encode = 2
+    }
+
+    typealias Input = String
+    typealias Output = String
+    static let name = "video"
+    static let version: UInt32 = 1
+    static let attemptPolicy: JobAttemptPolicy<Stage> = .whileProgressing(
+      startWithin: .seconds(2), stallAfter: [.decode: .seconds(3), .encode: .seconds(1)])
   }
 
   // Models a foreign async call that returns only when its own completion callback fires.
@@ -160,6 +176,155 @@ struct DurableJobRuntimeTests {
     #expect(active == attemptDeadline)
   }
 
+  @Test func advancingReportsKeepAnAttemptAliveThroughShorterStageWindows() async throws {
+    try await withNode { _, context in
+      let jobs = try await context.jobs
+      let id = JobID<Video>(UUID())
+      let captured = Mutex<JobContext<Video>?>(nil)
+      let finish = Mutex(false)
+      defer { finish.withLock { $0 = true } }
+      try await jobs.register(Video.self, queue: "work", maxConcurrent: 1) { text, invocation in
+        captured.withLock { $0 = invocation }
+        try invocation.report(stage: .decode, completed: 100)
+        let transition = ContinuousClock.now + .seconds(2)
+        try await Task.sleep(until: transition)
+        var frame: UInt64 = 0
+        while !finish.withLock({ $0 }) {
+          try invocation.report(stage: .encode, completed: frame)
+          try invocation.report(stage: .decode, completed: .max)
+          frame += 1
+          try await Task.sleep(for: .milliseconds(75))
+        }
+        return text
+      }
+      try await submit(id, input: "done", options: options, requestID: UUID(), to: context.state)
+      try #require(
+        try await observed(within: .seconds(4)) {
+          guard case .running(1, _, let progress?) = try await jobs.status(id) else { return false }
+          return progress.stage == .decode && progress.completed == 100
+        })
+      var first: JobProgress<Video.Stage>?
+      try #require(
+        try await observed(within: .seconds(5)) {
+          guard case .running(1, let expiry, let progress?) = try await jobs.status(id), progress.stage == .encode
+          else { return false }
+          #expect(abs(expiry.timeIntervalSince(progress.lastAdvancedAt) - 1) < 0.001)
+          guard let initial = first else {
+            first = progress
+            return false
+          }
+          return progress.lastAdvancedAt.timeIntervalSince(initial.lastAdvancedAt) >= 1
+            && progress.completed > initial.completed
+        })
+      finish.withLock { $0 = true }
+      try #require(
+        try await observed(within: .seconds(3)) {
+          if case .succeeded("done", attempts: 1) = try await jobs.status(id) { return true }
+          return false
+        })
+      let ended = try #require(captured.withLock { $0 })
+      #expect(throws: CancellationError.self) { try ended.report(stage: .encode, completed: .max) }
+    }
+  }
+
+  @Test func lateProgressWakesTheWorkerBeforeStartupAndStageExpiry() async throws {
+    try await withNode { _, context in
+      let jobs = try await context.jobs
+      let id = JobID<Video>(UUID())
+      let captured = Mutex<JobContext<Video>?>(nil)
+      let (release, gate) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(0))
+      defer { gate.finish() }
+      try await jobs.register(Video.self, queue: "work", maxConcurrent: 1) { text, invocation in
+        captured.withLock { $0 = invocation }
+        var iterator = release.makeAsyncIterator()
+        _ = await iterator.next()
+        return text
+      }
+      try await submit(id, input: "done", options: options, requestID: UUID(), to: context.state)
+      try #require(try await observed(within: .seconds(3)) { captured.withLock { $0 != nil } })
+      let invocation = try #require(captured.withLock { $0 })
+      guard case .running(1, let initialExpiry, nil) = try await jobs.status(id) else {
+        Issue.record("Expected a live first attempt waiting for its first progress report")
+        return
+      }
+      // The 2s startup policy normally polls at 0.67s and 1.33s; report in the last interval.
+      try await Task.sleep(for: .seconds(initialExpiry.timeIntervalSinceNow - 0.45))
+      try invocation.report(stage: .decode, completed: 1)
+      var stageExpiry: Date?
+      try #require(
+        try await observed(within: .seconds(1)) {
+          guard case .running(1, let expiry, let progress?) = try await jobs.status(id),
+            progress.completed == 1
+          else { return false }
+          stageExpiry = expiry
+          return true
+        })
+      // With a 3s stall policy the last regular poll is at 2s. Advance within the same stage after it.
+      let expiry = try #require(stageExpiry)
+      try await Task.sleep(for: .seconds(expiry.timeIntervalSinceNow - 0.6))
+      try invocation.report(stage: .decode, completed: 2)
+      try #require(
+        try await observed(within: .seconds(1)) {
+          guard case .running(1, let extended, let progress?) = try await jobs.status(id)
+          else { return false }
+          return progress.completed == 2 && extended > expiry
+        })
+      gate.finish()
+      try #require(
+        try await observed(within: .seconds(3)) {
+          if case .succeeded("done", attempts: 1) = try await jobs.status(id) { return true }
+          return false
+        })
+    }
+  }
+
+  @Test func repeatedReportsFromALiveHandlerExpireAndFenceItsContext() async throws {
+    try await withNode { _, context in
+      let jobs = try await context.jobs
+      let id = JobID<Video>(UUID())
+      let captured = Mutex<JobContext<Video>?>(nil)
+      let cancelled = Mutex(false)
+      try await jobs.register(Video.self, queue: "work", maxConcurrent: 1) { text, invocation in
+        if invocation.attempt == 2 { return text }
+        captured.withLock { $0 = invocation }
+        return try await withTaskCancellationHandler {
+          while true {
+            // The child stays alive even if its last report races the watchdog.
+            try? invocation.report(stage: .encode, completed: 10)
+            try? invocation.report(stage: .encode, completed: 9)
+            try await Task.sleep(for: .milliseconds(25))
+          }
+        } onCancel: {
+          cancelled.withLock { $0 = true }
+        }
+      }
+      try await submit(id, input: "retried", options: options, requestID: UUID(), to: context.state)
+      var initial: JobProgress<Video.Stage>?
+      try #require(
+        try await observed(within: .seconds(4)) {
+          guard case .running(1, _, let progress?) = try await jobs.status(id) else { return false }
+          initial = progress
+          return true
+        })
+      let first = try #require(initial)
+      #expect(first.completed == 10)
+      try await Task.sleep(for: .milliseconds(400))
+      guard case .running(1, _, let repeated?) = try await jobs.status(id) else {
+        Issue.record("Expected the first attempt to remain live within the one-second stall timeout")
+        return
+      }
+      #expect(repeated == first)
+      try #require(
+        try await observed(within: .seconds(4)) {
+          if case .succeeded("retried", attempts: 2) = try await jobs.status(id) { return true }
+          return false
+        })
+      #expect(cancelled.withLock { $0 })
+      let stale = try #require(captured.withLock { $0 })
+      #expect(throws: CancellationError.self) { try stale.report(stage: .encode, completed: 11) }
+    }
+  }
+
   @Test func shutdownCompletesWhileAHandlerIgnoresCancellation() async throws {
     try await withNode { runtime, context in
       let gate = HandlerGate()
@@ -275,7 +440,7 @@ struct DurableJobRuntimeTests {
       var latest: Date?
       try #require(
         try await observed(within: .seconds(10)) {
-          guard case .running(1, let expiry) = try await jobs.status(id) else { return false }
+          guard case .running(1, let expiry, _) = try await jobs.status(id) else { return false }
           if original == nil { original = expiry }
           latest = expiry
           return !afterRenewal || original != expiry
@@ -515,7 +680,7 @@ struct DurableJobRuntimeTests {
       var firstExpiry: Date?
       let renewalDeadline = ContinuousClock.now + .seconds(12)
       while true {
-        if case .running(let attempt, let expires) = try await jobs.status(longJob) {
+        if case .running(let attempt, let expires, _) = try await jobs.status(longJob) {
           #expect(attempt == 1)
           if let firstExpiry, expires > firstExpiry { break }
           firstExpiry = expires

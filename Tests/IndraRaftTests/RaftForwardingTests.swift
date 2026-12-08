@@ -1004,6 +1004,8 @@ extension RaftForwardingTests {
   private enum Echo: JobDefinition {
     typealias Input = String
     typealias Output = String
+    typealias Stage = NoJobStage
+    static let attemptPolicy = JobAttemptPolicy<Stage>.fixedTimeout(.seconds(300))
     static let name = "echo"
     static let version: UInt32 = 1
   }

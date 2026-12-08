@@ -11,8 +11,60 @@ struct JobSubmissionReplayTests {
   private enum Example: JobDefinition {
     typealias Input = VariableEncoding
     typealias Output = String
+    enum Stage: UInt8, JobStage {
+      case publish = 20
+      case prepare = 10
+    }
+
+    static let attemptPolicy: JobAttemptPolicy<Stage> = .whileProgressing(
+      startWithin: .seconds(30), stallAfter: [.publish: .seconds(1), .prepare: .milliseconds(500)])
     static let name = "example"
     static let version: UInt32 = 3
+  }
+
+  @Test func submittedStagePolicyHasCanonicalOrderAndExactTimeouts() throws {
+    let policy = try StoredJobAttemptPolicy(Example.attemptPolicy)
+    #expect(
+      policy
+        == .whileProgressing(
+          startWithin: 30_000,
+          stallAfter: [
+            JobStageTimeout(stage: 10, milliseconds: 500), JobStageTimeout(stage: 20, milliseconds: 1_000)
+          ]))
+    #expect(policy.isValid)
+    #expect(policy.initialMilliseconds == 30_000)
+    #expect(policy.stallMilliseconds(for: 10) == 500)
+    #expect(policy.stallMilliseconds(for: 12) == nil)
+    let fixed = try StoredJobAttemptPolicy(JobAttemptPolicy<NoJobStage>.fixedTimeout(.seconds(300)))
+    #expect(fixed == .fixedTimeout(milliseconds: 300_000))
+    #expect(fixed.stallMilliseconds(for: 0) == nil)
+  }
+
+  @Test func invalidAttemptPoliciesAreRejected() {
+    for duration in [Duration.zero, .seconds(-2), .microseconds(1_500), .seconds(Int64.max)] {
+      #expect(throws: IndraError.self) {
+        try StoredJobAttemptPolicy(JobAttemptPolicy<NoJobStage>.fixedTimeout(duration))
+      }
+    }
+    #expect(throws: IndraError.self) {
+      try StoredJobAttemptPolicy(
+        JobAttemptPolicy<NoJobStage>.whileProgressing(startWithin: .seconds(1), stallAfter: [:]))
+    }
+    #expect(throws: IndraError.self) {
+      try StoredJobAttemptPolicy(
+        JobAttemptPolicy<Example.Stage>.whileProgressing(startWithin: .seconds(1), stallAfter: [.publish: .seconds(1)]))
+    }
+    #expect(throws: IndraError.self) {
+      try StoredJobAttemptPolicy(
+        JobAttemptPolicy<Example.Stage>.whileProgressing(
+          startWithin: .seconds(1), stallAfter: [.prepare: .zero, .publish: .seconds(1)]))
+    }
+    let one = JobStageTimeout(stage: 1, milliseconds: 100)
+    let two = JobStageTimeout(stage: 2, milliseconds: 100)
+    #expect(!StoredJobAttemptPolicy.whileProgressing(startWithin: 5, stallAfter: [two, one]).isValid)
+    #expect(!StoredJobAttemptPolicy.whileProgressing(startWithin: 5, stallAfter: [one, one]).isValid)
+    #expect(!StoredJobAttemptPolicy.whileProgressing(startWithin: 0, stallAfter: [one]).isValid)
+    #expect(!StoredJobAttemptPolicy.fixedTimeout(milliseconds: -100).isValid)
   }
 
   private struct VariableEncoding: Codable, Sendable {

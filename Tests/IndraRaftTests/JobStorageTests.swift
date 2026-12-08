@@ -11,7 +11,8 @@ struct JobStorageTests {
   private static func job(id: UUID, name: String, notBefore: Int64, attempts: UInt32) -> JobSubmission {
     JobSubmission(
       id: id, queue: "render", name: name, version: 1, input: Data([0, 1]), notBefore: notBefore,
-      maximumAttempts: attempts, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 15)
+      maximumAttempts: attempts, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 15,
+      attemptPolicy: .fixedTimeout(milliseconds: 300_000))
   }
 
   @Test func logInspectionReportsTheAppliedResultOfEachJobProposal() async throws {
@@ -110,6 +111,7 @@ struct JobStorageTests {
       #expect(try await recovered.execute(.commitBatch(failed, requestID: failedID)) == .store(.conditionFailed))
       #expect(try await recovered.execute(.get(key: "ticket")) == .value(.string("submitted")))
       #expect(try await recovered.execute(.jobStatus(other.id)) == .job(nil, []))
+      #expect(try await recovered.execute(.jobSummary(other.id)) == .jobSummary(nil))
       let duplicate = StoreBatch(conditions: [], writes: [.delete(key: "ticket")], jobs: [other, job])
       #expect(
         try await recovered.execute(.commitBatch(duplicate, requestID: UUID()))
@@ -152,14 +154,25 @@ struct JobStorageTests {
         jobID: job.id, workerID: worker, expectedAttempts: 0, observedAt: start, expiresAt: start + 10,
         attemptDeadline: start + 20)
       let claimed = ClaimedJob(
-        jobID: job.id, input: job.input, attempt: 1, token: 1, expiresAt: start + 10, attemptDeadline: start + 20)
+        jobID: job.id, input: job.input, attempt: 1, token: 1, expiresAt: start + 10, attemptDeadline: start + 20,
+        attemptPolicy: job.attemptPolicy)
       #expect(try await apply(mutation) == .claimed(claimed))
       #expect(try await apply(mutation) == .stale)
-      #expect(try await apply(.renew(jobID: job.id, token: 1, expiresAt: start + 40)) == .accepted)
+      #expect(
+        try await apply(
+          .renew(
+            jobID: job.id, token: 1, expectedRevision: 1, expectedExpiresAt: start + 10,
+            observedAt: start + 4, progress: .init(stage: 0, completed: 1))) == .stale)
+      #expect(
+        try await apply(
+          .renew(
+            jobID: job.id, token: 1, expectedRevision: 1, expectedExpiresAt: start + 10,
+            observedAt: start + 4, progress: nil))
+          == .renewed(revision: 2, expiresAt: start + 20, attemptDeadline: start + 20))
       #expect(try await apply(.expire(jobID: job.id, token: 1, expectedRevision: 1, observedAt: start + 21)) == .stale)
       #expect(try await apply(.expire(jobID: job.id, token: 1, expectedRevision: 2, observedAt: start + 19)) == .stale)
       let finish = JobMutation.finish(
-        jobID: job.id, token: 1, outcome: .succeeded(output: Data([7])), observedAt: start + 22)
+        jobID: job.id, token: 1, outcome: .succeeded(output: Data([7])), observedAt: start + 19)
       let expire = JobMutation.expire(jobID: job.id, token: 1, expectedRevision: 2, observedAt: start + 20)
       #expect(try await apply(expiryWins ? expire : finish) == .accepted)
       #expect(try await apply(expiryWins ? finish : expire) == .stale)
@@ -206,6 +219,106 @@ struct JobStorageTests {
     }
   }
 
+  @Test func onlyAdvancingProgressExtendsTheCurrentStageAcrossAnUnboundedAttempt() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let host = try await RaftHost.open(
+        in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
+      defer { await host.stop() }
+      let start: Int64 = 4_102_444_800_000
+      let job = JobSubmission(
+        id: UUID(), queue: "render", name: "video", version: 1, input: Data(), notBefore: start,
+        maximumAttempts: 2, initialRetryDelayMilliseconds: 0, maximumRetryDelayMilliseconds: 0,
+        attemptPolicy: .whileProgressing(
+          startWithin: 100, stallAfter: [.init(stage: 2, milliseconds: 30_000), .init(stage: 4, milliseconds: 50)]))
+      func apply(_ mutation: JobMutation) async throws -> StoreOutcome {
+        guard case .store(let outcome) = try await host.execute(.jobMutation(mutation, requestID: UUID()))
+        else { throw RaftServiceError.invalidState }
+        return outcome
+      }
+      #expect(try await apply(.enqueue(job)) == .accepted)
+      let claim = JobMutation.claim(
+        jobID: job.id, workerID: UUID(), expectedAttempts: 0, observedAt: start, expiresAt: start + 100,
+        attemptDeadline: start + 100)
+      guard case .claimed(let grant) = try await apply(claim) else { throw RaftServiceError.invalidState }
+      var revision: UInt64 = 1
+      var expiry = grant.expiresAt
+      func renewal(at time: Int64, sample: JobProgressValue?) -> JobMutation {
+        .renew(
+          jobID: job.id, token: grant.token, expectedRevision: revision, expectedExpiresAt: expiry,
+          observedAt: time, progress: sample)
+      }
+      #expect(
+        try await apply(renewal(at: start + 1, sample: nil))
+          == .renewed(revision: revision, expiresAt: expiry, attemptDeadline: start + 100))
+      #expect(try await apply(renewal(at: start + 1, sample: .init(stage: 3, completed: 1))) == .stale)
+      #expect(
+        try await apply(
+          .renew(
+            jobID: job.id, token: grant.token, expectedRevision: revision, expectedExpiresAt: expiry + 1,
+            observedAt: start + 1, progress: nil)) == .stale)
+      var now = start + 1
+      // Keep the same token past the former five-minute ceiling, renewing within the 15-second lease.
+      for count in UInt64(0)...22 {
+        let report = renewal(at: now, sample: .init(stage: 2, completed: count))
+        revision += 1
+        expiry = now + 15_000
+        #expect(
+          try await apply(report)
+            == .renewed(revision: revision, expiresAt: expiry, attemptDeadline: now + 30_000))
+        if count == 22 {
+          #expect(
+            try await apply(renewal(at: now, sample: .init(stage: 2, completed: count - 1)))
+              == .renewed(revision: revision, expiresAt: expiry, attemptDeadline: now + 30_000))
+        }
+        now += 14_000
+      }
+      let phase = JobProgressValue(stage: 4, completed: 0)
+      let changeStage = renewal(at: now, sample: phase)
+      revision += 1
+      expiry = now + 50
+      let finalGrant = StoreOutcome.renewed(revision: revision, expiresAt: expiry, attemptDeadline: expiry)
+      let changeRequest = RaftRequest.jobMutation(changeStage, requestID: UUID())
+      #expect(try await host.execute(changeRequest) == .store(finalGrant))
+      #expect(try await apply(changeStage) == .stale)
+      for sample: JobProgressValue? in [nil, phase, .init(stage: 2, completed: .max)] {
+        #expect(try await apply(renewal(at: now + 49, sample: sample)) == finalGrant)
+      }
+      guard case .job(let stored?, _) = try await host.execute(.jobStatus(job.id)),
+        case .running(let lease) = stored.state
+      else { throw RaftServiceError.invalidState }
+      #expect(lease.progress == LeaseProgress(value: phase, lastAdvancedAt: now))
+      #expect(try await apply(renewal(at: expiry, sample: .init(stage: 4, completed: 1))) == .stale)
+      #expect(
+        try await apply(
+          .finish(
+            jobID: job.id, token: grant.token, outcome: .succeeded(output: Data()),
+            observedAt: expiry)) == .stale)
+      #expect(
+        try await apply(.expire(jobID: job.id, token: grant.token, expectedRevision: revision, observedAt: expiry))
+          == .accepted)
+      let retry = JobMutation.claim(
+        jobID: job.id, workerID: UUID(), expectedAttempts: 1, observedAt: expiry, expiresAt: expiry + 100,
+        attemptDeadline: expiry + 100)
+      guard case .claimed(let next) = try await apply(retry),
+        case .job(let retried?, _) = try await host.execute(.jobStatus(job.id)),
+        case .running(let nextLease) = retried.state
+      else { throw RaftServiceError.invalidState }
+      #expect(next.attempt == 2)
+      #expect(nextLease.progress == nil)
+      #expect(try await apply(changeStage) == .stale)
+      #expect(try await host.execute(changeRequest) == .store(finalGrant))
+      // On failover, keep a valid advancing report when the new leader's clock trails the grant.
+      let skewed = JobMutation.renew(
+        jobID: job.id, token: next.token, expectedRevision: 1, expectedExpiresAt: next.expiresAt,
+        observedAt: expiry - 1, progress: phase)
+      #expect(
+        try await apply(skewed)
+          == .renewed(revision: 2, expiresAt: expiry + 50, attemptDeadline: expiry + 50))
+    }
+  }
+
   @Test func expiredClaimLeavesTheLastAttemptAvailable() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
@@ -236,6 +349,51 @@ struct JobStorageTests {
     }
   }
 
+  @Test func claimAndProgressDeadlinesSaturateAtTheEndOfLeaderTime() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let host = try await RaftHost.open(
+        in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
+      defer { await host.stop() }
+      func submit(_ startWithin: Int64) -> JobSubmission {
+        JobSubmission(
+          id: UUID(), queue: "render", name: "video", version: 1, input: Data(), notBefore: 0,
+          maximumAttempts: 1, initialRetryDelayMilliseconds: 0, maximumRetryDelayMilliseconds: 0,
+          attemptPolicy: .whileProgressing(startWithin: startWithin, stallAfter: [.init(stage: 4, milliseconds: .max)]))
+      }
+      let invalid = submit(0)
+      #expect(
+        try await host.execute(.jobMutation(.enqueue(invalid), requestID: UUID()))
+          == .store(.rejected("Invalid job options")))
+      let job = submit(.max)
+      #expect(try await host.execute(.jobMutation(.enqueue(job), requestID: UUID())) == .store(.accepted))
+      let capability = JobCapability(queue: job.queue, name: job.name, version: job.version)
+      guard case .candidate(let candidate?) = try await host.execute(.prepareClaim(capability, workerID: UUID())),
+        case .claim(_, _, _, let time, let expires, let deadline) = candidate
+      else { throw RaftServiceError.invalidState }
+      #expect(deadline == .max)
+      #expect(expires - time == 15_000)
+      let claim = JobMutation.claim(
+        jobID: job.id, workerID: UUID(), expectedAttempts: 0, observedAt: .max - 5,
+        expiresAt: .max, attemptDeadline: .max)
+      guard case .store(.claimed(let grant)) = try await host.execute(.jobMutation(claim, requestID: UUID()))
+      else { throw RaftServiceError.invalidState }
+      let renewal = JobMutation.renew(
+        jobID: job.id, token: grant.token, expectedRevision: 1, expectedExpiresAt: .max, observedAt: .max - 3,
+        progress: .init(stage: 4, completed: 0))
+      #expect(
+        try await host.execute(.jobMutation(renewal, requestID: UUID()))
+          == .store(.renewed(revision: 2, expiresAt: .max, attemptDeadline: .max)))
+      let advance = JobMutation.renew(
+        jobID: job.id, token: grant.token, expectedRevision: 2, expectedExpiresAt: .max, observedAt: .max - 1,
+        progress: .init(stage: 4, completed: .max))
+      #expect(
+        try await host.execute(.jobMutation(advance, requestID: UUID()))
+          == .store(.renewed(revision: 3, expiresAt: .max, attemptDeadline: .max)))
+    }
+  }
+
   @Test func expiredCommittedClaimReplaysItsOriginalGrantAfterRecovery() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
@@ -255,8 +413,16 @@ struct JobStorageTests {
         in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
       defer { await recovered.stop() }
       let original = ClaimedJob(
-        jobID: job.id, input: job.input, attempt: 1, token: 1, expiresAt: 20, attemptDeadline: 30)
+        jobID: job.id, input: job.input, attempt: 1, token: 1, expiresAt: 20, attemptDeadline: 30,
+        attemptPolicy: job.attemptPolicy)
       #expect(try await recovered.execute(.jobMutation(claim, requestID: requestID)) == .store(.claimed(original)))
+      let delayed = JobMutation.renew(
+        jobID: job.id, token: original.token, expectedRevision: 1, expectedExpiresAt: original.expiresAt,
+        observedAt: original.expiresAt - 1, progress: nil)
+      #expect(try await recovered.execute(.jobMutation(delayed, requestID: UUID())) == .store(.stale))
+      let delayedFinish = JobMutation.finish(
+        jobID: job.id, token: original.token, outcome: .succeeded(output: Data()), observedAt: original.expiresAt - 1)
+      #expect(try await recovered.execute(.jobMutation(delayedFinish, requestID: UUID())) == .store(.stale))
       let changed = JobMutation.claim(
         jobID: job.id, workerID: UUID(), expectedAttempts: 0, observedAt: 10, expiresAt: 20, attemptDeadline: 30)
       await #expect(throws: RaftServiceError.requestConflict) {
@@ -275,7 +441,8 @@ struct JobStorageTests {
       defer { await host.stop() }
       let job = JobSubmission(
         id: UUID(), queue: "render", name: "image", version: 1, input: Data(), notBefore: 0, maximumAttempts: 2,
-        initialRetryDelayMilliseconds: 0, maximumRetryDelayMilliseconds: 0)
+        initialRetryDelayMilliseconds: 0, maximumRetryDelayMilliseconds: 0,
+        attemptPolicy: .fixedTimeout(milliseconds: 300_000))
       #expect(try await host.execute(.jobMutation(.enqueue(job), requestID: UUID())) == .store(.accepted))
       let capability = JobCapability(queue: job.queue, name: job.name, version: job.version)
       func prepare(worker: UUID) async throws -> JobMutation {
@@ -293,7 +460,8 @@ struct JobStorageTests {
       else { throw RaftServiceError.invalidState }
       let retry = JobMutation.finish(
         jobID: job.id, token: grant.token, outcome: .retryable(code: "retry"), observedAt: observed)
-      #expect(try await host.execute(.jobMutation(retry, requestID: UUID())) == .store(.accepted))
+      let retryRequest = RaftRequest.jobMutation(retry, requestID: UUID())
+      #expect(try await host.execute(retryRequest) == .store(.accepted))
       let queued = try await host.execute(.jobStatus(job.id))
       guard case .job(let stored?, _) = queued else { throw RaftServiceError.invalidState }
       #expect(stored.state == .queued(eligibleAt: observed))
@@ -322,6 +490,7 @@ struct JobStorageTests {
       }
       #expect(next.attempt == 2)
       #expect(try await host.execute(stale) == .store(.stale))
+      #expect(try await host.execute(retryRequest) == .store(.accepted))
     }
   }
 
@@ -363,11 +532,19 @@ struct JobStorageTests {
           jobID: job.id, token: grant.token, expectedRevision: 1, observedAt: observed + 5)
         #expect(try await host.execute(.jobMutation(expire, requestID: UUID())) == .store(.accepted))
       }
-      guard case .job(let stored, let history) = try await host.execute(.jobStatus(job.id))
+      let detail = try await host.execute(.jobStatus(job.id))
+      guard case .job(let stored, let history) = detail
       else { throw RaftServiceError.invalidState }
       #expect(history.map(\.number) == Array(2...attempts))
       #expect(stored?.state == .failed("leaseExpired"))
       #expect(stored?.attempts == attempts)
+      let summary = try await host.execute(.jobSummary(job.id))
+      #expect(
+        summary
+          == .jobSummary(
+            .init(name: job.name, version: job.version, attempts: attempts, state: .failed("leaseExpired"))))
+      let encoder = JSONEncoder()
+      #expect(try encoder.encode(summary).count < encoder.encode(detail).count - encoder.encode(history).count)
       let stale = JobMutation.finish(jobID: job.id, token: 1, outcome: .succeeded(output: Data()), observedAt: .max)
       #expect(try await host.execute(.jobMutation(stale, requestID: UUID())) == .store(.stale))
     }
@@ -385,7 +562,10 @@ struct JobStorageTests {
       defer { await host.stop() }
       // Simulate recorded leader times beyond the live scheduler's wall clock.
       let start: Int64 = 4_102_444_800_000
-      let running = Self.job(id: UUID(), name: "convert", notBefore: start - 1, attempts: 3)
+      let running = JobSubmission(
+        id: UUID(), queue: "render", name: "convert", version: 1, input: Data(), notBefore: start - 1,
+        maximumAttempts: 3, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 15,
+        attemptPolicy: .whileProgressing(startWithin: 20, stallAfter: [.init(stage: 7, milliseconds: 8)]))
       let delayed = Self.job(id: UUID(), name: "upload", notBefore: start + 75, attempts: 1)
       let batchID = UUID()
       #expect(
@@ -398,8 +578,13 @@ struct JobStorageTests {
         jobID: running.id, workerID: UUID(), expectedAttempts: 0, observedAt: start + 1, expiresAt: start + 10,
         attemptDeadline: start + 15)
       _ = try await host.execute(.jobMutation(claim, requestID: claimID))
-      _ = try await host.execute(
-        .jobMutation(.renew(jobID: running.id, token: 1, expiresAt: start + 12), requestID: UUID()))
+      let progress = JobProgressValue(stage: 7, completed: 23)
+      let renewalID = UUID()
+      let renewal = JobMutation.renew(
+        jobID: running.id, token: 1, expectedRevision: 1, expectedExpiresAt: start + 10,
+        observedAt: start + 4, progress: progress)
+      let renewed = StoreOutcome.renewed(revision: 2, expiresAt: start + 12, attemptDeadline: start + 12)
+      #expect(try await host.execute(.jobMutation(renewal, requestID: renewalID)) == .store(renewed))
       await host.stop()
       let leader = try await RaftStorage.open(in: root, node: "leader", cluster: "test", storeID: "store")
       defer { try? await leader.close() }
@@ -422,7 +607,8 @@ struct JobStorageTests {
         currentTerm: state.currentTerm, votedFor: nil, log: [.init(term: state.currentTerm, membership: membership)],
         commitIndex: applied, logBaseIndex: applied, snapshot: boundary.consensusSnapshot, initialMembership: membership
       )
-      try await follower.persist(installed, replacing: empty, bodies: [:], snapshot: .install(incoming), beforeCommit: nil)
+      try await follower.persist(
+        installed, replacing: empty, bodies: [:], snapshot: .install(incoming), beforeCommit: nil)
       try await follower.close()
 
       let replica = try await RaftStorage.open(in: path, node: "follower", cluster: "test", storeID: "store")
@@ -431,6 +617,12 @@ struct JobStorageTests {
       #expect(try await replica.receipt(for: batchID)?.outcome == .accepted)
       let original = try await leader.receipt(for: claimID)?.outcome
       #expect(try await replica.receipt(for: claimID)?.outcome == original)
+      #expect(try await replica.receipt(for: renewalID)?.outcome == renewed)
+      guard case .running(let lease) = try await replica.job(running.id)?.state else {
+        throw RaftServiceError.invalidState
+      }
+      #expect(lease.progress == LeaseProgress(value: progress, lastAdvancedAt: start + 4))
+      #expect(lease.attemptDeadline == start + 12)
       #expect(try await replica.nextReady(queue: delayed.queue, name: delayed.name, version: 1)?.submission == delayed)
       #expect(try await replica.nextReady(queue: delayed.queue, name: delayed.name, version: 2) == nil)
       #expect(try await replica.nextReadyDeadline(after: start + 74) == start + 75)
@@ -459,7 +651,8 @@ struct JobStorageTests {
         commitIndex: next.index, logBaseIndex: next.index, snapshot: next.consensusSnapshot,
         initialMembership: membership)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await replica.persist(proposed, replacing: installed, bodies: [:], snapshot: .install(invalidFile), beforeCommit: nil)
+        try await replica.persist(
+          proposed, replacing: installed, bodies: [:], snapshot: .install(invalidFile), beforeCommit: nil)
       }
       #expect(try await replica.nextLeaseDeadline() == start + 12)
       #expect(try await replica.receipt(for: batchID)?.outcome == .accepted)

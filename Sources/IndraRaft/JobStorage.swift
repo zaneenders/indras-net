@@ -70,7 +70,8 @@ extension RaftStorage {
       .job(.ready(id: job.id, eligibleAt: .max)), for: JobPartition.jobReady.rawValue,
       sortKey: readyKey(job, date: .max))
     let claim = ClaimedJob(
-      jobID: job.id, input: job.input, attempt: .max, token: .max, expiresAt: .max, attemptDeadline: .max)
+      jobID: job.id, input: job.input, attempt: .max, token: .max, expiresAt: .max, attemptDeadline: .max,
+      attemptPolicy: job.attemptPolicy)
     let receipt = RaftReceipt(
       digest: Data(repeating: 0, count: 32), index: .max, removed: nil, outcome: .claimed(claim))
     try Tree.validateInlineRecord(.receipt(receipt), for: "request", sortKey: job.id.uuidString)
@@ -88,7 +89,7 @@ extension RaftStorage {
     let valid: Bool
     switch (entry.partition, entry.row) {
     case (.submission, .submission(let job)):
-      valid = key == job.id.uuidString
+      valid = key == job.id.uuidString && job.attemptPolicy.isValid
     case (.jobState, .state(let attempts, let state)):
       guard UUID(uuidString: key)?.uuidString == key else { throw RaftServiceError.invalidState }
       switch state {
@@ -97,6 +98,7 @@ extension RaftStorage {
         valid =
           attempts > 0 && lease.token == UInt64(attempts) && lease.revision > 0
           && lease.startedAt < lease.expiresAt && lease.expiresAt <= lease.attemptDeadline
+          && (lease.progress.map { lease.startedAt <= $0.lastAdvancedAt && $0.lastAdvancedAt < lease.expiresAt } ?? true)
       case .failed, .succeeded: valid = attempts > 0
       }
     case (.jobAttempt, .attempt(let attempt)):
@@ -156,7 +158,7 @@ extension RaftStorage {
     var ids = Set<UUID>()
     for job in batch.jobs {
       guard !job.name.isEmpty, !job.queue.isEmpty, job.name.utf8.count <= 128, job.queue.utf8.count <= 128,
-        job.maximumAttempts > 0, job.initialRetryDelayMilliseconds >= 0,
+        job.maximumAttempts > 0, job.initialRetryDelayMilliseconds >= 0, job.attemptPolicy.isValid,
         job.maximumRetryDelayMilliseconds >= job.initialRetryDelayMilliseconds
       else { return .rejected("Invalid job options") }
       guard ids.insert(job.id).inserted,
@@ -193,30 +195,33 @@ extension RaftStorage {
     case .enqueue(let job):
       return try await apply(MutationBatch(conditions: [], writes: [], jobs: [job]), in: &transaction)
     case .claim(let jobID, _, _, _, _, _),
-      .renew(let jobID, _, _), .finish(let jobID, _, _, _), .expire(let jobID, _, _, _):
+      .renew(let jobID, _, _, _, _, _), .finish(let jobID, _, _, _), .expire(let jobID, _, _, _):
       id = jobID
     }
     let key = id.uuidString
-    guard
-      case .job(.submission(let job)) = try await transaction.value(for: JobPartition.submission.rawValue, sortKey: key)
-    else { return .stale }
-    guard
-      case .job(.state(let attempts, let state)) =
-        try await transaction.value(for: JobPartition.jobState.rawValue, sortKey: key)
+    guard let row = try await transaction.value(for: JobPartition.jobState.rawValue, sortKey: key) else {
+      guard try await transaction.value(for: JobPartition.submission.rawValue, sortKey: key) == nil
+      else { throw RaftServiceError.invalidState }
+      return .stale
+    }
+    guard case .job(.state(let attempts, let state)) = row
     else { throw RaftServiceError.invalidState }
 
     switch mutation {
     case .claim(_, let worker, let expectedAttempts, let observed, let expires, let deadline):
+      let job = try await submission(key: key, in: transaction)
       guard attempts == expectedAttempts, case .queued(let eligibleAt) = state, eligibleAt <= observed,
         attempts < job.maximumAttempts,
-        observed < expires, expires <= deadline
+        observed < expires, expires <= deadline,
+        expires <= JobLease.deadline(from: observed, after: StoreClient.leaseMilliseconds),
+        deadline <= JobLease.deadline(from: observed, after: job.attemptPolicy.initialMilliseconds)
       else { return .stale }
       let active = try await count("leases", in: transaction)
       guard active < maximumConcurrentLeases else { return .stale }
       let next = attempts + 1
       let lease = JobLease(
         workerID: worker, token: UInt64(next), revision: 1, startedAt: observed,
-        expiresAt: expires, attemptDeadline: deadline)
+        expiresAt: expires, attemptDeadline: deadline, progress: nil)
       let attempt = JobAttempt(
         jobID: id, number: next, workerID: worker, startedAt: observed, finishedAt: nil, outcome: nil)
       try await remove(.jobReady, key: readyKey(job, date: eligibleAt), in: &transaction)
@@ -230,28 +235,67 @@ extension RaftStorage {
       return .claimed(
         ClaimedJob(
           jobID: id, input: job.input, attempt: next, token: lease.token,
-          expiresAt: expires, attemptDeadline: deadline))
-    case .renew(_, let token, let expires):
-      guard case .running(var lease) = state, lease.token == token else { return .stale }
-      let next = min(expires, lease.attemptDeadline)
-      guard next > lease.expiresAt, lease.revision < UInt64.max else { return .stale }
-      try await remove(.jobLease, key: timeKey(lease.expiresAt) + key, in: &transaction)
+          expiresAt: expires, attemptDeadline: deadline, attemptPolicy: job.attemptPolicy))
+    case .renew(_, let token, let revision, let expires, let observed, let sample):
+      guard case .running(var lease) = state, lease.token == token, lease.revision == revision,
+        lease.expiresAt == expires, observed < expires
+      else { return .stale }
+      let previous = lease
+      if let sample {
+        let timeout: Int64
+        if let last = lease.progress, last.value.stage == sample.stage {
+          // The persisted interval suffices for this stage, even if the deadline saturated at Int64.max.
+          let (window, overflow) = lease.attemptDeadline.subtractingReportingOverflow(last.lastAdvancedAt)
+          guard !overflow, window > 0 else { throw RaftServiceError.invalidState }
+          timeout = window
+        } else {
+          let policy = try await submission(key: key, in: transaction).attemptPolicy
+          guard let window = policy.stallMilliseconds(for: sample.stage) else { return .stale }
+          timeout = window
+        }
+        if lease.progress.map({ sample > $0.value }) ?? true {
+          // A new leader's UTC clock can lag the last committed observation.
+          let advancedAt = max(observed, lease.progress?.lastAdvancedAt ?? lease.startedAt)
+          lease.progress = LeaseProgress(value: sample, lastAdvancedAt: advancedAt)
+          lease.attemptDeadline = JobLease.deadline(from: advancedAt, after: timeout)
+        }
+      }
+      let grant = JobLease.deadline(from: observed, after: StoreClient.leaseMilliseconds)
+      lease.expiresAt = min(max(expires, grant), lease.attemptDeadline)
+      if lease == previous {
+        return .renewed(revision: revision, expiresAt: expires, attemptDeadline: lease.attemptDeadline)
+      }
+      guard revision < .max else { return .stale }
+      try await remove(.jobLease, key: timeKey(expires) + key, in: &transaction)
       lease.revision += 1
-      lease.expiresAt = next
       try await record(lease, for: id, attempts: attempts, in: &transaction)
-      return .accepted
+      return .renewed(revision: lease.revision, expiresAt: lease.expiresAt, attemptDeadline: lease.attemptDeadline)
     case .finish(_, let token, let outcome, let observed):
-      guard case .running(let lease) = state, lease.token == token, outcome != .leaseExpired else { return .stale }
+      guard case .running(let lease) = state, lease.token == token, outcome != .leaseExpired,
+        observed < lease.expiresAt
+      else { return .stale }
+      let job = try await submission(key: key, in: transaction)
       return try await close(
         job, lease: lease, attempts: attempts, outcome: outcome, observed: observed, in: &transaction)
     case .expire(_, let token, let revision, let observed):
       guard case .running(let lease) = state, lease.token == token, lease.revision == revision,
         observed >= lease.expiresAt
       else { return .stale }
+      let job = try await submission(key: key, in: transaction)
       return try await close(
         job, lease: lease, attempts: attempts, outcome: .leaseExpired, observed: observed, in: &transaction)
     case .enqueue: throw RaftServiceError.invalidState
     }
+  }
+
+  private static func submission(key: String, in transaction: borrowing Tree.WriteTransaction) async throws
+    -> JobSubmission
+  {
+    guard
+      case .job(.submission(let job)) = try await transaction.value(
+        for: JobPartition.submission.rawValue, sortKey: key)
+    else { throw RaftServiceError.invalidState }
+    return job
   }
 
   private static func record(
@@ -318,6 +362,14 @@ extension RaftStorage {
 
   func job(_ id: UUID) async throws -> StoredJob? {
     try await tree.withReadSnapshot { view in try await Self.job(id, in: view) }
+  }
+
+  func leaseExpiry(for id: UUID, token: UInt64) async throws -> UnixMilliseconds? {
+    guard
+      case .job(.state(_, .running(let lease))) = try await tree.value(
+        for: JobPartition.jobState.rawValue, sortKey: id.uuidString), lease.token == token
+    else { return nil }
+    return lease.expiresAt
   }
 
   func jobs(queue: String, after: UUID?, limit: Int) async throws -> [StoredJob] {

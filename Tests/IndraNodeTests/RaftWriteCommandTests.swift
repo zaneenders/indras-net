@@ -65,7 +65,8 @@ struct RaftWriteCommandTests {
         #expect(groups.first?["voters"] as? Int == 1)
         let job = JobSubmission(
           id: UUID(), queue: "mail", name: "deliver", version: 2, input: Data("42".utf8), notBefore: 0,
-          maximumAttempts: 3, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 100)
+          maximumAttempts: 3, initialRetryDelayMilliseconds: 10, maximumRetryDelayMilliseconds: 100,
+          attemptPolicy: .fixedTimeout(milliseconds: 300_000))
         let result = try await NodeControl.command(
           RaftStatus.serviceName, input: RaftRequest.jobMutation(.enqueue(job), requestID: UUID()),
           returning: RaftReply.self, socket: daemon.socket, timeout: .seconds(3))

@@ -13,6 +13,7 @@ enum RaftRequest: Codable, Sendable {
   case blobInventory(UUID, after: StateCursor?, limit: Int)
   case jobMutation(JobMutation, requestID: UUID)
   case jobStatus(UUID)
+  case jobSummary(UUID)
   case jobs(queue: String, after: UUID?)
   case prepareClaim(JobCapability, workerID: UUID)
   case jobTime
@@ -60,6 +61,7 @@ enum RaftReply: Codable, Sendable, Equatable {
   case membershipTimedOut(UUID)
   case store(StoreOutcome)
   case job(StoredJob?, [JobAttempt])
+  case jobSummary(JobSummary?)
   case jobs([StoredJob], next: UUID?)
   case candidate(JobMutation?)
   case jobTime(Int64)
@@ -154,6 +156,7 @@ actor RaftHost {
   private var timerID: UInt64 = 0
   private var jobScheduler: Task<Void, Never>?
   private var schedulerTerm: Term?
+  private var scheduledJobDeadline: Int64?
   private var jobWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
   private var nextRPC: UInt64 = 0
   private var lastEvent = ContinuousClock.now
@@ -273,6 +276,7 @@ actor RaftHost {
     case values([String])
     case scan(Range<String>, StateCursor?, Int)
     case job(UUID)
+    case jobSummary(UUID)
     case jobs(String, UUID?)
   }
 
@@ -305,6 +309,7 @@ actor RaftHost {
     case .values(let keys): return try await prepareRead(.values(keys))
     case .scan(let range, let cursor, let limit): return try await prepareRead(.scan(range, cursor, limit))
     case .jobStatus(let id): return try await prepareRead(.job(id))
+    case .jobSummary(let id): return try await prepareRead(.jobSummary(id))
     case .jobs(let queue, let after): return try await prepareRead(.jobs(queue, after))
     case .commitBatch(let batch, let requestID): return try await submit(.batch(batch), id: requestID)
     case .jobMutation(let mutation, let requestID): return try await submit(.job(mutation), id: requestID)
@@ -316,9 +321,11 @@ actor RaftHost {
           queue: capability.queue, name: capability.name, version: capability.version),
         case .queued(let eligibleAt) = job.state, eligibleAt <= now
       else { return .waitForJob(watchJobs()) }
+      let deadline = JobLease.deadline(from: now, after: job.submission.attemptPolicy.initialMilliseconds)
       let claim = JobMutation.claim(
         jobID: job.submission.id, workerID: workerID, expectedAttempts: job.attempts, observedAt: now,
-        expiresAt: now + StoreClient.leaseMilliseconds, attemptDeadline: now + StoreClient.attemptMilliseconds)
+        expiresAt: min(deadline, JobLease.deadline(from: now, after: StoreClient.leaseMilliseconds)),
+        attemptDeadline: deadline)
       return .complete(.candidate(claim))
     case .put(let key, let value, let id):
       return try await submit(.put(key: key, value: value), id: id)
@@ -392,6 +399,7 @@ actor RaftHost {
       switch outcome {
       case .accepted: "accepted"
       case .claimed: "claimed"
+      case .renewed: "renewed"
       case .conditionFailed, .rejected: "rejected"
       case .stale: "stale"
       case .membershipTimedOut, nil: nil
@@ -413,7 +421,7 @@ actor RaftHost {
     case .enqueue(let job): return .job("enqueue \(job.id)", id: job.id, action: .enqueue)
     case .claim(let id, let worker, let attempts, _, _, _):
       return .job("claim \(id)", id: id, action: .claim(worker: worker, attempt: UInt64(attempts) + 1))
-    case .renew(let id, let token, _): return .job("renew \(id)", id: id, action: .renew(token: token))
+    case .renew(let id, let token, _, _, _, _): return .job("renew \(id)", id: id, action: .renew(token: token))
     case .finish(let id, let token, let proposed, _):
       let label =
         switch proposed {
@@ -462,9 +470,18 @@ actor RaftHost {
         <= ReplicationLimits.availableEntryBytes(for: instance.peers.union([instance.id]))
     else { throw RaftServiceError.commandTooLarge }
     try RaftStorage.validate(prepared.mutation, entry: entry, at: instance.lastLogIndex + 1)
-    if pending == nil, case .job(.claim(_, _, _, _, let expiresAt, let attemptDeadline)) = mutation {
+    if pending == nil, case .job(let job) = mutation {
+      // A delayed proposal cannot revive a grant that expired since the leader sampled UTC.
+      // Receipts and pending entries above still replay the original deterministic command.
+      let expiry: Int64?
+      switch job {
+      case .claim(_, _, _, _, let expires, let deadline): expiry = min(expires, deadline)
+      case .renew(_, _, _, let expires, _, _): expiry = expires
+      case .finish(let id, let token, _, _): expiry = try await storage.leaseExpiry(for: id, token: token)
+      case .enqueue, .expire: expiry = nil
+      }
       try Task.checkCancellation()
-      if Self.nowMilliseconds >= min(expiresAt, attemptDeadline) { return .complete(.store(.stale)) }
+      if let expiry, Self.nowMilliseconds >= expiry { return .complete(.store(.stale)) }
     }
     let actions = instance.receiveClientSubmit(
       identity.client, .init(requestId: identity.requestId, command: command, traceHeaders: [:]))
@@ -541,6 +558,7 @@ actor RaftHost {
     case .scan(let range, let cursor, let limit):
       return try await .page(storage.scan(in: range, after: cursor, limit: limit, identity: identity))
     case .job(let id): return try await .job(storage.job(id), storage.attempts(for: id))
+    case .jobSummary(let id): return try await .jobSummary(storage.job(id)?.summary)
     case .jobs(let queue, let after):
       let rows = try await storage.jobs(queue: queue, after: after, limit: 33)
       let page = Array(rows.prefix(32))
@@ -909,6 +927,9 @@ actor RaftHost {
             }
             switch receipt?.outcome {
             case .accepted, .claimed: wakeJobWaiters()
+            case .renewed(_, let expiry, _):
+              // Most renewals only move expiry later. Wake the scheduler for an earlier stage deadline.
+              if scheduledJobDeadline.map({ expiry < $0 }) ?? true { wakeJobWaiters() }
             default: break
             }
           case .scheduleNext(let delay): reschedule(after: delay)
@@ -1345,6 +1366,7 @@ extension RaftHost {
     jobScheduler?.cancel()
     jobScheduler = nil
     schedulerTerm = nil
+    scheduledJobDeadline = nil
     wakeJobWaiters()
   }
 
@@ -1364,7 +1386,8 @@ extension RaftHost {
     let expirations = try await storage.expiringLeases(through: now, limit: 16)
     let ready = try await storage.nextReadyDeadline(after: now)
     let lease = try await storage.nextLeaseDeadline()
-    let deadline = [ready, lease].compactMap { $0 }.min().map { milliseconds in
+    scheduledJobDeadline = [ready, lease].compactMap { $0 }.min()
+    let deadline = scheduledJobDeadline.map { milliseconds in
       instant + .milliseconds(min(max(milliseconds, now), now + 60_000) - now)
     }
     // A timer or a newly applied entry may have made previously delayed work eligible.

@@ -33,7 +33,21 @@ distributed actor JobWorkerService {
 
 actor StoreClient: NodeStoreClient {
   static let leaseMilliseconds: Int64 = 15_000
-  static let attemptMilliseconds: Int64 = 300_000
+
+  private struct LocalAttempt: Sendable {
+    var deadline: ContinuousClock.Instant
+    var progress: JobProgressValue?
+    var reporting = true
+    var sleeper: Task<Void, Never>?
+    var progressWaiter: AsyncStream<Void>.Continuation?
+
+    mutating func shorten(to limit: ContinuousClock.Instant) {
+      if limit < deadline {
+        deadline = limit
+        sleeper?.cancel()
+      }
+    }
+  }
 
   private let transport: RaftTransport
   private let receptionist: Receptionist
@@ -142,19 +156,26 @@ actor StoreClient: NodeStoreClient {
     }
   }
 
-  func status<Job: JobDefinition>(_ id: JobID<Job>) async throws -> JobStatus<Job.Output>? {
-    guard case .job(let job, _) = try await request(.jobStatus(id.rawValue), until: nil) else {
+  func status<Job: JobDefinition>(_ id: JobID<Job>) async throws -> JobStatus<Job>? {
+    guard case .jobSummary(let job) = try await request(.jobSummary(id.rawValue), until: nil) else {
       throw RaftServiceError.invalidState
     }
     guard let job else { return nil }
-    guard job.submission.name == Job.name, job.submission.version == Job.version else {
+    guard job.name == Job.name, job.version == Job.version else {
       throw IndraError("The job ID belongs to another definition or version")
     }
     switch job.state {
     case .queued(let eligibleAt):
       return .queued(eligibleAt: Self.date(eligibleAt), attempts: job.attempts)
     case .running(let lease):
-      return .running(attempt: job.attempts, leaseExpiresAt: Self.date(lease.expiresAt))
+      let progress: JobProgress<Job.Stage>? = try lease.progress.map { saved in
+        guard let stage = Job.Stage(rawValue: saved.value.stage) else {
+          throw IndraError("The job reported an unknown stage for this definition")
+        }
+        return JobProgress(
+          stage: stage, completed: saved.value.completed, lastAdvancedAt: Self.date(saved.lastAdvancedAt))
+      }
+      return .running(attempt: job.attempts, leaseExpiresAt: Self.date(lease.expiresAt), progress: progress)
     case .succeeded(let output):
       return try .succeeded(JSONDecoder().decode(Job.Output.self, from: output), attempts: job.attempts)
     case .failed(let code):
@@ -168,8 +189,9 @@ actor StoreClient: NodeStoreClient {
 
   func register<Job: JobDefinition>(
     _ job: Job.Type, queue: String, maxConcurrent: Int,
-    handler: @escaping @Sendable (Job.Input, JobContext) async throws -> Job.Output
+    handler: @escaping @Sendable (Job.Input, JobContext<Job>) async throws -> Job.Output
   ) async throws {
+    _ = try StoredJobAttemptPolicy(Job.attemptPolicy)
     guard !stopped, (1...128).contains(queue.utf8.count), (1...128).contains(Job.name.utf8.count), maxConcurrent > 0,
       maxConcurrent <= StoreService.maximumWorkerSlots - registrations.values.reduce(0, +)
     else { throw IndraError("Invalid worker definition, queue or concurrency limit") }
@@ -193,7 +215,7 @@ actor StoreClient: NodeStoreClient {
     for _ in 0..<maxConcurrent {
       workers.append(
         Task {
-          await runWorker(capability: capability) { input, context in
+          await runWorker(capability: capability) { (input: Data, context: JobContext<Job>) in
             guard let decoded = try? JSONDecoder().decode(Job.Input.self, from: input) else {
               return .permanent(code: "invalid-input")
             }
@@ -245,8 +267,8 @@ actor StoreClient: NodeStoreClient {
     return now
   }
 
-  private func runWorker(
-    capability: JobCapability, handler: @escaping @Sendable (Data, JobContext) async -> AttemptOutcome
+  private func runWorker<Job: JobDefinition>(
+    capability: JobCapability, handler: @escaping @Sendable (Data, JobContext<Job>) async -> AttemptOutcome
   ) async {
     while !Task.isCancelled {
       do {
@@ -256,14 +278,17 @@ actor StoreClient: NodeStoreClient {
           case .candidate(let candidate?) = try await request(
             .prepareClaim(capability, workerID: workerID), until: leaseDeadline)
         else { continue }
-        guard case .claim = candidate else { throw RaftServiceError.invalidState }
-        switch try await mutate(candidate, requestID: UUID(), until: leaseDeadline) {
+        guard case .claim(_, _, _, let observedAt, let expiresAt, _) = candidate else {
+          throw RaftServiceError.invalidState
+        }
+        let confirmed = started + .milliseconds(expiresAt - observedAt)
+        guard ContinuousClock.now < confirmed else { continue }
+        switch try await mutate(candidate, requestID: UUID(), until: confirmed) {
         case .claimed(let claim):
           // A lost claim reply can arrive from a receipt after the lease has already expired.
-          guard ContinuousClock.now < leaseDeadline else { continue }
+          guard ContinuousClock.now < confirmed else { continue }
           try await runAttempt(
-            claim, leaseDeadline: leaseDeadline, attemptDeadline: started + .milliseconds(Self.attemptMilliseconds),
-            handler: handler)
+            claim, leaseDeadline: confirmed, observedAt: observedAt, handler: handler)
         case .stale: continue
         default: try await Task.sleep(for: .milliseconds(250))
         }
@@ -275,32 +300,63 @@ actor StoreClient: NodeStoreClient {
     }
   }
 
-  private func runAttempt(
-    _ claim: ClaimedJob, leaseDeadline: ContinuousClock.Instant, attemptDeadline: ContinuousClock.Instant,
-    handler: @escaping @Sendable (Data, JobContext) async -> AttemptOutcome
+  private func runAttempt<Job: JobDefinition>(
+    _ claim: ClaimedJob, leaseDeadline: ContinuousClock.Instant, observedAt: Int64,
+    handler: @escaping @Sendable (Data, JobContext<Job>) async -> AttemptOutcome
   ) async throws {
     try Task.checkCancellation()
     let (results, result) = AsyncStream<AttemptOutcome>.makeStream(bufferingPolicy: .bufferingOldest(1))
-    let confirmed = Mutex(leaseDeadline)
+    let local = Mutex(LocalAttempt(deadline: leaseDeadline))
     let input = claim.input
-    let context = JobContext(jobID: claim.jobID, attempt: claim.attempt)
+    let policy = claim.attemptPolicy
+    let context = JobContext<Job>(jobID: claim.jobID, attempt: claim.attempt) { value in
+      try local.withLock {
+        guard $0.reporting, !Task.isCancelled, ContinuousClock.now < $0.deadline else { throw CancellationError() }
+        guard $0.progress?.stage == value.stage || policy.stallMilliseconds(for: value.stage) != nil else {
+          throw IndraError("The job submission does not allow progress for this stage")
+        }
+        if $0.progress.map({ $0 < value }) ?? true {
+          $0.progress = value
+          $0.progressWaiter?.finish()
+          $0.progressWaiter = nil
+        }
+      }
+    }
+    defer { local.withLock { $0.reporting = false } }
     // User code may ignore cancellation. Its task can outlive the worker.
     let invocation = Task.detached(priority: Task.currentPriority) {
       defer { result.finish() }
-      guard !Task.isCancelled, confirmed.withLock({ ContinuousClock.now < $0 }) else { return }
+      guard !Task.isCancelled, local.withLock({ ContinuousClock.now < $0.deadline }) else { return }
       let outcome = await handler(input, context)
-      if confirmed.withLock({ ContinuousClock.now < $0 }) { result.yield(outcome) }
+      let valid = local.withLock {
+        $0.reporting = false
+        return ContinuousClock.now < $0.deadline
+      }
+      if valid { result.yield(outcome) }
     }
     let outcome = await withTaskGroup(of: Void.self, returning: AttemptOutcome?.self) { tasks in
       tasks.addTask {
-        await self.renew(claim, confirmed: confirmed, until: attemptDeadline)
-        confirmed.withLock { $0 = .now }
+        await self.renew(claim, observedAt: observedAt, local: local)
+        guard !Task.isCancelled else { return }
+        local.withLock { $0.shorten(to: .now) }
         result.finish()
       }
       // The handler loses its lease on time even if a renewal RPC is still in flight.
       tasks.addTask {
-        while let deadline = confirmed.withLock({ ContinuousClock.now < $0 ? $0 : nil }) {
-          do { try await Task.sleep(until: deadline) } catch { return }
+        while !Task.isCancelled {
+          let sleeper = local.withLock { state -> Task<Void, Never>? in
+            let deadline = state.deadline
+            guard ContinuousClock.now < deadline else { return nil }
+            let timer = Task<Void, Never> { try? await Task.sleep(until: deadline) }
+            state.sleeper = timer
+            return timer
+          }
+          guard let sleeper else { break }
+          await withTaskCancellationHandler {
+            await sleeper.value
+          } onCancel: {
+            sleeper.cancel()
+          }
         }
         result.finish()
       }
@@ -311,6 +367,7 @@ actor StoreClient: NodeStoreClient {
       var iterator = results.makeAsyncIterator()
       if let outcome = await iterator.next() { return outcome }
       tasks.cancelAll()
+      local.withLock { $0.reporting = false }
 
       // Task.cancel() can synchronously run cancellation handlers supplied by the service.
       let (delivery, delivered) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -326,9 +383,10 @@ actor StoreClient: NodeStoreClient {
     }
     try Task.checkCancellation()
     guard let outcome else { return }
-    let observedAt = try await leaderTime(until: nil)
+    let finishDeadline = local.withLock { $0.deadline }
+    let finishedAt = try await leaderTime(until: finishDeadline)
     let requestID = UUID()
-    var finish = JobMutation.finish(jobID: claim.jobID, token: claim.token, outcome: outcome, observedAt: observedAt)
+    var finish = JobMutation.finish(jobID: claim.jobID, token: claim.token, outcome: outcome, observedAt: finishedAt)
     // Validate before crossing the RPC boundary. An oversized handler result still closes its attempt.
     let command = try RaftMutation.job(finish).encode()
     let entry = LogEntry(
@@ -338,47 +396,109 @@ actor StoreClient: NodeStoreClient {
       try RaftStorage.validate(.job(finish), entry: entry, at: .max - 1)
     } catch DiskBTreeError.recordTooLarge {
       finish = .finish(
-        jobID: claim.jobID, token: claim.token, outcome: .permanent(code: "result-too-large"), observedAt: observedAt)
+        jobID: claim.jobID, token: claim.token, outcome: .permanent(code: "result-too-large"), observedAt: finishedAt)
     }
-    _ = try await mutate(finish, requestID: requestID, until: nil)
+    _ = try await mutate(finish, requestID: requestID, until: finishDeadline)
   }
 
   private func renew(
-    _ claim: ClaimedJob, confirmed: borrowing Mutex<ContinuousClock.Instant>,
-    until attemptDeadline: ContinuousClock.Instant
+    _ claim: ClaimedJob, observedAt: Int64, local: borrowing Mutex<LocalAttempt>
   ) async {
-    var previous = claim.expiresAt
-    let interval = Duration.milliseconds(Self.leaseMilliseconds / 3)
-    var nextRenewal = confirmed.withLock { $0 } - interval * 2
-    while previous < claim.attemptDeadline, !Task.isCancelled {
-      let deadline = confirmed.withLock { $0 }
+    var revision: UInt64 = 1
+    var expiresAt = claim.expiresAt
+    var attemptDeadline = claim.attemptDeadline
+    var lastSent: JobProgressValue?
+    let policy = claim.attemptPolicy
+    func cadence(_ window: Int64) -> Duration {
+      .milliseconds(min(Self.leaseMilliseconds, window)) / 3
+    }
+    var interval = cadence(policy.initialMilliseconds)
+    let claimStarted = local.withLock { $0.deadline } - .milliseconds(expiresAt - observedAt)
+    var localLimit = claimStarted + .milliseconds(attemptDeadline - observedAt)
+    var nextRenewal = claimStarted + interval
+    while !Task.isCancelled {
+      let deadline = local.withLock { $0.deadline }
       do {
-        try await Task.sleep(until: min(nextRenewal, deadline))
-        // The leader samples its clock after this instant. Include request and acknowledgment latency in the lease.
+        // A final scheduled tick can land at expiry. While the policy already caps the lease,
+        // wake once on the next advance; the independent lease watchdog cancels this wait at expiry.
+        if case .whileProgressing = policy, expiresAt == attemptDeadline, nextRenewal >= deadline - interval / 2 {
+          let (signal, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingOldest(0))
+          let waiting = local.withLock {
+            guard $0.progress == lastSent else { return false }
+            $0.progressWaiter = wake
+            return true
+          }
+          if waiting {
+            var iterator = signal.makeAsyncIterator()
+            _ = await iterator.next()
+            local.withLock { $0.progressWaiter = nil }
+            try Task.checkCancellation()
+          }
+        } else {
+          try await Task.sleep(until: min(nextRenewal, deadline))
+        }
+        // Start the local clock before asking the leader for its time, so network latency consumes lease time.
         let started = ContinuousClock.now
         guard started < deadline else { return }
         nextRenewal = started + interval
+        let sample = local.withLock { $0.progress }
+        if expiresAt == attemptDeadline && sample == lastSent {
+          if case .fixedTimeout = policy {
+            try await Task.sleep(until: deadline)
+            return
+          }
+          continue
+        }
         let now = try await leaderTime(until: deadline)
-        guard ContinuousClock.now < deadline, now < claim.attemptDeadline else { return }
-        let expiresAt = min(now + Self.leaseMilliseconds, claim.attemptDeadline)
-        guard expiresAt > previous else { continue }
-        let outcome = try await mutate(
-          .renew(jobID: claim.jobID, token: claim.token, expiresAt: expiresAt), requestID: UUID(), until: deadline)
-        guard case .accepted = outcome else { return }
-        let estimate = started + .milliseconds(expiresAt - now)
-        let accepted = confirmed.withLock {
-          Self.confirmRenewal(deadline: &$0, estimate: estimate, attemptDeadline: attemptDeadline, acknowledgedAt: .now)
+        guard ContinuousClock.now < deadline, now < expiresAt else { return }
+        let advanced = sample != lastSent ? sample : nil
+        let window = advanced.flatMap { policy.stallMilliseconds(for: $0.stage) }
+        let proposedLimit = window.map { started + .milliseconds($0) } ?? localLimit
+        // The leader can commit a shorter deadline even if the renewal reply never reaches us.
+        let until = local.withLock {
+          $0.shorten(to: proposedLimit)
+          return $0.deadline
+        }
+        let renewal = JobMutation.renew(
+          jobID: claim.jobID, token: claim.token, expectedRevision: revision, expectedExpiresAt: expiresAt,
+          observedAt: now, progress: advanced)
+        let requestID = UUID()
+        let outcome: StoreOutcome
+        while true {
+          do {
+            outcome = try await mutate(renewal, requestID: requestID, until: until)
+            break
+          } catch is CancellationError {
+            return
+          } catch {
+            guard !stopped, ContinuousClock.now < until else { return }
+            try await Task.sleep(until: min(until, .now + .milliseconds(250)))
+          }
+        }
+        guard case .renewed(let nextRevision, let expiry, let limit) = outcome,
+          expiry > now, expiry <= limit
+        else { return }
+        let accepted = local.withLock {
+          if nextRevision == revision { return ContinuousClock.now < $0.deadline }
+          return Self.confirmRenewal(
+            deadline: &$0.deadline, estimate: started + .milliseconds(min(expiry - now, Self.leaseMilliseconds)),
+            attemptDeadline: proposedLimit, acknowledgedAt: .now)
         }
         guard accepted else { return }
-        previous = expiresAt
+        revision = nextRevision
+        expiresAt = expiry
+        attemptDeadline = limit
+        localLimit = proposedLimit
+        lastSent = sample
+        if let window { interval = cadence(window) }
+        nextRenewal = started + interval
       } catch is CancellationError {
         return
       } catch {
         if stopped { return }
+        try? await Task.sleep(until: min(deadline, .now + min(interval, .milliseconds(250))))
       }
     }
-    // The store already granted the final renewal. Keep the handler running through its confirmed lease.
-    try? await Task.sleep(until: confirmed.withLock { $0 })
   }
 
   static func confirmRenewal(
@@ -386,8 +506,8 @@ actor StoreClient: NodeStoreClient {
     attemptDeadline: ContinuousClock.Instant, acknowledgedAt: ContinuousClock.Instant
   ) -> Bool {
     guard acknowledgedAt < deadline else { return false }
-    // Each estimate is a lower bound. A slower clock request can produce a shorter one.
-    deadline = max(deadline, min(estimate, attemptDeadline))
+    // Both bounds are confirmed by the store. A slower clock request can produce a shorter estimate.
+    deadline = min(max(deadline, estimate), attemptDeadline)
     return true
   }
 }

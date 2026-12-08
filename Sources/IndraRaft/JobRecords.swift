@@ -31,7 +31,9 @@ enum JobMutation: Codable, Equatable, Sendable {
   case claim(
     jobID: UUID, workerID: UUID, expectedAttempts: UInt32, observedAt: UnixMilliseconds,
     expiresAt: UnixMilliseconds, attemptDeadline: UnixMilliseconds)
-  case renew(jobID: UUID, token: UInt64, expiresAt: UnixMilliseconds)
+  case renew(
+    jobID: UUID, token: UInt64, expectedRevision: UInt64, expectedExpiresAt: UnixMilliseconds,
+    observedAt: UnixMilliseconds, progress: JobProgressValue?)
   case finish(jobID: UUID, token: UInt64, outcome: AttemptOutcome, observedAt: UnixMilliseconds)
   case expire(jobID: UUID, token: UInt64, expectedRevision: UInt64, observedAt: UnixMilliseconds)
 
@@ -41,13 +43,25 @@ enum JobMutation: Codable, Equatable, Sendable {
   }
 }
 
+struct LeaseProgress: Codable, Equatable, Sendable {
+  let value: JobProgressValue
+  let lastAdvancedAt: UnixMilliseconds
+}
+
 struct JobLease: Codable, Equatable, Sendable {
   let workerID: UUID
   let token: UInt64
   var revision: UInt64
   let startedAt: UnixMilliseconds
   var expiresAt: UnixMilliseconds
-  let attemptDeadline: UnixMilliseconds
+  var attemptDeadline: UnixMilliseconds
+  var progress: LeaseProgress?
+
+  static func deadline(from time: UnixMilliseconds, after milliseconds: Int64) -> UnixMilliseconds {
+    precondition(milliseconds > 0)
+    let (deadline, overflow) = time.addingReportingOverflow(milliseconds)
+    return overflow ? .max : deadline
+  }
 }
 
 struct JobExpiry: Codable, Equatable, Sendable {
@@ -77,6 +91,17 @@ struct StoredJob: Codable, Equatable, Sendable {
   let submission: JobSubmission
   let attempts: UInt32
   let state: StoredJobState
+
+  var summary: JobSummary {
+    JobSummary(name: submission.name, version: submission.version, attempts: attempts, state: state)
+  }
+}
+
+struct JobSummary: Codable, Equatable, Sendable {
+  let name: String
+  let version: UInt32
+  let attempts: UInt32
+  let state: StoredJobState
 }
 
 struct ClaimedJob: Codable, Equatable, Sendable {
@@ -86,11 +111,13 @@ struct ClaimedJob: Codable, Equatable, Sendable {
   let token: UInt64
   let expiresAt: UnixMilliseconds
   let attemptDeadline: UnixMilliseconds
+  let attemptPolicy: StoredJobAttemptPolicy
 }
 
 enum StoreOutcome: Codable, Equatable, Sendable {
   case accepted
   case claimed(ClaimedJob)
+  case renewed(revision: UInt64, expiresAt: UnixMilliseconds, attemptDeadline: UnixMilliseconds)
   case conditionFailed
   case rejected(String)
   case stale
