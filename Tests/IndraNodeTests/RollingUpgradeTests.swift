@@ -10,7 +10,7 @@ import _NIOFileSystem
 @Suite(.timeLimit(.minutes(2)))
 struct RollingUpgradeTests {
   @Test func rollsFollowersThenLeaderWhileTheSurvivorsCommit() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     let environment = ProcessInfo.processInfo.environment
     let baseline = environment["INDRA_UPGRADE_CURRENT"]
     let candidate = environment["INDRA_UPGRADE_TARGET"]

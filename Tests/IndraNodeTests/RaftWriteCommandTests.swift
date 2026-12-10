@@ -8,7 +8,7 @@ import _NIOFileSystem
 
 struct RaftWriteCommandTests {
   @Test func raftWritesRequireARequestIDAndReuseItsReceipt() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in

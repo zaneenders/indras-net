@@ -17,7 +17,7 @@ import SystemPackage
 @Suite(.timeLimit(.minutes(1)))
 final class DaemonRestartTests {
   @Test func initializeAndConfigureThroughCLI() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -104,7 +104,7 @@ final class DaemonRestartTests {
   }
 
   @Test func configureAndDaemonRejectMalformedSavedSettings() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -145,7 +145,7 @@ final class DaemonRestartTests {
   }
 
   @Test func daemonLoadsConfiguredFileServicesOnEachStart() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -195,7 +195,7 @@ final class DaemonRestartTests {
 
   @Test(arguments: [false, true])
   func serviceDiscoveryRecoversAfterDaemonCrash(changePort: Bool) async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     let files = FileSystem.shared
 
     let root = try await files.createTemporaryDirectory(template: "/tmp/indra-restart-XXXXXXXX")
@@ -256,18 +256,18 @@ struct DaemonProcess: Sendable {
   var config: String { directory.appending("config.json").string }
   var socket: String { directory.appending("control.sock").string }
 
-  static func builtExecutable() async throws -> FilePath {
+  static func builtExecutable(named name: String) async throws -> FilePath {
     #if os(macOS)
     let products = Bundle(for: DaemonRestartTests.self).bundleURL.deletingLastPathComponent()
     #else
     let products = URL(filePath: CommandLine.arguments[0]).deletingLastPathComponent()
     #endif
-    let executable = FilePath(products.path).appending("indra")
+    let executable = FilePath(products.path).appending(name)
     let info = try await FileSystem.shared.info(forFileAt: executable, infoAboutSymbolicLink: false)
     try #require(
       info?.type == .regular
         && info?.permissions.isDisjoint(with: [.ownerExecute, .groupExecute, .otherExecute]) == false,
-      "Missing built CLI at \(executable)")
+      "Missing executable at \(executable)")
     return executable
   }
 
@@ -302,9 +302,13 @@ struct DaemonProcess: Sendable {
       output: .fileDescriptor(.init(rawValue: log.rawValue), closeAfterSpawningProcess: false),
       error: .combinedWithOutput
     ) { process in
-      let status = try await waitForJSON("daemon readiness", arguments: ["status"], as: NodeStatus.self) {
-        $0.node.id == id
-      }
+      let status = try await waitFor(
+        "daemon readiness",
+        sample: { timeout in
+          guard case .status(let status) = try await NodeControl.request(.status, socket: socket, timeout: timeout)
+          else { throw IndraError("Expected daemon status") }
+          return status
+        }, matching: { $0.node.id == id })
       let value = try await body(status.node)
       await process.teardown(using: [
         .send(signal: signal, toProcessGroup: false, allowedDurationToNextStep: .seconds(2))

@@ -9,7 +9,7 @@ import _NIOFileSystem
 @Suite(.timeLimit(.minutes(1)))
 struct RaftVoterReplacementTests {
   @Test func replacesFailedLeaderAndKeepsRetiredVoterOut() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     let files = FileSystem.shared
     let root = try await files.createTemporaryDirectory(template: "/tmp/indra-raft-XXXXXXXX")
     do {
@@ -129,14 +129,14 @@ extension DaemonProcess {
     return daemon
   }
 
-  fileprivate func raftStatus(timeout: Duration) async throws -> RaftStatus {
+  func raftStatus(timeout: Duration) async throws -> RaftStatus {
     let reply = try await NodeControl.command(
       RaftStatus.serviceName, input: RaftRequest.status, returning: RaftReply.self, socket: socket, timeout: timeout)
     guard case .status(let status) = reply else { throw IndraError("Expected Raft status, got \(reply)") }
     return status
   }
 
-  fileprivate func waitForRaftStatus(_ phase: String, matching: (RaftStatus) -> Bool) async throws -> RaftStatus {
+  func waitForRaftStatus(_ phase: String, matching: (RaftStatus) -> Bool) async throws -> RaftStatus {
     try await waitFor(
       phase,
       sample: { timeout in
@@ -154,7 +154,7 @@ extension DaemonProcess {
 }
 
 extension RaftStatus {
-  fileprivate func hasStableVoters(_ voters: [String]) -> Bool {
+  func hasStableVoters(_ voters: [String]) -> Bool {
     configuration?.voters == voters && configuration?.previousVoters == nil
   }
 }

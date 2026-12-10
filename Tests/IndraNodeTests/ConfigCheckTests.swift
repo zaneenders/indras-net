@@ -6,7 +6,7 @@ import _NIOFileSystem
 
 struct ConfigCheckTests {
   @Test func configureReportsActualReloadRestartAndNoOpChanges() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -39,7 +39,7 @@ struct ConfigCheckTests {
   }
 
   @Test func checkAcceptsEveryRaftModeWithoutTouchingFilesOrCreatingServices() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
@@ -73,7 +73,7 @@ struct ConfigCheckTests {
   }
 
   @Test func checkRejectsMalformedStagedFilesAndLeavesThemUnchanged() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in

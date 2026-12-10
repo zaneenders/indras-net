@@ -197,11 +197,20 @@ let package = Package(
       swiftSettings: sharedSwiftSettings
     ),
     .plugin(name: "GitBuildPlugin", capability: .buildTool()),
+    .executableTarget(
+      name: "IndraJobTestNode",
+      dependencies: [
+        "IndraNode",
+        .product(name: "UnixSignals", package: "swift-service-lifecycle")
+      ],
+      path: "Tests/IndraJobTestNode",
+      swiftSettings: sharedSwiftSettings
+    ),
     .testTarget(
       name: "IndraNodeTests",
       dependencies: [
-        "IndraNode", "IndraHealth", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu", "TCPActorSystem",
-        "Networking",
+        "IndraNode", "IndraHealth", "IndraJobTestNode", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu",
+        "TCPActorSystem", "Networking",
         .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "Subprocess", package: "swift-subprocess"),

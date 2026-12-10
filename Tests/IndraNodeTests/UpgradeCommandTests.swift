@@ -8,7 +8,7 @@ import _NIOFileSystem
 
 struct UpgradeCommandTests {
   @Test func preflightUsesMetadataWithoutStartingADaemonOrWritingItsInputs() async throws {
-    let executable = try await DaemonProcess.builtExecutable()
+    let executable = try await DaemonProcess.builtExecutable(named: "indra")
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
     ) { _, root in
