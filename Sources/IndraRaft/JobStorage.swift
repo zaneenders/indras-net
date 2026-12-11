@@ -364,6 +364,15 @@ extension RaftStorage {
     try await tree.withReadSnapshot { view in try await Self.job(id, in: view) }
   }
 
+  func isQueued(_ id: UUID, attempts: UInt32, at time: UnixMilliseconds) async throws -> Bool {
+    guard let row = try await tree.value(for: JobPartition.jobState.rawValue, sortKey: id.uuidString) else {
+      return false
+    }
+    guard case .job(.state(let count, let state)) = row else { throw RaftServiceError.invalidState }
+    guard case .queued(let eligibleAt) = state else { return false }
+    return count == attempts && eligibleAt <= time
+  }
+
   func leaseExpiry(for id: UUID, token: UInt64) async throws -> UnixMilliseconds? {
     guard
       case .job(.state(_, .running(let lease))) = try await tree.value(

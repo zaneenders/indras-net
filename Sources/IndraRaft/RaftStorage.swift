@@ -102,7 +102,7 @@ struct RaftStorage: Sendable {
   }
 
   enum Record: DiskBTreeValue {
-    static let diskSchemaID = "indras:raft-service:v3"
+    static let diskSchemaID = "indras:raft-service:v4"
 
     case header(Header)
     case log(LogEntry)
@@ -192,7 +192,9 @@ struct RaftStorage: Sendable {
       }
 
       let base = header.baseIndex
-      guard header.initialMembership.map(ReplicationLimits.supports) != false else { throw RaftServiceError.invalidState }
+      guard header.initialMembership.map(ReplicationLimits.supports) != false else {
+        throw RaftServiceError.invalidState
+      }
       let available = ReplicationLimits.availableEntryBytes(for: [node])
       guard base <= applied, applied <= header.commitIndex, header.commitIndex <= header.lastIndex,
         header.lastIndex < LogIndex.max

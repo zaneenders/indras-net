@@ -132,14 +132,12 @@ distributed actor RaftService {
       let bootstrapNode = UUID(uuidString: command.group.bootstrapNode)
     else { throw RaftServiceError.wrongReplica }
     guard await client.hasJobHandlers else { throw IndraError("This daemon has no registered job handlers") }
-    guard
-      case .status(let status) = try await transport.forward(
-        RaftForward(peer: nil, group: command.group, request: .status), until: nil),
-      let configuration = status.configuration
-    else { throw RaftServiceError.invalidState }
-    guard configuration.previousVoters == nil else { throw StoreMembershipError.changeInProgress }
-    let id = command.node.uuidString
-    if configuration.voters.contains(id) || configuration.readers.contains(id) {
+    // Local status can predate admission. Only a quorum read can establish that no removal is needed.
+    let query = RaftForward(peer: nil, group: command.group, request: .isMember(command.node))
+    guard case .isMember(let member) = try await transport.forward(query, until: nil) else {
+      throw RaftServiceError.invalidState
+    }
+    if member {
       let request = RaftRequest.changeMembership(.drop([command.node]), requestID: command.requestID)
       let reply = try await transport.forward(
         RaftForward(peer: nil, group: command.group, request: request), until: nil)

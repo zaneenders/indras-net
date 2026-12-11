@@ -31,7 +31,9 @@ struct JobStorageTests {
       guard case .candidate(let claim?) = try await host.execute(.prepareClaim(capability, workerID: worker)),
         case .store(.claimed(let grant)) = try await host.execute(.jobMutation(claim, requestID: UUID()))
       else { throw RaftServiceError.invalidState }
-      _ = try await host.execute(.jobMutation(claim, requestID: UUID()))
+      let premature = JobMutation.expire(
+        jobID: job.id, token: grant.token, expectedRevision: 1, observedAt: grant.expiresAt - 1)
+      _ = try await host.execute(.jobMutation(premature, requestID: UUID()))
       _ = try await host.execute(
         .jobMutation(
           .finish(
@@ -45,7 +47,8 @@ struct JobStorageTests {
       #expect(
         entries.map(\.operation) == [
           .job("finish \(job.id)", id: job.id, action: .finish(token: grant.token, outcome: "succeeded")),
-          claimOperation, claimOperation, batchOperation, batchOperation
+          .job("expire \(job.id)", id: job.id, action: .expire(token: grant.token)),
+          claimOperation, batchOperation, batchOperation
         ])
       #expect(entries.map(\.result) == ["accepted", "stale", "claimed", "rejected", "accepted"])
     }
@@ -319,6 +322,42 @@ struct JobStorageTests {
     }
   }
 
+  @Test func concurrentClaimantsAppendOnlyTheWinningRequest() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, path in
+      let host = try await RaftHost.open(
+        in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
+      defer { await host.stop() }
+      let job = Self.job(id: UUID(), name: "image", notBefore: 0, attempts: 1)
+      #expect(try await host.execute(.jobMutation(.enqueue(job), requestID: UUID())) == .store(.accepted))
+      let capability = JobCapability(queue: job.queue, name: job.name, version: job.version)
+      var requests: [RaftRequest] = []
+      for _ in 0..<32 {
+        guard case .candidate(let claim?) = try await host.execute(.prepareClaim(capability, workerID: UUID()))
+        else { throw RaftServiceError.invalidState }
+        requests.append(.jobMutation(claim, requestID: UUID()))
+      }
+      let before = try await host.inspectLog(before: nil).lastIndex
+      try await withThrowingTaskGroup(of: (RaftRequest, RaftReply).self) { group in
+        for request in requests {
+          group.addTask { (request, try await host.execute(request)) }
+        }
+        var winners = 0
+        for try await (request, result) in group {
+          if case .store(.claimed) = result {
+            winners += 1
+            #expect(try await host.execute(request) == result)
+          } else {
+            #expect(result == .store(.stale))
+          }
+        }
+        #expect(winners == 1)
+      }
+      #expect(try await host.inspectLog(before: nil).lastIndex == before + 1)
+    }
+  }
+
   @Test func expiredClaimLeavesTheLastAttemptAvailable() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
@@ -455,8 +494,9 @@ struct JobStorageTests {
       let worker = UUID()
       let first = try await prepare(worker: UUID())
       let second = try await prepare(worker: worker)
+      let firstID = UUID()
       guard case .claim(_, _, 0, let observed, let expiry, let deadline) = second,
-        case .store(.claimed(let grant)) = try await host.execute(.jobMutation(first, requestID: UUID()))
+        case .store(.claimed(let grant)) = try await host.execute(.jobMutation(first, requestID: firstID))
       else { throw RaftServiceError.invalidState }
       let retry = JobMutation.finish(
         jobID: job.id, token: grant.token, outcome: .retryable(code: "retry"), observedAt: observed)
@@ -476,13 +516,18 @@ struct JobStorageTests {
           in: path, node: "leader", cluster: "test", storeID: "store", mode: .bootstrap, beforeSnapshotCommit: nil)
         #expect(try await host.inspectLog(before: nil).entries.first?.result == "stale")
       }
+      let before = try await host.inspectLog(before: nil)
       #expect(try await host.execute(stale) == .store(.stale))
+      #expect(try await host.inspectLog(before: nil) == before)
       #expect(try await host.execute(.jobStatus(job.id)) == queued)
       let changed = JobMutation.claim(
         jobID: job.id, workerID: worker, expectedAttempts: 1, observedAt: observed, expiresAt: expiry,
         attemptDeadline: deadline)
-      await #expect(throws: RaftServiceError.requestConflict) {
-        try await host.execute(.jobMutation(changed, requestID: staleID))
+      // Only committed proposals reserve their request IDs, including a stale entry replayed during recovery.
+      for reserved in recoverBeforeApplying ? [firstID, staleID] : [firstID] {
+        await #expect(throws: RaftServiceError.requestConflict) {
+          try await host.execute(.jobMutation(changed, requestID: reserved))
+        }
       }
       let fresh = try await prepare(worker: worker)
       guard case .store(.claimed(let next)) = try await host.execute(.jobMutation(fresh, requestID: UUID())) else {

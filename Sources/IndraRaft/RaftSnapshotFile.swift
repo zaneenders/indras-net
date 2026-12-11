@@ -7,7 +7,7 @@ import _NIOFileSystem
 
 struct RaftSnapshotFile: Sendable {
   // The header is followed by retired voters, values, receipts, blob records, job rows, and the footer.
-  static let formatVersion = 6
+  static let formatVersion = 7
   private static let bufferBytes = 64 * 1024
   // Values come from a bounded Raft command. Allow space for the snapshot envelope.
   private static let maximumRecordBytes = ReplicationLimits.maximumPayloadBytes + 4096

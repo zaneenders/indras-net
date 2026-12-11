@@ -9,16 +9,19 @@ import _NIOFileSystem
 package distributed actor BlobService {
   package typealias ActorSystem = TCPActorSystem
   private let hostID: UUID
+  private let storageID: UUID
   private let directory: FilePath
   private let journal: StagingJournal
 
   package static func serviceKey(storeID: UUID) -> ServiceKey<BlobService> {
-    ServiceKey("indra.blobs.v1." + storeID.uuidString)
+    ServiceKey("indra.blobs.v2." + storeID.uuidString)
   }
 
-  private init(actorSystem: TCPActorSystem, hostID: UUID, directory: FilePath, journal: StagingJournal) {
+  private init(actorSystem: TCPActorSystem, hostID: UUID, storageID: UUID, directory: FilePath, journal: StagingJournal)
+  {
     self.actorSystem = actorSystem
     self.hostID = hostID
+    self.storageID = storageID
     self.directory = directory
     self.journal = journal
   }
@@ -39,24 +42,40 @@ package distributed actor BlobService {
       ) { try await $0.synchronize() }
     }
     let journal = StagingJournal(parent: directory)
-    try await bind(directory, storeID: context.storeID, nodeID: context.nodeID, journal: journal)
+    let storageID = try await bind(directory, storeID: context.storeID, nodeID: context.nodeID, journal: journal)
     try await journal.recover()
     let service = BlobService(
-      actorSystem: context.actorSystem, hostID: context.nodeID, directory: directory, journal: journal)
+      actorSystem: context.actorSystem, hostID: context.nodeID, storageID: storageID, directory: directory,
+      journal: journal)
     try await context.receptionist.register(service, with: serviceKey(storeID: context.storeID))
   }
 
   // Bind the physical directory before advertising a copy under this node's identity.
-  private static func bind(_ directory: FilePath, storeID: UUID, nodeID: UUID, journal: StagingJournal) async throws {
-    let name = ".indra-blob-owner"
-    let path = directory.appending(name)
+  private static func bind(_ directory: FilePath, storeID: UUID, nodeID: UUID, journal: StagingJournal) async throws
+    -> UUID
+  {
     let owner = ByteBuffer(string: "\(storeID.uuidString)\n\(nodeID.uuidString)\n")
+    guard try await marker(in: directory, name: ".indra-blob-owner", initial: owner, journal: journal) == owner else {
+      throw IndraError("Blob directory belongs to another store or node")
+    }
+    let bytes = try await marker(
+      in: directory, name: ".indra-blob-storage-id", initial: ByteBuffer(string: UUID().uuidString), journal: journal)
+    guard let id = UUID(uuidString: String(decoding: bytes.readableBytesView, as: UTF8.self)) else {
+      throw IndraError("Invalid blob storage identity")
+    }
+    return id
+  }
+
+  private static func marker(in directory: FilePath, name: String, initial: ByteBuffer, journal: StagingJournal)
+    async throws -> ByteBuffer
+  {
+    let path = directory.appending(name)
     if try await FileSystem.shared.info(forFileAt: path, infoAboutSymbolicLink: true) == nil {
       let staged = try await StagedFile(path: path, publication: .createOnly, journal: journal)
       do {
-        try await staged.write(owner, at: 0)
+        try await staged.write(initial, at: 0)
         try await staged.commit()
-        return
+        return initial
       } catch Errno.fileExists {
         await staged.abort()
       } catch {
@@ -64,18 +83,20 @@ package distributed actor BlobService {
         throw error
       }
     }
-    try await FileSystem.shared.withDirectoryHandle(
+    return try await FileSystem.shared.withDirectoryHandle(
       atPath: directory, options: .init(followSymbolicLinks: true, closeOnExec: true)
     ) { dir in
-      try await dir.withFileHandle(
+      let bytes = try await dir.withFileHandle(
         forReadingAt: FilePath(name), options: .init(followSymbolicLinks: false, closeOnExec: true)
       ) { file in
         let info = try await file.info()
-        guard info.type == .regular, info.size == owner.readableBytes,
-          try await file.readToEnd(fromAbsoluteOffset: 0, maximumSizeAllowed: .bytes(info.size)) == owner
-        else { throw IndraError("Blob directory belongs to another store or node") }
+        guard info.type == .regular, info.size == initial.readableBytes else {
+          throw IndraError("Invalid blob directory marker \(name)")
+        }
+        return try await file.readToEnd(fromAbsoluteOffset: 0, maximumSizeAllowed: .bytes(info.size))
       }
       try await dir.synchronize()
+      return bytes
     }
   }
 
@@ -113,8 +134,11 @@ package distributed actor BlobService {
 }
 
 extension BlobService {
+  package distributed func ownedStorageID() -> UUID { storageID }
+
   private func ownedPath(_ ref: OwnedBlobRef) throws -> FilePath {
     guard ref.host == hostID else { throw BlobStoreError.invalidReference }
+    guard ref.storageID == storageID else { throw BlobStoreError.unavailable }
     return directory.appending("owned-\(ref.allocation.uuidString)-\(ref.content.sha256)-\(ref.content.byteCount)")
   }
 

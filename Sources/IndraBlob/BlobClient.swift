@@ -148,16 +148,21 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
 }
 
 extension BlobClient {
-  private func host(for ref: OwnedBlobRef) async throws -> BlobService {
+  private func host(for id: UUID) async throws -> BlobService {
     let hosts = await receptionist.services(for: key)
-    guard let host = hosts.first(where: { $0.node.id == ref.host }) else { throw BlobStoreError.unavailable }
+    guard let host = hosts.first(where: { $0.node.id == id }) else { throw BlobStoreError.unavailable }
     return try BlobService.resolve(id: host.registration.address, using: system)
+  }
+
+  package func reference(on host: UUID, allocation: UUID, content: BlobRef) async throws -> OwnedBlobRef {
+    let storageID = try await self.host(for: host).ownedStorageID()
+    return OwnedBlobRef(host: host, storageID: storageID, allocation: allocation, content: content)
   }
 
   package func put(_ ref: OwnedBlobRef, from input: OwnedBlobSource, progress: @escaping BlobTransferProgress)
     async throws
   {
-    let service = try await host(for: ref)
+    let service = try await host(for: ref.host)
     if try await service.hasOwned(ref) { return }
     let ticket = try await service.offerOwnedPut(ref, from: system.endpoint)
     guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
@@ -183,7 +188,7 @@ extension BlobClient {
   }
 
   package func get(_ ref: OwnedBlobRef, to path: String, progress: @escaping BlobTransferProgress) async throws {
-    let service = try await host(for: ref)
+    let service = try await host(for: ref.host)
     let ticket = try await service.offerOwnedGet(ref, for: system.endpoint)
     guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
       throw RPCError.invalidMessage
@@ -196,6 +201,6 @@ extension BlobClient {
   }
 
   package func release(_ ref: OwnedBlobRef) async throws {
-    try await host(for: ref).releaseOwned(ref)
+    try await host(for: ref.host).releaseOwned(ref)
   }
 }

@@ -85,7 +85,11 @@ struct MembershipReceiptTests {
       let change = RaftRequest.changeMembership(.add(learner), requestID: id)
       let first = try await RaftHost.open(
         in: path, node: node, cluster: "test", storeID: store, mode: .bootstrap, beforeSnapshotCommit: nil)
+      #expect(try await first.execute(.isMember(learner)) == .isMember(false))
       #expect(try await first.execute(change) == .membershipPending)
+      await #expect(throws: StoreMembershipError.changeInProgress) {
+        try await first.execute(.isMember(learner))
+      }
       await first.stop()
       let restored = try await RaftHost.open(
         in: path, node: node, cluster: "test", storeID: store, mode: .bootstrap, beforeSnapshotCommit: nil)
@@ -164,7 +168,8 @@ struct MembershipReceiptTests {
           leader.recordSnapshot(image.boundary.consensusSnapshot)
           leader.compactLog()
           previous = leader.persistentState
-          try await storage.persist(previous, replacing: state, bodies: [:], snapshot: .compact(image), beforeCommit: nil)
+          try await storage.persist(
+            previous, replacing: state, bodies: [:], snapshot: .compact(image), beforeCommit: nil)
         }
       }
       try await storage.close()

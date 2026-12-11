@@ -1010,6 +1010,87 @@ extension RaftForwardingTests {
     static let version: UInt32 = 1
   }
 
+  @Test func competingClaimIsRejectedBeforeTheFirstClaimCommits() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let leaderStore = root.appending("leader-store")
+      let followerStore = root.appending("follower-store")
+      for directory in [leaderStore, followerStore] { try await createPrivateDirectory(at: directory) }
+      let id = UUID()
+      let leader = try await Daemon.start(
+        name: "leader", id: id, root: root, seeds: [], storeID: id,
+        hosting: .replica(directory: leaderStore.string, startup: .bootstrap), hooks: nil)
+      defer { await leader.stop() }
+      let (started, signal) = AsyncStream<Void>.makeStream()
+      let (release, resume) = AsyncStream<Void>.makeStream()
+      let follower = try await Daemon.start(
+        name: "follower", id: UUID(), root: root, seeds: [leader.address], storeID: id,
+        hosting: .replica(directory: followerStore.string, startup: .join(bootstrapNode: id)),
+        hooks: .init(
+          beforeSnapshotReply: nil,
+          beforeBodyReceive: {
+            signal.yield(())
+            for await _ in release { break }
+          }))
+      defer { await follower.stop() }
+      _ = try await leader.forward(.changeMembership(.add(follower.node.id), requestID: UUID()), to: nil)
+      let options = JobOptions(
+        queue: "work", notBefore: .distantPast, maximumAttempts: 1, initialRetryDelay: .zero, maximumRetryDelay: .zero)
+      let job = try JobSubmission(JobID<Echo>(UUID()), input: "one", options: options)
+      let capability = JobCapability(queue: job.queue, name: job.name, version: job.version)
+      _ = try await leader.forward(.jobMutation(.enqueue(job), requestID: UUID()), to: nil)
+      let before = try await leader.raftStatus()
+      // Block replication behind an earlier write while the leader still serves requests.
+      async let write = {
+        defer { signal.finish() }
+        return try await leader.forward(.put(key: "pending", value: .string("wait"), requestID: UUID()), to: nil)
+      }()
+      defer { resume.finish() }
+      var transfers = started.makeAsyncIterator()
+      try #require(await transfers.next() != nil)
+      var claims: [RaftRequest] = []
+      for _ in 0..<2 {
+        let prepare = RaftRequest.prepareClaim(capability, workerID: UUID())
+        guard case .candidate(let claim?) = try await leader.forward(prepare, to: nil) else {
+          throw RaftServiceError.invalidState
+        }
+        claims.append(.jobMutation(claim, requestID: UUID()))
+      }
+      try await withThrowingTaskGroup(of: RaftReply.self) { group in
+        for claim in claims { group.addTask { try await leader.forward(claim, to: nil) } }
+        #expect(try await group.next() == .store(.stale))
+        #expect(try await leader.raftStatus().commitIndex == before.commitIndex)
+        resume.finish()
+        guard case .store(.claimed) = try await group.next() else { throw RaftServiceError.invalidState }
+      }
+      _ = try await write
+      #expect(try await leader.raftStatus().commitIndex == before.commitIndex + 2)
+    }
+  }
+
+  @Test func isolatedReplicaCannotStageWorkerOnlyFromLocalStatus() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let directory = root.appending("worker-store")
+      try await createPrivateDirectory(at: directory)
+      let hosting = ReplicaHosting.replica(directory: directory.string, startup: .join(bootstrapNode: UUID()))
+      let worker = try await Daemon.start(
+        name: "worker", id: UUID(), root: root, seeds: [], storeID: UUID(), hosting: hosting, hooks: nil)
+      defer { await worker.stop() }
+      try await worker.context.jobs.register(Echo.self, queue: "work", maxConcurrent: 1) { input, _ in input }
+      let group = try await RaftClient.configuredStore(socket: worker.socket)
+      let request = RaftWorkerOnly(group: group, node: worker.node.id, requestID: UUID())
+      #expect(try await worker.raftStatus().leader == nil)
+      await #expect(throws: IndraError.self) {
+        try await RaftClient.configureWorkerOnly(request, socket: worker.socket)
+      }
+      let saved = try await NodeConfiguration.load(path: worker.context.configurationPath)
+      #expect(saved.services.replicaHosting == hosting)
+    }
+  }
+
   @Test func workerOnlyConversionRetiresTheVoterAndPersistsClientHosting() async throws {
     try await FileSystem.shared.withTemporaryDirectory(
       prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)

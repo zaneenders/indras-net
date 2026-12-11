@@ -1,3 +1,4 @@
+import BTree
 import Foundation
 import IndraRuntime
 import Testing
@@ -6,6 +7,29 @@ import _NIOFileSystem
 @testable import IndraRaft
 
 struct UpgradeCompatibilityTests {
+  @Test func formatsBeforeJobAttemptPoliciesAreRejected() async throws {
+    let current = BuildCompatibility.current
+    let previous = BuildCompatibility(
+      build: current.build, configSchemaRevision: current.configSchemaRevision,
+      snapshotReadVersions: [6], snapshotWriteVersion: 6)
+    let preflight = try await UpgradePreflight.check(current: previous, target: current, snapshots: [])
+    #expect(!preflight.compatible)
+    #expect(!preflight.targetReadsCurrentSnapshots)
+    #expect(!preflight.currentReadsTargetSnapshots)
+
+    struct PreviousRecord: DiskBTreeValue {
+      static let diskSchemaID = "indras:raft-service:v3"
+    }
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: nil, options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, directory in
+      _ = try await DiskBTree<String, String, PreviousRecord>.create(in: directory)
+      await #expect(throws: DiskBTreeError.incompatibleValueSchema) {
+        try await RaftStorage.open(in: directory, node: "leader", cluster: "test", storeID: "store")
+      }
+    }
+  }
+
   @Test func metadataUsesTheSnapshotReaderAndWriterFormat() throws {
     let current = BuildCompatibility.current
     #expect(current.configSchemaRevision == NodeConfiguration.schemaRevision)

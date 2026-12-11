@@ -24,8 +24,8 @@ struct BlobStoreTests {
         try await bytes.write(
           toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
         let content = try BlobRef(sha256: digest, byteCount: Int64(bytes.count))
-        let a = OwnedBlobRef(host: id, allocation: UUID(), content: content)
-        let b = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+        let a = try await store.reference(on: id, allocation: UUID(), content: content)
+        let b = try await store.reference(on: id, allocation: UUID(), content: content)
         try await store.put(a, from: .file(source.string), progress: { _ in })
         try await store.put(b, from: .file(source.string), progress: { _ in })
         try await store.release(a)
@@ -38,7 +38,7 @@ struct BlobStoreTests {
         try await store.get(b, to: output.string, progress: { _ in })
         #expect(try Data(contentsOf: URL(fileURLWithPath: output.string)) == Data(bytes))
         if !bytes.isEmpty {
-          let racing = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+          let racing = try await store.reference(on: id, allocation: UUID(), content: content)
           let (started, start) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
           let (resume, unblock) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
           let writer = Task {
@@ -66,11 +66,58 @@ struct BlobStoreTests {
           }
         }
         // Releasing an intent before its first successful transfer must also be irreversible.
-        let pending = OwnedBlobRef(host: id, allocation: UUID(), content: content)
+        let pending = try await store.reference(on: id, allocation: UUID(), content: content)
         try await store.release(pending)
         await #expect(throws: BlobStoreError.released) {
           try await store.put(pending, from: .file(source.string), progress: { _ in })
         }
+      }
+    }
+  }
+
+  @Test func ownedReferencesStayBoundToTheirStorageAcrossDirectoryChanges() async throws {
+    try await FileSystem.shared.withTemporaryDirectory(
+      prefix: FilePath("/tmp"), options: .init(followSymbolicLinks: false, closeOnExec: true)
+    ) { _, root in
+      let id = UUID()
+      let original = root.appending("original")
+      let host = try await BlobNode.start(name: "host", id: id, storeID: id, seeds: [], storage: original, root: root)
+      defer { await host.stop() }
+      let config = host.context.configurationPath
+      let store = try await host.context.ownedBlobs
+      let source = root.appending("source")
+      try await Array("abc".utf8).write(
+        toFileAt: source, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+      let content = try BlobRef(
+        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", byteCount: 3)
+      let released = try await store.reference(on: id, allocation: UUID(), content: content)
+      let live = try await store.reference(on: id, allocation: UUID(), content: content)
+      try await store.put(live, from: .file(source.string), progress: { _ in })
+      try await store.release(released)
+      await host.stop()
+
+      try await NodeConfiguration.update(path: config) { $0.services.blobDirectory = root.appending("new").string }
+      let replacement = try await BlobNode.launch(configuration: NodeConfigurationFile(loading: config))
+      defer { await replacement.stop() }
+      let other = try await replacement.context.ownedBlobs
+      await #expect(throws: BlobStoreError.unavailable) {
+        try await other.put(released, from: .file(source.string), progress: { _ in })
+      }
+      await #expect(throws: BlobStoreError.unavailable) { try await other.release(live) }
+      let fresh = try await other.reference(on: id, allocation: live.allocation, content: content)
+      #expect(fresh.storageID != live.storageID)
+      try await other.put(fresh, from: .file(source.string), progress: { _ in })
+      let output = root.appending("output").string
+      await #expect(throws: BlobStoreError.unavailable) { try await other.get(live, to: output, progress: { _ in }) }
+      await replacement.stop()
+
+      try await NodeConfiguration.update(path: config) { $0.services.blobDirectory = original.string }
+      let restarted = try await BlobNode.launch(configuration: NodeConfigurationFile(loading: config))
+      defer { await restarted.stop() }
+      let restored = try await restarted.context.ownedBlobs
+      try await restored.get(live, to: output, progress: { _ in })
+      await #expect(throws: BlobStoreError.released) {
+        try await restored.put(released, from: .file(source.string), progress: { _ in })
       }
     }
   }
@@ -136,6 +183,9 @@ struct BlobStoreTests {
       }
       #expect(ref.byteCount == 1_200_002)
       #expect(ref.sha256 == "062dd0c05d46cdbba6cca4e5291fe9456d72b6685b6fadab51b8b3a3d9c19214")
+      let allocation = UUID()
+      let remote = try await reader.context.ownedBlobs.reference(on: firstID, allocation: allocation, content: ref)
+      #expect(try await first.context.ownedBlobs.reference(on: firstID, allocation: allocation, content: ref) == remote)
       #expect(try await blobs.put(fileAt: source.string, copies: 2) == ref)
       // The third host must be discoverable before asserting it cannot count toward this store's copies.
       while await !reader.context.receptionist.services().contains(where: {

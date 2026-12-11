@@ -23,6 +23,7 @@ enum RaftRequest: Codable, Sendable {
   case put(key: String, value: RaftValue, requestID: UUID)
   case delete(key: String, requestID: UUID)
   case changeMembership(MembershipChange, requestID: UUID)
+  case isMember(UUID)
   case status
 }
 
@@ -71,6 +72,7 @@ enum RaftReply: Codable, Sendable, Equatable {
   case blobReplicas(BlobReplicas?)
   case blobInventory(BlobInventoryPage)
   case applied(RaftWriteResult)
+  case isMember(Bool)
   case status(RaftStatus)
   case client(String)
   case notLeader(String?)
@@ -156,6 +158,7 @@ actor RaftHost {
   private var timerID: UInt64 = 0
   private var jobScheduler: Task<Void, Never>?
   private var schedulerTerm: Term?
+  private var pendingClaims: [LogIndex: UUID] = [:]
   private var scheduledJobDeadline: Int64?
   private var jobWaiters: [UUID: AsyncStream<Void>.Continuation] = [:]
   private var nextRPC: UInt64 = 0
@@ -270,6 +273,7 @@ actor RaftHost {
   }
 
   private enum ReadQuery: Sendable {
+    case isMember(UUID)
     case value(String)
     case blobReplicas(String)
     case blobInventory(UUID, StateCursor?, Int)
@@ -319,7 +323,8 @@ actor RaftHost {
       guard try await storage.hasLeaseCapacity(),
         let job = try await storage.nextReady(
           queue: capability.queue, name: capability.name, version: capability.version),
-        case .queued(let eligibleAt) = job.state, eligibleAt <= now
+        case .queued(let eligibleAt) = job.state, eligibleAt <= now,
+        !pendingClaims.values.contains(job.submission.id)
       else { return .waitForJob(watchJobs()) }
       let deadline = JobLease.deadline(from: now, after: job.submission.attemptPolicy.initialMilliseconds)
       let claim = JobMutation.claim(
@@ -333,6 +338,7 @@ actor RaftHost {
       return try await submit(.delete(key: key), id: id)
     case .changeMembership(let change, let id):
       return try await prepareMembershipChange(change, id: id)
+    case .isMember(let id): return try await prepareRead(.isMember(id))
     case .status:
       throw RaftServiceError.invalidState
     }
@@ -475,7 +481,11 @@ actor RaftHost {
       // Receipts and pending entries above still replay the original deterministic command.
       let expiry: Int64?
       switch job {
-      case .claim(_, _, _, _, let expires, let deadline): expiry = min(expires, deadline)
+      case .claim(let jobID, _, let expectedAttempts, let observed, let expires, let deadline):
+        guard !pendingClaims.values.contains(jobID),
+          try await storage.isQueued(jobID, attempts: expectedAttempts, at: observed)
+        else { return .complete(.store(.stale)) }
+        expiry = min(expires, deadline)
       case .renew(_, _, _, let expires, _, _): expiry = expires
       case .finish(let id, let token, _, _): expiry = try await storage.leaseExpiry(for: id, token: token)
       case .enqueue, .expire: expiry = nil
@@ -490,7 +500,9 @@ actor RaftHost {
       case .persist: return .persist
       case .apply(let entry, let index): return .apply(entry: entry, atIndex: index)
       case .sendAppendEntry(let peer, let args): return .sendAppendEntry(to: peer, args: args)
-      case .clientWriteAppended: return nil
+      case .clientWriteAppended(let index, _, _):
+        if case .job(.claim(let jobID, _, _, _, _, _)) = mutation { pendingClaims[index] = jobID }
+        return nil
       case .sendClientSubmitReply: throw RaftServiceError.invalidState
       }
     }
@@ -549,6 +561,9 @@ actor RaftHost {
 
   private func read(_ query: ReadQuery) async throws -> RaftReply {
     switch query {
+    case .isMember(let id):
+      let membership = try stableMembership()
+      return .isMember(membership.members.contains(id.uuidString))
     case .blobReplicas(let sha256): return try await .blobReplicas(storage.blobReplicas(of: sha256))
     case .blobInventory(let nodeID, let cursor, let limit):
       return try await .blobInventory(
@@ -593,6 +608,14 @@ actor RaftHost {
     instance.log.lazy.compactMap { $0.membership?.operation?.intent }.first { $0.id == id }
   }
 
+  private func stableMembership() throws -> ClusterMembership {
+    let current = instance.membership
+    guard !current.isJoint, current.operation?.pending != true, current == instance.committedMembership else {
+      throw StoreMembershipError.changeInProgress
+    }
+    return current
+  }
+
   private func prepareMembershipChange(_ change: MembershipChange, id: UUID) async throws -> Plan {
     let digest = change.digest(store: identity.storeID)
     if let receipt = try await storage.receipt(for: id) {
@@ -601,14 +624,11 @@ actor RaftHost {
     if instance.log.contains(where: { $0.request == RequestIdentity(client: id.uuidString, requestId: 0) }) {
       throw RaftServiceError.requestConflict
     }
-    let current = instance.membership
     if let intent = membershipIntent(for: id) {
       guard intent.digest == digest else { throw RaftServiceError.requestConflict }
       return .membership(id, digest, instance.currentTerm)
     }
-    guard !current.isJoint, current.operation?.pending != true, current == instance.committedMembership else {
-      throw StoreMembershipError.changeInProgress
-    }
+    let current = try stableMembership()
     let target = try change.target(in: current)
     let intent = MembershipIntent(
       id: id, digest: digest, oldVoters: current.voters, targetVoters: target.voters,
@@ -922,6 +942,7 @@ actor RaftHost {
             persisted = state
           case .apply(let entry, let index):
             let receipt = try await storage.apply(entry, at: index, beforeCommit: nil)
+            pendingClaims[index] = nil
             if let membership = entry.membership {
               diagnostics.applied(membership, index: index, term: entry.term)
             }
@@ -950,7 +971,7 @@ actor RaftHost {
             // The published boundary is durable. Resume cleanup with the next event.
           }
         }
-        updateJobScheduler()
+        try updateJobScheduler()
       }
     } catch {
       fail()
@@ -1327,11 +1348,19 @@ extension RaftHost {
     try Task.checkCancellation()
   }
 
-  private func updateJobScheduler() {
+  private func updateJobScheduler() throws {
     let term = instance.role == .leader ? instance.currentTerm : nil
     guard term != schedulerTerm else { return }
     stopJobScheduler()
     guard let term else { return }
+    // The ready index only reflects applied entries. Rebuild outstanding claims once when taking leadership.
+    let unapplied = instance.log.suffix(Int(instance.lastLogIndex - instance.lastApplied))
+    for (offset, entry) in unapplied.enumerated() where entry.request != nil {
+      let command = try JSONDecoder().decode(LoggedMutation.self, from: entry.command)
+      if case .job(.claim(let jobID, _, _, _, _, _)) = command {
+        pendingClaims[instance.lastApplied + LogIndex(offset) + 1] = jobID
+      }
+    }
     schedulerTerm = term
     jobScheduler = Task { [weak self] in
       while !Task.isCancelled {
@@ -1366,6 +1395,7 @@ extension RaftHost {
     jobScheduler?.cancel()
     jobScheduler = nil
     schedulerTerm = nil
+    pendingClaims.removeAll()
     scheduledJobDeadline = nil
     wakeJobWaiters()
   }

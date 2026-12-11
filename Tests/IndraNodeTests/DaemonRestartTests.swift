@@ -153,7 +153,7 @@ final class DaemonRestartTests {
       let daemon = try await DaemonProcess(executable: executable, root: root, configuration: configuration)
       let blob = root.appending("blobs").string
       let setu = root.appending("shared").string
-      let blobKey = "indra.blobs.v1." + configuration.storeID.uuidString
+      let blobKey = "indra.blobs.v2." + configuration.storeID.uuidString
       let setuKey = "indra.setu.v1"
 
       @Sendable func serviceKeys() async throws -> Set<String> {
