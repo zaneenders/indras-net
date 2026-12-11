@@ -426,15 +426,15 @@ struct DiskPager: Sendable {
     freePageIDs.append(contentsOf: batch.retiredPageIDs.lazy.filter { $0 >= firstPrivatePageID })
   }
 
-  func finish() async throws(DiskBTreeError) -> Bool {
+  func finish(schema: DiskTreeSchema) async throws(DiskBTreeError) -> Bool {
     guard !Task.isCancelled else { throw .cancelled }
-    guard pageCount != published.pageCount else { return false }
+    guard pageCount != published.pageCount || schema != published.schema else { return false }
     try await Self.performingIO {
       try await beforeCommitStep?(.syncPages)
       try await pages.synchronize()
     }
     try await publish(
-      DiskTreeManifest(rootPageID: rootPageID, pageCount: pageCount, schema: published.schema),
+      DiskTreeManifest(rootPageID: rootPageID, pageCount: pageCount, schema: schema),
       restoring: published)
     return true
   }

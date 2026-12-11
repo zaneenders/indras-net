@@ -647,7 +647,9 @@ struct JobStorageTests {
       try await draft.append(bytes)
       try await follower.sealSnapshotDraft(draft)
       let image = draft.image()
-      let incoming = try await follower.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+      let incoming = try await follower.withSnapshotHandle(image) {
+        try await RaftSnapshotFile.read(image, from: $0, version: RaftSnapshotFile.formatVersion)
+      }
       let installed = PersistentState(
         currentTerm: state.currentTerm, votedFor: nil, log: [.init(term: state.currentTerm, membership: membership)],
         commitIndex: applied, logBaseIndex: applied, snapshot: boundary.consensusSnapshot, initialMembership: membership
@@ -683,13 +685,13 @@ struct JobStorageTests {
       let next = RaftSnapshotFile.Boundary(index: applied + 1, term: state.currentTerm, membership: membership)
       let invalidDraft = try await replica.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: invalidDraft)
-      try await writer.writeBoundary(next)
+      try await writer.writeBoundary(next, version: RaftSnapshotFile.formatVersion)
       try await writer.write(JobSnapshotRow(partition: .jobLease, key: running.id.uuidString, row: .id(running.id)))
       let invalidImage = try await writer.finish(
         values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await replica.sealSnapshotDraft(invalidDraft)
       let invalidFile = try await replica.withSnapshotHandle(invalidImage) {
-        try await RaftSnapshotFile.read(invalidImage, from: $0)
+        try await RaftSnapshotFile.read(invalidImage, from: $0, version: RaftSnapshotFile.formatVersion)
       }
       let proposed = PersistentState(
         currentTerm: state.currentTerm, votedFor: nil, log: [.init(term: state.currentTerm, membership: membership)],

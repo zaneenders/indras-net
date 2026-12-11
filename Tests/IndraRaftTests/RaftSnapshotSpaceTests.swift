@@ -208,7 +208,7 @@ struct RaftSnapshotSpaceTests {
     let boundary = RaftSnapshotFile.Boundary(index: index, term: 1, membership: membership)
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
-    try await writer.writeBoundary(boundary)
+    try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
     try await writer.write(RaftSnapshotValue(key: "key", value: .string(value)))
     let image = try await writer.finish(values: 1, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)

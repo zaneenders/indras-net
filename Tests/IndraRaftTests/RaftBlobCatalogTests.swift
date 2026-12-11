@@ -66,7 +66,9 @@ struct RaftBlobCatalogTests {
       try await draft.append(bytes)
       try await follower.sealSnapshotDraft(draft)
       let image = draft.image()
-      let installed = try await follower.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+      let installed = try await follower.withSnapshotHandle(image) {
+        try await RaftSnapshotFile.read(image, from: $0, version: RaftSnapshotFile.formatVersion)
+      }
       try await follower.persist(
         compacted, replacing: empty, bodies: [:], snapshot: .install(installed), beforeCommit: nil)
       try await follower.close()

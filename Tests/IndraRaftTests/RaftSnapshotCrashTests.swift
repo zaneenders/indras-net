@@ -46,7 +46,8 @@ struct RaftSnapshotCrashTests {
         let (state, file) = try await Self.sealSnapshot(
           in: storage, at: 2, request: newRequest, value: String(repeating: "new", count: 32_768))
         if afterCommit {
-          try await storage.persist(state, replacing: previous, bodies: [:], snapshot: .install(file), beforeCommit: nil)
+          try await storage.persist(
+            state, replacing: previous, bodies: [:], snapshot: .install(file), beforeCommit: nil)
         }
         _exit(42)
       }
@@ -89,14 +90,16 @@ struct RaftSnapshotCrashTests {
     let boundary = RaftSnapshotFile.Boundary(index: index, term: 1, membership: membership)
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
-    try await writer.writeBoundary(boundary)
+    try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
     try await writer.write(RaftSnapshotValue(key: "key", value: .string(value)))
     let receipt = RaftReceipt(
       digest: Data(repeating: UInt8(index), count: 32), index: index, removed: nil, outcome: nil)
     try await writer.write(RaftSnapshotFile.Receipt(id: request, result: receipt))
     let image = try await writer.finish(values: 1, receipts: 1, blobs: 0, stateGeneration: index, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
-    let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+    let file = try await storage.withSnapshotHandle(image) {
+      try await RaftSnapshotFile.read(image, from: $0, version: RaftSnapshotFile.formatVersion)
+    }
     let state = PersistentState(
       currentTerm: boundary.term, votedFor: nil, log: [LogEntry(term: boundary.term, membership: membership)],
       commitIndex: index, logBaseIndex: index, snapshot: boundary.consensusSnapshot, initialMembership: membership)

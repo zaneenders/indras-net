@@ -56,6 +56,22 @@ package struct DiskBTree<Partition: DiskBTreeKey, SortKey: DiskBTreeKey, Value: 
       valueSchemaID: Value.diskSchemaID)
   }
 
+  /// The caller must validate legacy values before publishing the new schema.
+  package static func upgradeValueSchema(
+    in directory: FilePath, from valueSchemaID: String,
+    execute: @Sendable (inout WriteTransaction) async throws -> Void
+  ) async throws {
+    let old = DiskTreeSchema(
+      partitionOrderingID: Partition.diskOrderingID, sortKeyOrderingID: SortKey.diskOrderingID,
+      valueSchemaID: valueSchemaID)
+    try await DiskPager.withWriter(at: directory, schema: old) { pager in
+      try await Reader(view: pager.view).validateRoot()
+      var transaction = WriteTransaction(pager: pager)
+      try await execute(&transaction)
+      return ((), try await transaction.pager.finish(schema: Self.persistedSchema))
+    }
+  }
+
   package func withWriteTransaction<Result: Sendable>(
     execute: @Sendable (inout WriteTransaction) async throws -> Result
   ) async throws -> Result {
@@ -63,7 +79,7 @@ package struct DiskBTree<Partition: DiskBTreeKey, SortKey: DiskBTreeKey, Value: 
       try await Reader(view: pager.view).validateRoot()
       var transaction = WriteTransaction(pager: pager)
       let result = try await execute(&transaction)
-      let published = try await transaction.pager.finish()
+      let published = try await transaction.pager.finish(schema: schema)
       return (result, published)
     }
   }

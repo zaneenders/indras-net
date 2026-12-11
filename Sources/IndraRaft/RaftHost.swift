@@ -855,7 +855,9 @@ actor RaftHost {
     do {
       guard image.checksum == request.checksum else { throw RaftServiceError.invalidState }
       try await storage.sealSnapshotDraft(draft)
-      received = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+      received = try await storage.withSnapshotHandle(image) {
+        try await RaftSnapshotFile.read(image, from: $0, version: RaftSnapshotFile.formatVersion)
+      }
       guard received.boundary.index == request.lastIncludedIndex, received.boundary.term == request.lastIncludedTerm
       else { throw RaftServiceError.invalidState }
     } catch {

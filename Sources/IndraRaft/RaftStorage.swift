@@ -136,6 +136,22 @@ struct RaftStorage: Sendable {
   private let storeID: String
 
   static func open(in directory: FilePath, node: String, cluster: String, storeID: String) async throws -> Self {
+    let lock = try await lockDirectory(directory)
+    do {
+      let tree: Tree
+      do {
+        tree = try await Tree.open(in: directory)
+      } catch .storeNotFound {
+        tree = try await Tree.create(in: directory)
+      }
+      return Self(tree: tree, directory: directory, lock: lock, node: node, cluster: cluster, storeID: storeID)
+    } catch {
+      try? await withTaskCancellationShield { try await lock.close() }
+      throw error
+    }
+  }
+
+  static func lockDirectory(_ directory: FilePath) async throws -> ReadWriteFileHandle {
     let lock = try await FileSystem.shared.openFile(
       forReadingAndWritingAt: directory.appending("raft.lock"),
       options: .init(
@@ -151,13 +167,7 @@ struct RaftStorage: Sendable {
           throw cause
         }
       }
-      let tree: Tree
-      do {
-        tree = try await Tree.open(in: directory)
-      } catch .storeNotFound {
-        tree = try await Tree.create(in: directory)
-      }
-      return Self(tree: tree, directory: directory, lock: lock, node: node, cluster: cluster, storeID: storeID)
+      return lock
     } catch {
       try? await withTaskCancellationShield { try await lock.close() }
       throw error
@@ -204,7 +214,7 @@ struct RaftStorage: Sendable {
       if let image = header.snapshotImage {
         guard base > 0 else { throw RaftServiceError.invalidState }
         file = try await withSnapshotHandle(image) { handle in
-          let file = try await RaftSnapshotFile.read(image, from: handle)
+          let file = try await RaftSnapshotFile.read(image, from: handle, version: RaftSnapshotFile.formatVersion)
           try await RaftSnapshotFile.verifyChecksum(image, from: handle)
           return file
         }
@@ -390,7 +400,7 @@ struct RaftStorage: Sendable {
       let draft = try await createSnapshotDraft()
       do {
         var writer = RaftSnapshotFile.Writer(draft: draft)
-        try await writer.writeHeader(boundary)
+        try await writer.writeHeader(boundary, version: RaftSnapshotFile.formatVersion)
         var cursor: String?
         var count = 0
         let retired = boundary.membership.retiredVoters
@@ -466,7 +476,7 @@ struct RaftStorage: Sendable {
   ) async throws {
     let file = try await openSnapshotHandle(snapshot.image)
     defer { try? await withTaskCancellationShield { try await file.close() } }
-    var reader = try await snapshot.readEntries(from: file)
+    var reader = try await snapshot.readEntries(from: file, version: RaftSnapshotFile.formatVersion)
     for peer in snapshot.boundary.membership.retiredVoters {
       try await transaction.updateValue(.retiredVoter, for: "retiredVoter", sortKey: peer)
     }

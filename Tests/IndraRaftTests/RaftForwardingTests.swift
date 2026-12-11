@@ -469,7 +469,7 @@ struct RaftForwardingTests {
     let previous = try await storage.load().state
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
-    try await writer.writeBoundary(boundary)
+    try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
     // Control characters expand in the JSON snapshot while each value fits a B-tree record.
     let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
     for index in 0..<valueCount {
@@ -478,7 +478,9 @@ struct RaftForwardingTests {
     let image = try await writer.finish(
       values: valueCount, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
     try await storage.sealSnapshotDraft(draft)
-    let file = try await storage.withSnapshotHandle(image) { try await RaftSnapshotFile.read(image, from: $0) }
+    let file = try await storage.withSnapshotHandle(image) {
+      try await RaftSnapshotFile.read(image, from: $0, version: RaftSnapshotFile.formatVersion)
+    }
     let state = PersistentState(
       currentTerm: boundary.term, votedFor: nil, log: [LogEntry(term: boundary.term, membership: boundary.membership)],
       commitIndex: boundary.index, logBaseIndex: boundary.index, snapshot: boundary.consensusSnapshot,

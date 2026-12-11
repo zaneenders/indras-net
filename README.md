@@ -71,6 +71,8 @@ fi
 /path/to/target/indra upgrade describe --json > target-build.json
 # Compare formats before restart; repeat --snapshot for existing files (headers only, no integrity check).
 swift run indra upgrade preflight --current current-build.json --target target-build.json --snapshot /absolute/raft/raft-snapshot-UUID --json
+# Stop and back up all replicas, then migrate each schema-v3 replica before restarting the cluster.
+swift run indra upgrade raft --config /absolute/indra.json
 # List available services and their hosting nodes; add --json for actor addresses.
 swift run indra services
 # Check daemon uptime and config filesystem free space. Add --json for raw values.

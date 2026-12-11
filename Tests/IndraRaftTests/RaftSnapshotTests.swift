@@ -30,7 +30,7 @@ struct RaftSnapshotTests {
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 7, membership: membership)
       let draft = try await source.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
-      try await writer.writeBoundary(boundary)
+      try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
       let image = try await writer.finish(values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await source.sealSnapshotDraft(draft)
       let data = try await source.withSnapshotHandle(image) { file in
@@ -168,7 +168,7 @@ struct RaftSnapshotTests {
       let boundary = RaftSnapshotFile.Boundary(index: 20, term: 2, membership: membership)
       let draft = try await storage.createSnapshotDraft()
       var writer = RaftSnapshotFile.Writer(draft: draft)
-      try await writer.writeBoundary(boundary)
+      try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
       // JSON escaping makes the snapshot exceed 32 MiB while every value fits a B-tree record.
       let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
       let valueCount = 3_250
@@ -263,7 +263,9 @@ struct RaftSnapshotTests {
       let image = try await writer.finish(values: 0, receipts: 0, blobs: 0, stateGeneration: 0, catalogGeneration: 0)
       try await storage.sealSnapshotDraft(draft)
       await #expect(throws: RaftServiceError.invalidState) {
-        try await storage.withSnapshotHandle(image) { file in try await RaftSnapshotFile.read(image, from: file) }
+        try await storage.withSnapshotHandle(image) { file in
+          try await RaftSnapshotFile.read(image, from: file, version: RaftSnapshotFile.formatVersion)
+        }
       }
       let report = try await UpgradePreflight.check(
         current: .current, target: .current,

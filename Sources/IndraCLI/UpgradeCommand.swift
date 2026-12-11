@@ -4,8 +4,20 @@ import IndraRaft
 
 struct Upgrade: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
-    abstract: "Inspect build and snapshot compatibility without starting a daemon.",
-    subcommands: [Describe.self, Preflight.self])
+    abstract: "Inspect compatibility and upgrade stopped Raft replicas.",
+    subcommands: [Describe.self, Preflight.self, Raft.self])
+
+  struct Raft: AsyncParsableCommand {
+    static let configuration = CommandConfiguration(
+      abstract: "Convert a stopped Raft replica from disk schema v3 to v4.")
+    @Option(help: "Configuration of the stopped replica.") var config: String
+
+    func run() async throws {
+      let file = try await NodeConfigurationFile(loading: config)
+      let upgraded = try await RaftUpgrade.replica(file.configuration)
+      print(upgraded ? "Raft replica upgraded to disk schema v4." : "Raft replica already uses disk schema v4.")
+    }
+  }
 
   struct Describe: AsyncParsableCommand {
     static let configuration = CommandConfiguration(abstract: "Describe this binary's config and snapshot formats.")
