@@ -27,6 +27,7 @@ package actor NodeRuntime {
   private let configurationPath: String
   private let peerHistoryPath: String?
   private var peerHistory: PeerHistory
+  private var retirementOffsets: [UUID: Int] = [:]
   private var peerHistoryNeedsSave = false
   private var peerHistorySaveAttempt: ContinuousClock.Instant?
   private var peerHistorySave: Task<Void, Never>?
@@ -148,7 +149,8 @@ package actor NodeRuntime {
         }
         return $0.node.id.uuidString < $1.node.id.uuidString
       },
-      seeds: configuration.seeds, configurationError: configurationError, discoveryErrors: discoveryErrors)
+      seeds: configuration.seeds, retiredIDs: peerHistory.retiredIDs,
+      configurationError: configurationError, discoveryErrors: discoveryErrors)
   }
 
   package func monitor() -> MonitorSnapshot {
@@ -288,7 +290,43 @@ package actor NodeRuntime {
       throw IndraError("Remove \(seed) from the configured seeds first")
     }
 
+    applyRetirements(ids, members: members, addresses: addresses)
+    await savePeerHistory(force: true)
+    if let error = discoveryErrors["peer-history"] {
+      throw IndraError("Retired in memory but could not save peer history: \(error)")
+    }
+  }
+
+  // A returning daemon can learn retirements even if it missed the original command.
+  // Rotate bounded pages independently so different probe rates cannot starve a peer.
+  private func retirementPage(for peer: UUID) -> RetirementPage? {
+    guard let ids = peerHistory.retiredIDs, !ids.isEmpty else { return nil }
+    let offset = (retirementOffsets[peer] ?? 0) % ids.count
+    let page = Array(ids.dropFirst(offset).prefix(RetirementPage.limit))
+    retirementOffsets[peer] = offset + page.count == ids.count ? nil : offset + page.count
+    return RetirementPage(storeID: configuration.storeID, ids: page)
+  }
+
+  private func mergeRetirements(_ page: RetirementPage, from sender: UUID) {
+    guard page.storeID == configuration.storeID, page.ids.count <= RetirementPage.limit else { return }
+    var ids = Set(page.ids.filter { $0 != identity.id && $0 != sender && !peerHistory.isRetired($0) })
+    guard !ids.isEmpty else { return }
+    let seeds = Set(configuration.seeds)
+    let members = status().members.filter { ids.contains($0.node.id) }
+    for member in members where member.state != .unreachable || seeds.contains(member.node.address) {
+      ids.remove(member.node.id)
+    }
+    for saved in peerHistory.peers where seeds.contains(saved.address) { ids.remove(saved.id) }
+    guard !ids.isEmpty else { return }
+    let removed = members.filter { ids.contains($0.node.id) }
+    let addresses = Set(removed.map(\.node.address))
+      .union(peerHistory.peers.filter { ids.contains($0.id) }.map(\.address))
+    applyRetirements(ids, members: removed, addresses: addresses)
+  }
+
+  private func applyRetirements(_ ids: Set<UUID>, members: [Member], addresses: Set<PeerAddress>) {
     peerHistory.retire(ids)
+    for id in ids { retirementOffsets[id] = nil }
     peerHistoryNeedsSave = true
     for member in members {
       peers.retire(member.node)
@@ -297,10 +335,6 @@ package actor NodeRuntime {
     for address in addresses {
       bootstraps[address]?.task?.cancel()
       discoveryErrors[address.description] = nil
-    }
-    await savePeerHistory(force: true)
-    if let error = discoveryErrors["peer-history"] {
-      throw IndraError("Retired in memory but could not save peer history: \(error)")
     }
   }
 
@@ -388,7 +422,8 @@ package actor NodeRuntime {
         target: node, incarnation: incarnation, payload: [], sequenceNumber: sequenceNumber)
       record(message.probe, direction: .inbound, peer: message.node.address)
       record(response, direction: .outbound, peer: message.node.address, roundTripMilliseconds: nil)
-      return MembershipReply(version: 1, cluster: configuration.cluster, node: node, response: response)
+      return MembershipReply(
+        version: 1, cluster: configuration.cluster, node: node, retirements: nil, response: response)
     }
     if case .pingRequest(let target, _, _) = message.probe {
       try target.validate()
@@ -458,7 +493,14 @@ package actor NodeRuntime {
     }
     await updateServices()
     record(response, direction: .outbound, peer: message.node.address, roundTripMilliseconds: nil)
-    return MembershipReply(version: 1, cluster: configuration.cluster, node: identity, response: response)
+    let retirements: RetirementPage?
+    switch message.probe {
+    case .ping: retirements = retirementPage(for: message.node.id)
+    case .pingRequest: retirements = nil
+    }
+    return MembershipReply(
+      version: 1, cluster: configuration.cluster, node: identity,
+      retirements: retirements, response: response)
   }
 
   var identity: NodeIdentity {
@@ -809,6 +851,10 @@ package actor NodeRuntime {
       if update.identityChanged { noteIdentityChange(reply.node.swimNode) }
       for previous in update.retired {
         if case .applied(let change) = swim.confirmDead(node: previous.swimNode) { record(change) }
+      }
+      // Only accept these on direct replies after checking the endpoint and the sequence number.
+      if case .ping = probe, let page = reply.retirements {
+        mergeRetirements(page, from: reply.node.id)
       }
       learn(reply.response.payload, from: reply.node)
       if case .ack = reply.response, isCurrent(reply.response.target) { rememberAlive(reply.response.target) }

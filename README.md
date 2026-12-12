@@ -20,6 +20,12 @@ swift build --product IndraDemo
 ```sh
 # Run tests, including a three-voter rolling restart.
 swift test
+# Copy the example and set the store, node IDs, trusted build and restart commands, and SSH aliases (null for local).
+cp Examples/rollout.json /tmp/fleet.json
+# Build, stage, and check every configured host from a clean checkout.
+swift Scripts/rollout.swift --check /tmp/fleet.json
+# Restart one daemon at a time and restore the previous binary on a failed health check.
+swift Scripts/rollout.swift --apply /tmp/fleet.json
 # Roll from an earlier compatible build to the local build; set INDRA_UPGRADE_TARGET for a separate candidate.
 INDRA_UPGRADE_CURRENT=/absolute/current/indra swift test --filter RollingUpgradeTests
 # Exercise two specific builds.
@@ -57,7 +63,7 @@ swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --
 swift run indra daemon
 # List cluster members and their SWIM states.
 swift run indra nodes
-# Permanently retire unreachable SWIM peers on each daemon without changing Raft membership.
+# Retire unreachable peer IDs across the cluster without changing Raft membership.
 swift run indra retire NODE_UUID [NODE_UUID ...]
 # Monitor membership, probes, and builds. Press S for the selected node’s services or use --json for one snapshot.
 swift run indra monitor

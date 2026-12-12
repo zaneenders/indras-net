@@ -21,7 +21,7 @@ import Testing
     }
     let status = NodeStatus(
       node: original.node, cluster: "test", members: members + [Member(node: original.node, state: .alive)],
-      seeds: [], configurationError: nil, discoveryErrors: [:])
+      seeds: [], retiredIDs: nil, configurationError: nil, discoveryErrors: [:])
     let health = RolloutHealth.collect(status: status, groups: nil)
     #expect(health.builds.count == 4)
     #expect(health.builds.reduce(0) { $0 + $1.runningNodes } == 2)
@@ -46,7 +46,7 @@ import Testing
     }
     func show(_ peers: [Member]) {
       let status = NodeStatus(
-        node: fixture.node, cluster: fixture.cluster, members: peers, seeds: [], configurationError: nil,
+        node: fixture.node, cluster: fixture.cluster, members: peers, seeds: [], retiredIDs: nil, configurationError: nil,
         discoveryErrors: [:])
       screen.model.apply(reading(status: status, uptime: 1, inbound: 0, outbound: 0, services: [], raft: nil))
     }
@@ -770,6 +770,35 @@ import Testing
     return screen
   }
 
+  @Test func servicesTabIncludesLocalAndRemoteHostsAndCyclesInBothDirections() throws {
+    let status = fixtureStatus(process: UUID())
+    let screen = MonitorScreen(socket: nil)
+    let workers = ["process", "expire"].map { name in
+      DiscoveredService(
+        node: status.node,
+        registration: ServiceRegistration(
+          key: "indra.jobs.worker.media.\(name).v1", actorType: "Worker",
+          address: ActorAddress(endpoint: status.node.endpoint, id: UUID())))
+    }
+    screen.model.apply(reading(status: status, uptime: 1, inbound: 0, outbound: 0, services: workers, raft: nil))
+    var buffer = CopyBuffer()
+    _ = screen.event(.key(.character("H"), modifiers: []), copyBuffer: &buffer)
+    #expect(screen.model.tab == .services)
+    #expect(screen.model.serviceNode == status.node)
+    #expect(screen.model.serviceSummary(screen.model.serviceHosts[0], columns: 20) == "media")
+    for size in [TerminalSize(columns: 60, rows: 22), TerminalSize(columns: 122, rows: 36)] {
+      let text = try render(screen.model, size: size)
+      #expect(text.contains("HOSTS / 4"))
+      #expect(text.contains("tower"))
+      #expect(text.contains("king-dog"))
+      #expect(text.contains("indra.jobs.worker.media.process.v1"))
+    }
+    _ = screen.event(.key(.down, modifiers: []), copyBuffer: &buffer)
+    #expect(screen.model.serviceNode == status.members[0].node)
+    _ = screen.event(.key(.character("L"), modifiers: []), copyBuffer: &buffer)
+    #expect(screen.model.tab == .swim)
+  }
+
   @Test func servicesAppearInTheSelectedPeerPanelAndFollowTheHighlightedProcess() throws {
     let status = fixtureStatus(process: UUID())
     let peer = status.members[1].node
@@ -831,7 +860,7 @@ import Testing
     }
     let status = NodeStatus(
       node: original.node, cluster: original.cluster, members: peers,
-      seeds: [], configurationError: "Test configuration error", discoveryErrors: [:])
+      seeds: [], retiredIDs: nil, configurationError: "Test configuration error", discoveryErrors: [:])
     let events = (0..<128).map { index in
       ProbeEvent(
         id: UInt64(index), uptimeSeconds: 1, direction: .inbound, kind: .ack,
@@ -881,7 +910,7 @@ import Testing
 
 @MainActor private func render(_ model: MonitorModel, size: TerminalSize) throws -> String {
   var surface = try Surface(maximumSize: size, layoutBudget: MonitorScreen.configuration.layoutBudget)
-  let tabHits = HitMap<MonitorTab>(capacity: 2)
+  let tabHits = HitMap<MonitorTab>(capacity: MonitorTab.allCases.count)
   try surface.render(size: size, content: { MonitorView(model: model, size: size, raftOverlay: nil, tabHits: tabHits) })
   var text = ""
   for y in 0..<size.rows {
@@ -905,7 +934,7 @@ private func fixtureStatus(process: UUID) -> NodeStatus {
       state: index == 2 ? .suspect : .alive)
   }
   return NodeStatus(
-    node: node, cluster: "test", members: peers, seeds: [], configurationError: nil, discoveryErrors: [:])
+    node: node, cluster: "test", members: peers, seeds: [], retiredIDs: nil, configurationError: nil, discoveryErrors: [:])
 }
 
 private func reading(

@@ -144,6 +144,75 @@ struct SocketClientTests {
     }
   }
 
+  @Test func losingTheOnlyWorkerLeavesReplicatedBlobsReadableAndJobsQueuedUntilRecovery() async throws {
+    try await withDaemon { socket, root, _ in
+      guard case .status(let status) = try await NodeControl.request(.status, socket: socket, timeout: .seconds(2))
+      else { throw IndraError("Missing store identity") }
+      var config = try await NodeConfiguration.load(path: root.appending("node.json").string)
+      config.id = UUID()
+      config.name = "worker-host"
+      config.controlSocket = root.appending("run/worker.sock").string
+      config.seeds = [status.node.address]
+      config.services = .init(
+        replicaHosting: .client(bootstrapNode: status.node.id),
+        blobDirectory: root.appending("worker-blobs").string, setuDirectory: nil)
+      let file = try await config.create(path: root.appending("worker.json").string)
+      let daemon = try await start(file)
+      defer {
+        daemon.cancel()
+        await daemon.value
+      }
+      let producer = try await IndraClient.connect(socket: socket)
+      defer { await producer.shutdown() }
+      let worker = try await IndraClient.connect(socket: config.controlSocket)
+      defer { await worker.shutdown() }
+      try await worker.jobs.register(DoubleNumber.self, queue: "media", maxConcurrent: 1) { value, _ in value * 2 }
+      let input = root.appending("source")
+      let bytes = Array("replicated media".utf8)
+      try await bytes.write(
+        toFileAt: input, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+      let blob: BlobRef
+      let deadline = ContinuousClock.now + .seconds(15)
+      while true {
+        do {
+          blob = try await producer.blobs.put(fileAt: input.string, copies: 2)
+          break
+        } catch BlobStoreError.insufficientCopies where ContinuousClock.now < deadline {
+          try await Task.sleep(for: .milliseconds(100))
+        }
+      }
+      daemon.cancel()
+      await daemon.value
+      let job = JobID<DoubleNumber>(UUID())
+      var batch = StateBatch()
+      batch.put("workspace", value: .string("updated"))
+      batch.enqueue(
+        try JobSubmission(
+          job, input: 21,
+          options: JobOptions(
+            queue: "media", notBefore: .now, maximumAttempts: 2, initialRetryDelay: .zero, maximumRetryDelay: .zero)))
+      try await producer.state.commit(batch, requestID: UUID())
+      #expect(try await producer.state.value(for: "workspace") == .string("updated"))
+      let output = root.appending("surviving-copy")
+      try await producer.blobs.get(blob, to: output.string)
+      #expect(try Data(contentsOf: URL(filePath: output.string)) == Data(bytes))
+      guard case .queued(_, 0) = try await producer.jobs.status(job) else {
+        throw IndraError("Expected queued work while the worker host was offline")
+      }
+      let restored = try await start(file)
+      defer {
+        restored.cancel()
+        await restored.value
+      }
+      let recovery = ContinuousClock.now + .seconds(20)
+      while ContinuousClock.now < recovery {
+        if case .succeeded(42, _) = try await producer.jobs.status(job) { return }
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      Issue.record("The returning worker did not finish the queued job")
+    }
+  }
+
   @Test func workerReattachesToTheSameDaemonAfterRestart() async throws {
     try await withDaemon { socket, root, daemon in
       let worker = try await IndraClient.connect(socket: socket)

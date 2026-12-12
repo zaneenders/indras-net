@@ -53,9 +53,10 @@ private func raftReports(socket: String) async -> [ServiceReport<RaftStatus>]? {
   try? await NodeControl.query(RaftStatus.serviceName, returning: RaftStatus.self, socket: socket, timeout: .seconds(1))
 }
 
-enum MonitorTab: String, Sendable {
+enum MonitorTab: String, CaseIterable, Sendable {
   case swim = "SWIM"
   case raft = "Raft"
+  case services = "Services"
 }
 
 struct MonitorModel: Sendable {
@@ -69,6 +70,7 @@ struct MonitorModel: Sendable {
   var history: [Double] = []
   var showDetails = false
   private(set) var selectedServiceIndex = 0
+  private var serviceHostID: UUID?
   private(set) var tab: MonitorTab = .swim
   var isRaftClient: Bool {
     guard let node = status?.node.id, let services else { return false }
@@ -85,10 +87,12 @@ struct MonitorModel: Sendable {
   private(set) var raftGroups: [MonitorRaftGroup]?
   private(set) var rollout: RolloutHealth?
   private(set) var buildIndex = 0
+  var runningBuilds: [RolloutHealth.BuildCount] { rollout?.builds.filter { $0.runningNodes > 0 } ?? [] }
 
   mutating func nextBuild() {
-    guard let builds = rollout?.builds, !builds.isEmpty else { return }
-    buildIndex = (buildIndex + 1) % builds.count
+    let count = runningBuilds.count
+    guard count > 0 else { return }
+    buildIndex = (buildIndex + 1) % count
   }
   private var services: [DiscoveredService]?
   private var raft: [ServiceReport<RaftStatus>]?
@@ -99,15 +103,16 @@ struct MonitorModel: Sendable {
     case .failure(let message): error = message
     case .snapshot(let next, let services, let raft, let configuredStore, let receivedAt):
       self.configuredStore = configuredStore
-      let previousProcess = selectedProcess
+      let previousProcess = serviceNode?.endpoint.systemID
       self.services = services
       self.raft = raft
       raftGroups = raft.map { MonitorRaftGroup.collect(reports: $0, status: next.status) }
       let health = RolloutHealth.collect(status: next.status, groups: raftGroups)
       rollout = health
-      buildIndex = min(buildIndex, max(0, health.builds.count - 1))
+      buildIndex = min(buildIndex, max(0, runningBuilds.count - 1))
       apply(next, receivedAt: receivedAt)
-      selectedServiceIndex = previousProcess == selectedProcess ? min(selectedServiceIndex, lastServiceIndex) : 0
+      selectedServiceIndex =
+        previousProcess == serviceNode?.endpoint.systemID ? min(selectedServiceIndex, lastServiceIndex) : 0
     }
   }
 
@@ -144,13 +149,68 @@ struct MonitorModel: Sendable {
     return status?.members[selectedIndex]
   }
 
-  var serviceNode: NodeIdentity? { selected?.node ?? status?.node }
+  var serviceHosts: [Member] {
+    guard let status else { return [] }
+    return [Member(node: status.node, state: .alive)] + status.members
+  }
+
+  var serviceHostIndex: Int { serviceHosts.firstIndex { $0.node.id == serviceHostID } ?? 0 }
+
+  var serviceNode: NodeIdentity? {
+    if tab == .services { return serviceHosts.first { $0.node.id == serviceHostID }?.node ?? status?.node }
+    return selected?.node ?? status?.node
+  }
 
   var selectedNodeServices: [ServiceRegistration]? {
     guard let node = serviceNode else { return nil }
-    return services?.compactMap {
+    return registrations(on: node)
+  }
+
+  func registrations(on node: NodeIdentity) -> [ServiceRegistration]? {
+    services?.compactMap {
       $0.node.id == node.id && $0.node.endpoint == node.endpoint ? $0.registration : nil
     }
+  }
+
+  func serviceRole(_ node: NodeIdentity) -> String {
+    let group = raftGroups?.first { $0.id == configuredStore } ?? raftGroups?.first
+    if let replica = group?.replicas.first(where: { $0.id == node.id.uuidString }) {
+      if group?.leaderID == replica.id { return "leader" }
+      return replica.membership.rawValue.lowercased()
+    }
+    return group?.configuration == nil ? "unknown" : "client"
+  }
+
+  func serviceSummary(_ member: Member, columns: Int) -> String {
+    guard member.state == .alive || member.state == .suspect else { return "offline" }
+    guard let registrations = registrations(on: member.node) else { return "unavailable" }
+    var names: Set<String> = []
+    var queues: Set<String> = []
+    for registration in registrations {
+      let key = registration.key
+      if key.hasPrefix("indra.blobs.") {
+        names.insert("blobs")
+      } else if StoreService.isWorkerService(key) {
+        let queue = key.split(separator: ".").dropFirst(3).first
+        queues.insert(queue.map(String.init) ?? "worker")
+      } else if ![RaftStatus.serviceName, "indra.membership.swim.v1", "indra.receptionist.v1", "indra.health.v1"]
+        .contains(key)
+      {
+        names.insert(key)
+      }
+    }
+    let full = names.union(queues).sorted().joined(separator: ", ")
+    if full.isEmpty { return "—" }
+    if full.count <= columns { return full }
+    let compact = queues.map { queue in
+      var parts = queue.split(separator: "-")
+      if let suffix = parts.last, suffix.hasPrefix("v"), Int(suffix.dropFirst()) != nil { parts.removeLast() }
+      return parts.last.map(String.init) ?? queue
+    }
+    let labels = names.union(compact)
+    let summary = labels.sorted().joined(separator: ", ")
+    if labels.count == names.count + queues.count, summary.count <= columns { return summary }
+    return "\(names.count + queues.count) services"
   }
 
   func isWorker(_ node: NodeIdentity) -> Bool {
@@ -200,6 +260,7 @@ struct MonitorModel: Sendable {
   }
 
   var membershipEditor: MonitorRaftMembership? {
+    guard tab != .services else { return nil }
     if tab == .swim {
       guard error == nil, let node = status?.node, isWorker(node), let group = nonmemberGroup(for: node),
         group.id == configuredStore, group.configuration?.previousVoters == nil
@@ -224,6 +285,7 @@ struct MonitorModel: Sendable {
   mutating func selectTab(_ next: MonitorTab) {
     guard tab != next else { return }
     tab = next
+    selectedServiceIndex = 0
     guard next == .raft else { return }
     if lastSwimSelection != selectedProcess || (raftGroupID == nil && raftReplicaID == nil),
       case .responded(let status) = selectedRaftReport
@@ -243,6 +305,14 @@ struct MonitorModel: Sendable {
   }
 
   mutating func move(_ offset: Int) {
+    if tab == .services {
+      let hosts = serviceHosts
+      guard !hosts.isEmpty else { return }
+      let next = hosts[max(0, min(hosts.count - 1, serviceHostIndex + offset))].node.id
+      if next != serviceHostID { selectedServiceIndex = 0 }
+      serviceHostID = next
+      return
+    }
     if tab == .raft {
       guard let replicas = raftGroup?.replicas, !replicas.isEmpty else { return }
       raftReplicaID = replicas[max(0, min(replicas.count - 1, selectedRaftReplicaIndex + offset))].id
@@ -257,7 +327,7 @@ struct MonitorModel: Sendable {
 
 @MainActor @Observable final class MonitorScreen: ScreenApplication {
   private let socket: String?
-  let tabHits = HitMap<MonitorTab>(capacity: 2)
+  let tabHits = HitMap<MonitorTab>(capacity: MonitorTab.allCases.count)
   var pings: MonitorPings?
   var model = MonitorModel()
   private(set) var raftOverlay: MonitorRaftOverlay?
@@ -319,7 +389,7 @@ struct MonitorModel: Sendable {
       return .redraw
     case .key(let key, let modifiers):
       if Self.isTabSwitch(key, modifiers: modifiers) {
-        switchTab()
+        switchTab(key)
         return .redraw
       }
       if let offset = Self.shiftedNavigationOffset(key, modifiers: modifiers) {
@@ -329,7 +399,7 @@ struct MonitorModel: Sendable {
       switch key {
       case .character("q"): return .quit
       case .character("b") where model.tab == .swim && modifiers.withoutLocks.isEmpty: model.nextBuild()
-      case .escape where model.tab == .raft: model.selectTab(.swim)
+      case .escape where model.tab != .swim: model.selectTab(.swim)
       case .escape:
         if model.showDetails { model.showDetails = false } else { return .quit }
       case .up, .character("k"): model.move(-1)
@@ -394,9 +464,12 @@ struct MonitorModel: Sendable {
     }
   }
 
-  private func switchTab() {
+  private func switchTab(_ key: InputKey) {
     raftOverlay = nil
-    model.selectTab(model.tab == .swim ? .raft : .swim)
+    let tabs = MonitorTab.allCases
+    guard let index = tabs.firstIndex(of: model.tab) else { return }
+    let offset = key == .character("H") || key == .character("h") ? -1 : 1
+    model.selectTab(tabs[(index + offset + tabs.count) % tabs.count])
   }
 
   private func openRaftInspection(
@@ -431,7 +504,7 @@ struct MonitorModel: Sendable {
       switch event {
       case .key(let input, let modifiers):
         if Self.isTabSwitch(input, modifiers: modifiers) {
-          switchTab()
+          switchTab(input)
           return .redraw
         }
         if let offset = Self.shiftedNavigationOffset(input, modifiers: modifiers) {

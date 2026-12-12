@@ -20,6 +20,11 @@ package struct Member: Codable, Sendable {
   package enum State: String, Codable, Sendable { case alive, suspect, unreachable, dead }
   package let node: NodeIdentity
   package var state: State
+
+  package init(node: NodeIdentity, state: State) {
+    self.node = node
+    self.state = state
+  }
 }
 
 package struct NodeStatus: Codable, Sendable {
@@ -27,6 +32,7 @@ package struct NodeStatus: Codable, Sendable {
   package let cluster: String
   package let members: [Member]
   package let seeds: [PeerAddress]
+  package let retiredIDs: Set<UUID>?
   package let configurationError: String?
   package let discoveryErrors: [String: String]
 }

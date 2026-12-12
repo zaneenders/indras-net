@@ -253,7 +253,7 @@ private func serveProbeTarget(listener: Listener, target: NodeIdentity, history:
                   do {
                     let incarnation = try await history.record(request.node.id, probe: request.probe)
                     let reply = MembershipReply(
-                      version: 1, cluster: "test", node: target,
+                      version: 1, cluster: "test", node: target, retirements: nil,
                       response: .ack(
                         target: target, incarnation: incarnation,
                         payload: [GossipMember(node: target, status: .alive(incarnation), protocolPeriod: 0)],

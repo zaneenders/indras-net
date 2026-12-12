@@ -45,6 +45,9 @@ struct MonitorView: Block {
         } else if model.tab == .raft {
           raftDashboard
           MonitorLine(text: raftControls, style: MonitorPalette.muted)
+        } else if model.tab == .services {
+          serviceDashboard
+          MonitorLine(text: "N/P host  ←→ registration  Esc back  Q quit", style: MonitorPalette.muted)
         } else if model.showDetails {
           details.frame(width: .fill, height: .fill, alignment: .topLeading)
           MonitorLine(
@@ -78,6 +81,7 @@ struct MonitorView: Block {
     Row(gap: 1, alignment: .topLeading) {
       tab(.swim)
       tab(.raft)
+      tab(.services)
       if raftOverlay == nil {
         Text("H/L tabs", style: MonitorPalette.muted)
       }
@@ -150,10 +154,12 @@ struct MonitorView: Block {
   }
 
   private var buildCounts: String {
-    guard let builds = model.rollout?.builds, !builds.isEmpty else { return "Builds unavailable" }
-    if builds.count == 1 {
+    let builds = model.runningBuilds
+    guard !builds.isEmpty else { return "Builds unavailable" }
+    if model.rollout?.builds.count == 1 {
       let count = builds[0]
-      return "\(count.build?.summary ?? "unknown"): \(count.runningNodes) running / \(count.suspectNodes) suspect / \(count.unavailableNodes) down"
+      return "\(count.build?.summary ?? "unknown"): \(count.runningNodes) running"
+        + " / \(count.suspectNodes) suspect / \(count.unavailableNodes) down"
     }
     var line = "Running: "
     for (index, count) in builds.enumerated() {
@@ -162,7 +168,8 @@ struct MonitorView: Block {
       if line.count + entry.count > size.columns - 4 {
         let index = model.buildIndex
         let selected = builds[index]
-        return "Build \(index + 1)/\(builds.count) (b next): \(selected.build?.summary ?? "unknown") ×\(selected.runningNodes) running"
+        return "Build \(index + 1)/\(builds.count) (b next): "
+          + "\(selected.build?.summary ?? "unknown") ×\(selected.runningNodes) running"
       }
       line += entry
     }
@@ -213,6 +220,36 @@ struct MonitorView: Block {
       }
     } else {
       members
+    }
+  }
+
+  @BlockBuilder private var serviceDashboard: some Block {
+    let hosts = model.serviceHosts
+    let capacity = max(3, min(hosts.count, size.rows - 16))
+    let first = max(0, model.serviceHostIndex - capacity + 1)
+    let wide = size.columns >= 100
+    let rows = hosts.dropFirst(first).prefix(capacity).map { member in
+      let selected = member.node.id == model.serviceNode?.id
+      return MonitorServiceRow(
+        name: member.node.name, state: member.node.id == model.status?.node.id ? "local" : member.state.rawValue,
+        role: model.serviceRole(member.node), address: wide ? address(member.node) : nil,
+        services: model.serviceSummary(member, columns: size.columns - (wide ? 72 : 47)), selected: selected,
+        style: selected ? MonitorPalette.selected : MonitorPalette.state(member.state))
+    }
+    MonitorPanel(title: "HOSTS / \(hosts.count)") {
+      Column(gap: 0, alignment: .topLeading) {
+        MonitorServiceRow(
+          name: "NAME", state: "STATE", role: "RAFT", address: wide ? "ADDRESS" : nil,
+          services: "SERVICES", selected: false, style: MonitorPalette.muted)
+        BlockList(rows[...])
+      }
+    }.frame(width: .fill, height: .fixed(capacity + 3), alignment: .topLeading)
+    if let node = model.serviceNode {
+      MonitorPanel(title: "\(node.name) / \(address(node))") {
+        lines(serviceLines(model.selectedNodeServices, capacity: max(3, size.rows - capacity - 10)))
+      }.frame(width: .fill, height: .fill, alignment: .topLeading)
+    } else {
+      MonitorLine(text: "Connecting to daemon…", style: MonitorPalette.muted)
     }
   }
 
@@ -702,6 +739,30 @@ private struct MonitorLine: Block, Sendable {
   var body: some Block {
     Text(String(text.unicodeScalars.prefix(LayoutLimits.maximumTextScalars)), style: style)
       .frame(width: .fill, height: .fixed(1), alignment: .topLeading)
+  }
+}
+
+private struct MonitorServiceRow: Block, Sendable {
+  let name: String
+  let state: String
+  let role: String
+  let address: String?
+  let services: String
+  let selected: Bool
+  let style: Style
+
+  var body: some Block {
+    Row(gap: 1, alignment: .topLeading) {
+      MonitorLine(text: "\(selected ? "›" : " ")\(name)", style: style)
+        .frame(width: .fixed(address == nil ? 19 : 22), height: .fixed(1), alignment: .topLeading)
+      MonitorLine(text: state, style: style).frame(width: .fixed(11), height: .fixed(1), alignment: .topLeading)
+      MonitorLine(text: role, style: style).frame(width: .fixed(8), height: .fixed(1), alignment: .topLeading)
+      if let address {
+        MonitorLine(text: address, style: style).frame(width: .fixed(21), height: .fixed(1), alignment: .topLeading)
+      }
+      MonitorLine(text: services, style: style)
+    }.frame(width: .fill, height: .fixed(1), alignment: .topLeading)
+      .background(selected ? MonitorPalette.selectionBackground : MonitorPalette.background)
   }
 }
 

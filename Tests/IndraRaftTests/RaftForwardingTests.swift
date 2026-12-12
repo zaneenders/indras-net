@@ -281,9 +281,10 @@ struct RaftForwardingTests {
       let boundary = RaftSnapshotFile.Boundary(index: 10, term: 1, membership: membership)
       let oldBoundary = RaftSnapshotFile.Boundary(index: 5, term: 1, membership: membership)
       try await Self.seedSnapshot(
-        in: leaderDirectory, node: group, boundary: boundary, initial: initial, valueCount: 4)
+        in: leaderDirectory, node: group, boundary: boundary, initial: initial, valueCount: 4, valueBytes: 16_384)
       try await Self.seedSnapshot(
-        in: followerDirectory, node: followerID.uuidString, boundary: oldBoundary, initial: initial, valueCount: 0)
+        in: followerDirectory, node: followerID.uuidString, boundary: oldBoundary, initial: initial,
+        valueCount: 0, valueBytes: 0)
 
       let leader = try await Daemon.start(
         name: "leader", id: leaderID, root: root, seeds: [], storeID: leaderID,
@@ -352,7 +353,7 @@ struct RaftForwardingTests {
           tasks.addTask {
             try await Self.seedSnapshot(
               in: replica.directory, node: replica.id.uuidString, boundary: boundary, initial: initial,
-              valueCount: 3_250)
+              valueCount: 144, valueBytes: 240 * 1_024)
           }
         }
         try await tasks.waitForAll()
@@ -459,7 +460,7 @@ struct RaftForwardingTests {
 
   private static func seedSnapshot(
     in directory: FilePath, node: String, boundary: RaftSnapshotFile.Boundary, initial: ClusterMembership,
-    valueCount: Int
+    valueCount: Int, valueBytes: Int
   ) async throws {
     try await FileSystem.shared.createDirectory(
       at: directory, withIntermediateDirectories: false, permissions: .ownerReadWriteExecute)
@@ -470,8 +471,8 @@ struct RaftForwardingTests {
     let draft = try await storage.createSnapshotDraft()
     var writer = RaftSnapshotFile.Writer(draft: draft)
     try await writer.writeBoundary(boundary, version: RaftSnapshotFile.formatVersion)
-    // Control characters expand in the JSON snapshot while each value fits a B-tree record.
-    let value = RaftValue.string(String(repeating: "\u{0001}", count: 1_750))
+    // Values are stored out of line. Exercise a large transfer without thousands of small fixture rows.
+    let value = RaftValue.string(String(repeating: "x", count: valueBytes))
     for index in 0..<valueCount {
       try await writer.write(RaftSnapshotValue(key: "seed-\(index)", value: value))
     }

@@ -31,7 +31,14 @@ struct MembershipReply: Codable, Sendable {
   let version: Int
   let cluster: String
   let node: NodeIdentity
+  let retirements: RetirementPage?
   let response: MembershipResponse
+}
+
+struct RetirementPage: Codable, Sendable {
+  static let limit = 64
+  let storeID: UUID
+  let ids: [UUID]
 }
 
 enum MembershipResponse: Codable, Sendable {

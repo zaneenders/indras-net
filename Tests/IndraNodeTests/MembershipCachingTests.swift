@@ -546,7 +546,7 @@ private func replyToMembershipPings(
         let request = try JSONDecoder().decode(MembershipRequest.self, from: #require(invocation.arguments.first))
         try await beforeReply(completed)
         let response = MembershipReply(
-          version: 1, cluster: "cache-tests", node: peer,
+          version: 1, cluster: "cache-tests", node: peer, retirements: nil,
           response: .ack(
             target: peer, incarnation: 0,
             payload: includeGossip ? [GossipMember(node: peer, status: .alive(0), protocolPeriod: 0)] : [],

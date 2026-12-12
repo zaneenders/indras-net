@@ -9,6 +9,75 @@ import _NIOFileSystem
 
 @Suite(.timeLimit(.minutes(1)))
 struct PeerHistoryTests {
+  @Test func retirementReachesOfflinePeersThroughAnotherDaemonAndSurvivesRestart() async throws {
+    let files = FileSystem.shared
+    let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))
+    defer { _ = try? await files.removeItem(at: root, strategy: .sequential, recursively: true) }
+    let origin = makeConfiguration(name: "origin", seeds: [])
+    var relay = makeConfiguration(name: "relay", seeds: [])
+    relay.storeID = origin.storeID
+    var returning = makeConfiguration(name: "returning", seeds: [])
+    returning.storeID = origin.storeID
+    let old = historyIdentity(id: UUID(), port: 1)
+    let relayPath = root.appending("relay.json").string
+    let returningPath = root.appending("returning.json").string
+    let originPath = root.appending("origin.json").string
+    var originHistory = PeerHistory(nodeID: origin.id, cluster: origin.cluster)
+    originHistory.record(old, at: .now)
+    try await originHistory.save(path: originPath)
+    var returningHistory = PeerHistory(nodeID: returning.id, cluster: returning.cluster)
+    returningHistory.record(old, at: .now)
+    try await returningHistory.save(path: returningPath)
+    try await withPeerHistoryRuntime(configuration: relay, historyPath: relayPath) { bridge in
+      try await withPeerHistoryRuntime(configuration: origin, historyPath: originPath) { source in
+        try await historyEventually { await source.status().discoveryErrors[old.address.description] != nil }
+        try await source.retire([old.id])
+        _ = try await bridge.ping(source.identity.address.description)
+        #expect(await bridge.status().retiredIDs == [old.id])
+      }
+    }
+    try await withPeerHistoryRuntime(configuration: returning, historyPath: returningPath) { [relay] client in
+      try await withPeerHistoryRuntime(configuration: relay, historyPath: relayPath) { bridge in
+        _ = try await client.ping(bridge.identity.address.description)
+        #expect(await client.status().retiredIDs == [old.id])
+        #expect(await client.status().discoveryErrors[old.address.description] == nil)
+      }
+    }
+    let saved = try await PeerHistory.load(path: returningPath, nodeID: returning.id, cluster: returning.cluster)
+    #expect(saved.isRetired(old.id))
+    #expect(!saved.addresses.contains(old.address))
+  }
+
+  @Test func retirementPagesAreStoreScopedAndProtectLivePeers() async throws {
+    let files = FileSystem.shared
+    let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))
+    defer { _ = try? await files.removeItem(at: root, strategy: .sequential, recursively: true) }
+    let origin = makeConfiguration(name: "origin", seeds: [])
+    var receiver = makeConfiguration(name: "receiver", seeds: [])
+    receiver.storeID = origin.storeID
+    let live = makeConfiguration(name: "live", seeds: [])
+    let other = makeConfiguration(name: "unrelated", seeds: [])
+    let path = root.appending("origin.json").string
+    let ids = Set((0..<(2 * RetirementPage.limit + 1)).map { _ in UUID() })
+    var history = PeerHistory(nodeID: origin.id, cluster: origin.cluster)
+    history.retire(ids.union([live.id]))
+    try await history.save(path: path)
+    try await withPeerHistoryRuntime(configuration: origin, historyPath: path) { [receiver] source in
+      let address = await source.identity.address.description
+      try await withPeerHistoryRuntime(configuration: other, historyPath: nil) { unrelated in
+        _ = try await unrelated.ping(address)
+        #expect(await unrelated.status().retiredIDs == nil)
+      }
+      try await withPeerHistoryRuntime(configuration: live, historyPath: nil) { active in
+        try await withPeerHistoryRuntime(configuration: receiver, historyPath: nil) { client in
+          _ = try await client.ping(active.identity.address.description)
+          for _ in 0..<4 { _ = try await client.ping(address) }
+          #expect(await client.status().retiredIDs == ids)
+        }
+      }
+    }
+  }
+
   @Test func historyKeepsRecentAddressesAndIsScopedToTheNodeAndCluster() async throws {
     let files = FileSystem.shared
     let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))

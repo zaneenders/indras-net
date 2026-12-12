@@ -328,9 +328,9 @@ struct Join: AsyncParsableCommand {
 
 struct Retire: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
-    abstract: "Permanently retire unreachable peer UUIDs from this daemon's SWIM membership and discovery history.")
+    abstract: "Permanently retire unreachable peer UUIDs. Peers in this cluster and store learn them through SWIM.")
   @OptionGroup var options: LocalOptions
-  @Argument(help: "Remote node UUIDs to retire on this daemon.", transform: parseUUID) var ids: [UUID]
+  @Argument(help: "Remote node UUIDs to retire.", transform: parseUUID) var ids: [UUID]
 
   func run() async throws {
     guard
@@ -371,6 +371,7 @@ private func printStatus(_ status: NodeStatus, json: Bool) throws {
   print("Build: \(status.node.build?.summary ?? "unknown")")
   print("Address: \(PeerAddress(host: status.node.endpoint.host, port: status.node.endpoint.port))")
   print("Peers: \(status.members.count); seeds: \(status.seeds.map(\.description).joined(separator: ", "))")
+  if let ids = status.retiredIDs { print("Retired peers: \(ids.count)") }
   if let error = status.configurationError { print("Configuration: \(error)") }
   for (address, error) in status.discoveryErrors.sorted(by: { $0.key < $1.key }) {
     print("Discovery \(address): \(error)")
