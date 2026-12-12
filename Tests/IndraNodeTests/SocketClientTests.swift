@@ -1,6 +1,7 @@
 import Foundation
 import IndraClient
 import IndraNode
+import IndraRaft
 import IndraRuntime
 import NIOCore
 import Testing
@@ -60,6 +61,47 @@ struct SocketClientTests {
       daemon.cancel()
       await daemon.value
       throw error
+    }
+  }
+
+  @Test func applicationSocketAllowsJobsAndStateButRefusesDaemonControl() async throws {
+    try await withDaemon { control, root, daemon in
+      daemon.cancel()
+      await daemon.value
+      let file = try await NodeConfigurationFile(loading: root.appending("node.json").string)
+      let socket = root.appending("apps/access.sock").string
+      let (events, ready) = AsyncThrowingStream<Void, any Error>.makeStream(bufferingPolicy: .bufferingOldest(1))
+      try await withThrowingTaskGroup(of: Void.self) { tasks in
+        tasks.addTask {
+          do {
+            try await serveNode(configuration: file, services: [StoreService.install], applicationSocket: socket) { _ in
+              ready.yield(())
+              ready.finish()
+            }
+          } catch {
+            ready.finish(throwing: error)
+            if !Task.isCancelled { throw error }
+          }
+        }
+        defer { tasks.cancelAll() }
+        var iterator = events.makeAsyncIterator()
+        _ = try #require(try await iterator.next())
+        try await IndraClient.withConnection(socket: socket) { client in
+          try await client.jobs.register(DoubleNumber.self, queue: "local", maxConcurrent: 1) { input, _ in input * 2 }
+          var batch = StateBatch()
+          batch.put("key", value: .string("shared"))
+          try await client.state.commit(batch, requestID: UUID())
+          let value = try await client.state.value(for: "key")
+          #expect(value == .string("shared"))
+        }
+        for request: ControlRequest in [.status, .reload, .serviceCommand("indra.raft.v1", Data())] {
+          let error = try await #require(throws: IndraError.self) {
+            try await NodeControl.request(request, socket: socket, timeout: .seconds(2))
+          }
+          #expect(error.description == "This socket accepts application requests only")
+        }
+        _ = try await NodeControl.request(.status, socket: control, timeout: .seconds(2))
+      }
     }
   }
 

@@ -30,9 +30,9 @@ extension WorkerDefinition {
 }
 
 struct SocketRoute: Sendable {
-  private static let command = "indra.client.store.v1"
-  private static let worker = "indra.client.worker.v1"
-  private static let handshake = "indra.client.connect.v1"
+  private static let command = ApplicationService.store
+  private static let worker = ApplicationService.worker
+  private static let handshake = ApplicationService.connect
   private struct Hello: Codable, Sendable {}
 
   let socket: String
@@ -54,6 +54,12 @@ struct SocketRoute: Sendable {
     }
     try await context.receptionist.registerCommand(command) { (input: LocalStoreRequest) -> LocalStoreReply in
       guard input.identity == identity else { throw RaftServiceError.wrongReplica }
+      switch input.request {
+      case .commitBatch, .recordBlob, .blobReplicas, .blobInventory, .jobMutation, .jobSummary,
+        .prepareClaim, .jobTime, .get, .values, .scan:
+        break
+      default: throw RaftServiceError.invalidState
+      }
       do {
         let forward = RaftForward(peer: nil, group: group, request: input.request)
         return .success(try await transport.forward(forward, until: nil))

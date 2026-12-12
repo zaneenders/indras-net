@@ -13,6 +13,13 @@ import Musl
 import Glibc
 #endif
 
+package enum ApplicationService {
+  package static let connect = "indra.client.connect.v1"
+  package static let store = "indra.client.store.v1"
+  package static let worker = "indra.client.worker.v1"
+  package static let blobs = "indra.client.blobs.v1"
+}
+
 package enum ControlRequest: Codable, Sendable {
   case status
   case monitor
@@ -23,6 +30,14 @@ package enum ControlRequest: Codable, Sendable {
   case ping(String)
   case join(PeerAddress)
   case reload
+
+  var isApplicationRequest: Bool {
+    switch self {
+    case .serviceCommand(let name, _): name == ApplicationService.connect || name == ApplicationService.store
+    case .session(let name, _): name == ApplicationService.worker || name == ApplicationService.blobs
+    default: false
+    }
+  }
 }
 
 package enum ControlReply: Codable, Sendable {
@@ -109,21 +124,31 @@ package enum NodeControl: Sendable {
 }
 
 package func serveNode(
-  configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
+  configuration source: NodeConfigurationFile, services: [ServiceInstaller], applicationSocket: String?,
+  onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
   try await withExclusiveLease(at: source.path + ".daemon.lock", conflict: "Another daemon owns this configuration") {
     guard try await NodeConfiguration.load(path: source.path) == source.configuration else {
       throw IndraError("The configuration changed before startup. Load it again.")
     }
     try await StagingJournal(parent: FilePath(source.path).removingLastComponent()).recover()
-    try await withSocketLease(at: source.configuration.controlSocket) {
-      try await listen(configuration: source, services: services, onReady: onReady)
+    try await withSocketLease(at: source.configuration.controlSocket, applicationsOnly: false) {
+      if let applicationSocket {
+        try NodePaths.validateSocket(applicationSocket)
+        try await withSocketLease(at: applicationSocket, applicationsOnly: true) {
+          try await listen(
+            configuration: source, services: services, applicationSocket: applicationSocket, onReady: onReady)
+        }
+      } else {
+        try await listen(configuration: source, services: services, applicationSocket: nil, onReady: onReady)
+      }
     }
   }
 }
 
 private func listen(
-  configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
+  configuration source: NodeConfigurationFile, services: [ServiceInstaller], applicationSocket: String?,
+  onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
   let configuration = source.configuration
   let transportTimeout = NodeRuntime.transportTimeoutMilliseconds(configuration: configuration)
@@ -136,32 +161,16 @@ private func listen(
     peerHistoryPath: source.path + ".peers.json", system: system)
   do {
     try await runtime.start(services: services)
-    let socket = configuration.controlSocket
-    let listener = try await TCP.listen(unixDomainSocketPath: socket)
-    defer {
-      await withTaskCancellationShield {
-        _ = try? await FileSystem.shared.removeItem(at: FilePath(socket), strategy: .sequential, recursively: false)
-      }
-    }
-    onReady(await runtime.identity)
     try await withThrowingTaskGroup(of: Void.self) { tasks in
-      tasks.addTask { try await runtime.runMembership() }
-      tasks.addTask {
-        try await withTaskCancellationHandler {
-          try await listener.executeThenClose { incoming in
-            try await withThrowingDiscardingTaskGroup { clients in
-              for try await connection in incoming {
-                clients.addTask {
-                  try? await serveControlConnection(connection, runtime: runtime)
-                }
-              }
-            }
-          }
-        } onCancel: {
-          listener.channel.close(promise: nil)
-        }
-      }
       defer { tasks.cancelAll() }
+      let control = try await TCP.listen(unixDomainSocketPath: configuration.controlSocket)
+      tasks.addTask { try await accept(control, runtime: runtime, applicationsOnly: false) }
+      if let applicationSocket {
+        let applications = try await TCP.listen(unixDomainSocketPath: applicationSocket)
+        tasks.addTask { try await accept(applications, runtime: runtime, applicationsOnly: true) }
+      }
+      onReady(await runtime.identity)
+      tasks.addTask { try await runtime.runMembership() }
       _ = try await tasks.next()
     }
   } catch {
@@ -171,11 +180,30 @@ private func listen(
   await runtime.shutdown()
 }
 
-func serveControlConnection(_ connection: Connection, runtime: NodeRuntime) async throws {
+private func accept(_ listener: Listener, runtime: NodeRuntime, applicationsOnly: Bool) async throws {
+  try await withTaskCancellationHandler {
+    try await listener.executeThenClose { incoming in
+      try await withThrowingDiscardingTaskGroup { clients in
+        for try await connection in incoming {
+          clients.addTask {
+            try? await serveControlConnection(connection, runtime: runtime, applicationsOnly: applicationsOnly)
+          }
+        }
+      }
+    }
+  } onCancel: {
+    listener.channel.close(promise: nil)
+  }
+}
+
+func serveControlConnection(_ connection: Connection, runtime: NodeRuntime, applicationsOnly: Bool) async throws {
   try await LocalSession.withConnection(connection) { session in
     let frame = try await session.next()
     do {
       let request = try decode(frame, opcode: .request, as: ControlRequest.self)
+      guard !applicationsOnly || request.isApplicationRequest else {
+        throw IndraError("This socket accepts application requests only")
+      }
       if case .session(let name, let input) = request {
         do {
           try await runtime.receptionist.runSession(name, payload: input, session: session)
@@ -253,19 +281,29 @@ func withDeadline<Value: Sendable>(
   }
 }
 
-private func withSocketLease(at socket: String, execute: @Sendable () async throws -> Void) async throws {
+private func withSocketLease(at socket: String, applicationsOnly: Bool, execute: @Sendable () async throws -> Void)
+  async throws
+{
   let fileSystem = FileSystem.shared
   let path = FilePath(socket)
   let parent = path.removingLastComponent()
   try await createPrivateDirectory(at: parent)
   guard let info = try await fileSystem.info(forFileAt: parent, infoAboutSymbolicLink: true),
-    info.type == .directory, info.permissions.rawValue & 0o077 == 0, info.userID.rawValue == geteuid()
+    info.type == .directory, info.permissions.rawValue & (applicationsOnly ? 0o067 : 0o077) == 0,
+    info.userID.rawValue == geteuid()
   else { throw IndraError("Control socket directory must belong to this user and have mode 0700") }
 
   try await withExclusiveLease(at: socket + ".lock", conflict: "Another daemon owns this control socket") {
     if let existing = try await fileSystem.info(forFileAt: path, infoAboutSymbolicLink: true) {
       guard existing.type == .socket else { throw IndraError("Control path exists and is not a socket") }
       try await fileSystem.removeItem(at: path, strategy: .sequential, recursively: false)
+    }
+    defer {
+      await withTaskCancellationShield {
+        if let info = try? await fileSystem.info(forFileAt: path, infoAboutSymbolicLink: true), info.type == .socket {
+          _ = try? await fileSystem.removeItem(at: path, strategy: .sequential, recursively: false)
+        }
+      }
     }
     try await execute()
   }

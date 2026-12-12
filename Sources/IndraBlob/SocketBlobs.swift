@@ -56,7 +56,7 @@ private struct Relay: DataSource, DataSink {
 }
 
 package struct SocketBlobs: BlobStore, OwnedBlobStore {
-  private static let service = "indra.client.blobs.v1"
+  private static let service = ApplicationService.blobs
   private let socket: String
   private let store: LocalStoreIdentity
   private let catalog: any BlobCatalog

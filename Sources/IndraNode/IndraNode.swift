@@ -1,3 +1,4 @@
+import Foundation
 import IndraBlob
 import IndraHealth
 import IndraRaft
@@ -24,5 +25,7 @@ public func runNode(
   if let path = source.configuration.services.setuDirectory {
     builtIns.append(SetuService.installer(directory: path))
   }
-  try await serveNode(configuration: source, services: builtIns + services, onReady: onReady)
+  try await serveNode(
+    configuration: source, services: builtIns + services,
+    applicationSocket: ProcessInfo.processInfo.environment["INDRA_APPLICATION_SOCKET"], onReady: onReady)
 }

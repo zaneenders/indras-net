@@ -42,6 +42,8 @@ mkdir -m 700 /absolute/raft
 swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --replica-startup bootstrap --name alpha --listen-host 0.0.0.0 --advertised-host 192.168.1.10
 # Run the foreground daemon.
 swift run indra daemon
+# Optionally expose only application operations in a separate directory with access limited to trusted clients.
+INDRA_APPLICATION_SOCKET=/absolute/app/app.sock swift run indra daemon
 # Install a staged macOS LaunchDaemon plist and archive any existing Indra LaunchAgent.
 ./Scripts/install-launch-daemon.swift ~/.local/state/indra/launchd/com.indras-net.indra.plist
 # Inspect the system-domain Indra service.

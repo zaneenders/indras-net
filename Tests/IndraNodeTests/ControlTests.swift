@@ -65,7 +65,7 @@ struct ControlTests {
           ChannelOptions.writeBufferWaterMark,
           value: .init(low: 1024, high: 2048)
         ).get()
-        let serving = Task { try await serveControlConnection(server, runtime: runtime) }
+        let serving = Task { try await serveControlConnection(server, runtime: runtime, applicationsOnly: false) }
         do {
           try await client.executeThenClose { input, output in
             let request = Frame(

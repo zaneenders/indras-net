@@ -927,7 +927,7 @@ struct RaftForwardingTests {
                 installed.yield(context)
                 installed.finish()
               }
-            ]
+            ], applicationSocket: nil
           ) {
             ready.yield($0)
             ready.finish()
