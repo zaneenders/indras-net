@@ -168,6 +168,8 @@ private func listen(
       if let applicationSocket {
         let applications = try await TCP.listen(unixDomainSocketPath: applicationSocket)
         tasks.addTask { try await accept(applications, runtime: runtime, applicationsOnly: true) }
+        // A private daemon umask can mask the named users in a directory's inherited ACL.
+        try FileManager.default.setAttributes([.posixPermissions: 0o660], ofItemAtPath: applicationSocket)
       }
       onReady(await runtime.identity)
       tasks.addTask { try await runtime.runMembership() }

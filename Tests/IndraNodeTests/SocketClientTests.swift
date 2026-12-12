@@ -86,6 +86,8 @@ struct SocketClientTests {
         defer { tasks.cancelAll() }
         var iterator = events.makeAsyncIterator()
         _ = try #require(try await iterator.next())
+        let info = try await FileSystem.shared.info(forFileAt: FilePath(socket), infoAboutSymbolicLink: true)
+        #expect(info?.permissions.rawValue == 0o660)
         try await IndraClient.withConnection(socket: socket) { client in
           try await client.jobs.register(DoubleNumber.self, queue: "local", maxConcurrent: 1) { input, _ in input * 2 }
           var batch = StateBatch()
