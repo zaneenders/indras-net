@@ -40,3 +40,18 @@ public struct ServiceContext: Sendable {
     try await runtime.addServiceShutdown(action)
   }
 }
+
+package struct LocalStoreIdentity: Codable, Equatable, Sendable {
+  package let nodeID: UUID
+  package let storeID: UUID
+  package let bootstrapNode: UUID
+
+  package init(context: ServiceContext) {
+    nodeID = context.nodeID
+    storeID = context.storeID
+    switch context.replicaHosting {
+    case .client(let id), .replica(_, .join(let id)): bootstrapNode = id
+    case .replica(_, .bootstrap): bootstrapNode = nodeID
+    }
+  }
+}

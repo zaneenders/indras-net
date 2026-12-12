@@ -17,7 +17,7 @@ extension ServiceContext {
 public func runNode(
   configuration source: NodeConfigurationFile, services: [ServiceInstaller], onReady: @Sendable (NodeIdentity) -> Void
 ) async throws {
-  var builtIns: [ServiceInstaller] = [StoreService.install, HealthService.install]
+  var builtIns: [ServiceInstaller] = [StoreService.install, HealthService.install, SocketBlobs.install]
   if let path = source.configuration.services.blobDirectory {
     builtIns.append { context in try await BlobService.install(in: context, directory: path) }
   }

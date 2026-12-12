@@ -50,6 +50,13 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
       defer { await source.close() }
       blob = try await source.reference()
     }
+    return try await put(blob, copies: copies) { try await FileSource(path: path, followLinks: true) }
+  }
+
+  func put(_ blob: BlobRef, copies: Int, source: @escaping @Sendable () async throws -> any DataSource) async throws
+    -> BlobRef
+  {
+    guard copies > 0 else { throw BlobStoreError.invalidCopyCount }
     let hosts = await hosts(for: blob)
     guard !hosts.isEmpty else { throw BlobStoreError.insufficientCopies }
     let prior = try await catalog.replicas(of: blob.sha256)
@@ -61,7 +68,7 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
       try Task.checkCancellation()
       do {
         let service = try BlobService.resolve(id: host.registration.address, using: system)
-        try await store(blob, from: path, on: service)
+        try await store(blob, from: source, on: service)
       } catch {
         try Task.checkCancellation()
         continue
@@ -76,7 +83,9 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
     throw BlobStoreError.insufficientCopies
   }
 
-  private func store(_ blob: BlobRef, from path: FilePath, on service: BlobService) async throws {
+  private func store(
+    _ blob: BlobRef, from source: @escaping @Sendable () async throws -> any DataSource, on service: BlobService
+  ) async throws {
     do {
       if try await service.has(blob) { return }
     } catch BlobStoreError.integrityMismatch {
@@ -91,7 +100,7 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
     }
     do {
       let receipt = try await system.transfers.transfer(ticket) {
-        .source(try await FileSource(path: path, followLinks: true))
+        .source(try await source())
       }
       guard receipt.sha256 == blob.sha256, receipt.byteCount == blob.byteCount else {
         throw BlobStoreError.integrityMismatch
@@ -110,6 +119,12 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
     guard try await FileSystem.shared.info(forFileAt: path, infoAboutSymbolicLink: true) == nil else {
       throw IndraError("Destination already exists: \(path)")
     }
+    try await get(blob) {
+      try await BlobFileSink(path: path, expected: blob, journal: journal, publication: .createOnly)
+    }
+  }
+
+  func get(_ blob: BlobRef, sink: @escaping @Sendable () async throws -> any DataSink) async throws {
     var failure = BlobStoreError.unavailable
     for host in await hosts(for: blob) {
       try Task.checkCancellation()
@@ -126,7 +141,7 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
       }
       do {
         _ = try await system.transfers.transfer(ticket) {
-          .sink(try await BlobFileSink(path: path, expected: blob, journal: journal, publication: .createOnly))
+          .sink(try await sink())
         }
         return
       } catch let error as CommitUnconfirmed {
@@ -188,15 +203,21 @@ extension BlobClient {
   }
 
   package func get(_ ref: OwnedBlobRef, to path: String, progress: @escaping BlobTransferProgress) async throws {
+    try await get(ref) {
+      let sink = try await BlobFileSink(
+        path: FilePath(path), expected: ref.content, journal: journal, publication: .createOnly)
+      return ProgressSink(sink: sink, progress: progress)
+    }
+  }
+
+  func get(_ ref: OwnedBlobRef, sink: @escaping @Sendable () async throws -> any DataSink) async throws {
     let service = try await host(for: ref.host)
     let ticket = try await service.offerOwnedGet(ref, for: system.endpoint)
     guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
       throw RPCError.invalidMessage
     }
     _ = try await system.transfers.transfer(ticket) {
-      let sink = try await BlobFileSink(
-        path: FilePath(path), expected: ref.content, journal: journal, publication: .createOnly)
-      return .sink(ProgressSink(sink: sink, progress: progress))
+      .sink(try await sink())
     }
   }
 

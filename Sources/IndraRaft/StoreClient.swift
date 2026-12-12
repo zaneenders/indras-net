@@ -49,22 +49,29 @@ actor StoreClient: NodeStoreClient {
     }
   }
 
-  private let transport: RaftTransport
-  private let receptionist: Receptionist
-  private let system: TCPActorSystem
+  private enum Route: Sendable {
+    case embedded(RaftTransport, Receptionist, TCPActorSystem)
+    case socket(SocketRoute)
+  }
+
+  private let route: Route
   private let workerID: UUID
   private var registrations: [JobCapability: Int] = [:]
   private var workers: [Task<Void, Never>] = []
   private var stopped = false
 
   private init(context: ServiceContext, transport: RaftTransport) {
-    self.transport = transport
-    self.receptionist = context.receptionist
-    self.system = context.actorSystem
+    self.route = .embedded(transport, context.receptionist, context.actorSystem)
     self.workerID = context.nodeID
   }
 
+  init(route: SocketRoute) {
+    self.route = .socket(route)
+    self.workerID = route.identity.nodeID
+  }
+
   static func install(in context: ServiceContext, transport: RaftTransport) async throws -> StoreClient {
+    try await SocketRoute.install(in: context, transport: transport)
     let client = StoreClient(context: context, transport: transport)
     try await context.onShutdown { await client.stop() }
     try await context.installStoreClient(client)
@@ -73,7 +80,7 @@ actor StoreClient: NodeStoreClient {
 
   var hasJobHandlers: Bool { !stopped && !workers.isEmpty }
 
-  private func stop() async {
+  func stop() async {
     stopped = true
     for worker in workers { worker.cancel() }
     for worker in workers { await worker.value }
@@ -81,11 +88,20 @@ actor StoreClient: NodeStoreClient {
     registrations.removeAll()
   }
 
-  private func request(_ request: RaftRequest, until deadline: ContinuousClock.Instant?) async throws -> RaftReply {
+  func checkActive() throws {
     try Task.checkCancellation()
     guard !stopped else { throw RaftServiceError.stopped }
-    return try await transport.forward(
-      RaftForward(peer: nil, group: transport.configuredStore, request: request), until: deadline)
+  }
+
+  private func request(_ request: RaftRequest, until deadline: ContinuousClock.Instant?) async throws -> RaftReply {
+    try checkActive()
+    switch route {
+    case .embedded(let transport, _, _):
+      return try await transport.forward(
+        RaftForward(peer: nil, group: transport.configuredStore, request: request), until: deadline)
+    case .socket(let route):
+      return try await route.request(request, until: deadline)
+    }
   }
 
   func value(for key: String) async throws -> StateValue? {
@@ -198,15 +214,24 @@ actor StoreClient: NodeStoreClient {
     let capability = JobCapability(queue: queue, name: Job.name, version: Job.version)
     guard registrations[capability] == nil else { throw IndraError("Job handler is already registered") }
     registrations[capability] = maxConcurrent
-    let definition = WorkerDefinition(storeID: transport.storeID, capability: capability, maxConcurrent: maxConcurrent)
-    let service = JobWorkerService(actorSystem: system, definition: definition)
-    let name = "\(JobWorkerService.serviceName).\(queue).\(Job.name).v\(Job.version)"
-    let key = ServiceKey<JobWorkerService>(name.utf8.count <= 128 ? name : JobWorkerService.serviceName)
     do {
-      try await receptionist.register(service, with: key)
-      guard !stopped else {
-        await receptionist.unregister(service, from: key)
-        throw RaftServiceError.stopped
+      switch route {
+      case .embedded(let transport, let receptionist, let system):
+        let definition = WorkerDefinition(
+          storeID: transport.storeID, capability: capability, maxConcurrent: maxConcurrent)
+        let withdraw = try await definition.publish(system: system, receptionist: receptionist)
+        guard !stopped else {
+          await withdraw()
+          throw RaftServiceError.stopped
+        }
+      case .socket(let route):
+        let advertisement = try await route.advertise(capability, maxConcurrent: maxConcurrent)
+        guard !stopped else {
+          advertisement.cancel()
+          await advertisement.value
+          throw RaftServiceError.stopped
+        }
+        workers.append(advertisement)
       }
     } catch {
       registrations[capability] = nil

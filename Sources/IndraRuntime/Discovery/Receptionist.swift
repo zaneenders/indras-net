@@ -14,6 +14,7 @@ package actor Receptionist {
   private var peers: [ActorEndpoint: ServicePeer] = [:]
   private var cachedListings: [RegistrationKey: [DiscoveredService]]?
   private var watchers: [UUID: ServiceWatcher] = [:]
+  private var sessions: [String: @Sendable (Data, LocalSession) async throws -> Void] = [:]
   private var commands: [String: @Sendable (Data) async throws -> Data] = [:]
   private var queries: [String: @Sendable (isolated Receptionist, NodeStatus) async throws -> Data] = [:]
 
@@ -40,6 +41,20 @@ package actor Receptionist {
     guard !stopped else { throw IndraError("Receptionist is stopping") }
     guard let run = commands[name] else { throw IndraError("Unknown local service command \(name)") }
     return try await run(payload)
+  }
+
+  package func registerSession<Input: Decodable & Sendable>(
+    _ name: String, run: @escaping @Sendable (Input, LocalSession) async throws -> Void
+  ) throws {
+    guard !stopped, sessions[name] == nil else { throw IndraError("Cannot register local session \(name)") }
+    sessions[name] = { payload, session in
+      try await run(JSONDecoder().decode(Input.self, from: payload), session)
+    }
+  }
+
+  func runSession(_ name: String, payload: Data, session: LocalSession) async throws {
+    guard !stopped, let run = sessions[name] else { throw IndraError("Unknown local session \(name)") }
+    try await run(payload, session)
   }
 
   package func registerCommand<Input: Codable & Sendable, Output: Codable & Sendable>(
@@ -221,6 +236,7 @@ package actor Receptionist {
     cachedListings = nil
     queries.removeAll()
     commands.removeAll()
+    sessions.removeAll()
     for watcher in watchers.values { watcher.finish() }
     watchers.removeAll()
   }

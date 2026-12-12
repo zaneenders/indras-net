@@ -18,6 +18,7 @@ let package = Package(
   name: "IndrasNet",
   platforms: [.macOS(.v27)],
   products: [
+    .library(name: "IndraClient", targets: ["IndraClient"]),
     .library(name: "IndraNode", targets: ["IndraNode"]),
     .executable(name: "indra", targets: ["IndraCLI"])
   ],
@@ -82,6 +83,11 @@ let package = Package(
         .product(name: "_NIOFileSystem", package: "swift-nio")
       ],
       path: "Examples/IndraDemo",
+      swiftSettings: sharedSwiftSettings
+    ),
+    .target(
+      name: "IndraClient",
+      dependencies: ["IndraBlob", "IndraRaft", "IndraRuntime"],
       swiftSettings: sharedSwiftSettings
     ),
     .target(
@@ -209,7 +215,7 @@ let package = Package(
     .testTarget(
       name: "IndraNodeTests",
       dependencies: [
-        "IndraNode", "IndraHealth", "IndraJobTestNode", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu",
+        "IndraClient", "IndraNode", "IndraHealth", "IndraJobTestNode", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu",
         "TCPActorSystem", "Networking",
         .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "NIOCore", package: "swift-nio"),

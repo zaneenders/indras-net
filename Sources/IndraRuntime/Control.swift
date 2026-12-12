@@ -19,6 +19,7 @@ package enum ControlRequest: Codable, Sendable {
   case services
   case queryService(String)
   case serviceCommand(String, Data)
+  case session(String, Data)
   case ping(String)
   case join(PeerAddress)
   case reload
@@ -32,13 +33,16 @@ package enum ControlReply: Codable, Sendable {
   case failure(String)
 }
 
-private let controlTarget: UInt32 = 0x494E_4452
+let controlTarget: UInt32 = 0x494E_4452
 
-private enum ControlOpcode: UInt32 {
+enum ControlOpcode: UInt32 {
   case request = 1
   case reply = 2
   case serviceReport = 3
   case serviceCommandReply = 4
+  case sessionValue = 5
+  case sessionBytes = 6
+  case sessionFailure = 7
 }
 
 package enum NodeControl: Sendable {
@@ -168,25 +172,24 @@ private func listen(
 }
 
 func serveControlConnection(_ connection: Connection, runtime: NodeRuntime) async throws {
-  try await withDeadline(
-    deadline: .now.advanced(by: NodeControl.commandTimeout), timeoutError: IndraError("Control request timed out")
-  ) {
-    try await withTaskCancellationHandler {
-      try await connection.executeThenClose { input, _ in
-        var iterator = input.makeAsyncIterator()
-        guard let frame = try await iterator.next() else { return }
-        let reply: Frame
+  try await LocalSession.withConnection(connection) { session in
+    let frame = try await session.next()
+    do {
+      let request = try decode(frame, opcode: .request, as: ControlRequest.self)
+      if case .session(let name, let input) = request {
         do {
-          let request = try decode(frame, opcode: .request, as: ControlRequest.self)
-          reply = try await handle(request, runtime: runtime)
+          try await runtime.receptionist.runSession(name, payload: input, session: session)
         } catch {
-          reply = try encode(ControlReply.failure(String(describing: error)), opcode: .reply)
+          try await session.fail(error)
         }
-        // Async writer completion only enqueues data; await the socket write before closing.
-        try await connection.channel.writeAndFlush(reply).get()
+        return
       }
-    } onCancel: {
-      connection.channel.close(promise: nil)
+      let reply = try await withDeadline(
+        deadline: .now + NodeControl.commandTimeout, timeoutError: IndraError("Control request timed out")
+      ) { try await handle(request, runtime: runtime) }
+      try await session.write(reply)
+    } catch {
+      try await session.write(encode(ControlReply.failure(String(describing: error)), opcode: .reply))
     }
   }
 }
@@ -194,6 +197,7 @@ func serveControlConnection(_ connection: Connection, runtime: NodeRuntime) asyn
 private func handle(_ request: ControlRequest, runtime: NodeRuntime) async throws -> Frame {
   let reply: ControlReply
   switch request {
+  case .session: throw IndraError("Expected a single control request")
   case .status: reply = .status(await runtime.status())
   case .monitor: reply = .monitor(await runtime.monitor())
   case .services: reply = .services(await runtime.receptionist.services())
@@ -217,11 +221,11 @@ private func controlFrame(opcode: ControlOpcode, payload: Data) -> Frame {
   Frame(target: controlTarget, opcode: opcode.rawValue, payload: ByteBuffer(bytes: payload))
 }
 
-private func encode<Value: Encodable>(_ value: Value, opcode: ControlOpcode) throws -> Frame {
+func encode<Value: Encodable>(_ value: Value, opcode: ControlOpcode) throws -> Frame {
   controlFrame(opcode: opcode, payload: try JSONEncoder().encode(value))
 }
 
-private func decode<Value: Decodable>(_ frame: Frame, opcode: ControlOpcode, as type: Value.Type) throws -> Value {
+func decode<Value: Decodable>(_ frame: Frame, opcode: ControlOpcode, as type: Value.Type) throws -> Value {
   guard frame.target == controlTarget, frame.opcode == opcode.rawValue else {
     throw IndraError("Invalid control message")
   }
