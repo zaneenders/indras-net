@@ -12,6 +12,7 @@ struct PeerHistory: Codable, Sendable {
   let nodeID: UUID
   let cluster: String
   private(set) var peers: [RememberedPeer]
+  private(set) var retiredIDs: Set<UUID>?
 
   init(nodeID: UUID, cluster: String) {
     self.version = 1
@@ -22,8 +23,15 @@ struct PeerHistory: Codable, Sendable {
 
   var addresses: [PeerAddress] { peers.map(\.address) }
 
+  func isRetired(_ id: UUID) -> Bool { retiredIDs?.contains(id) == true }
+
+  mutating func retire(_ ids: Set<UUID>) {
+    peers.removeAll { ids.contains($0.id) }
+    retiredIDs = (retiredIDs ?? []).union(ids)
+  }
+
   mutating func record(_ node: NodeIdentity, at date: Date) {
-    guard node.id != nodeID else { return }
+    guard node.id != nodeID, !isRetired(node.id) else { return }
     peers.removeAll { $0.id == node.id || $0.address == node.address }
     peers.append(RememberedPeer(id: node.id, address: node.address, lastSeen: date))
     peers.sort { $0.lastSeen > $1.lastSeen }
@@ -44,7 +52,8 @@ struct PeerHistory: Codable, Sendable {
     guard history.peers.count <= 256,
       Set(history.peers.map(\.id)).count == history.peers.count,
       Set(history.addresses).count == history.peers.count,
-      !history.peers.contains(where: { $0.id == nodeID })
+      !history.isRetired(nodeID),
+      !history.peers.contains(where: { $0.id == nodeID || history.isRetired($0.id) })
     else { throw IndraError("Invalid peer history") }
     for peer in history.peers { try peer.address.validate() }
     var sorted = history

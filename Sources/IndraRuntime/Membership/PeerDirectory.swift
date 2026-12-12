@@ -57,15 +57,17 @@ struct PeerDirectory: Sendable {
     let replaced = identities.values.filter {
       $0.endpoint != peer.endpoint && !retired.contains($0.endpoint) && ($0.id == peer.id || $0.address == peer.address)
     }
-    for old in replaced {
-      retired.insert(old.endpoint)
-      if current[old.id]?.endpoint == old.endpoint { current[old.id] = nil }
-      if verification.byID[old.id] == old.endpoint { verification.byID[old.id] = nil }
-      if verification.byAddress[old.address] == old.endpoint { verification.byAddress[old.address] = nil }
-    }
+    for old in replaced { retire(old) }
     verification.byID[peer.id] = peer.endpoint
     verification.byAddress[peer.address] = peer.endpoint
     return (replaced, learn(peer))
+  }
+
+  mutating func retire(_ old: NodeIdentity) {
+    retired.insert(old.endpoint)
+    if current[old.id]?.endpoint == old.endpoint { current[old.id] = nil }
+    if verification.byID[old.id] == old.endpoint { verification.byID[old.id] = nil }
+    if verification.byAddress[old.address] == old.endpoint { verification.byAddress[old.address] = nil }
   }
 
   func resolve(_ target: String, local: NodeIdentity, isMember: (NodeIdentity) -> Bool) throws -> NodeIdentity? {

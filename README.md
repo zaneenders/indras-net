@@ -57,6 +57,8 @@ swift run indra init --store-id STORE_UUID --replica-directory /absolute/raft --
 swift run indra daemon
 # List cluster members and their SWIM states.
 swift run indra nodes
+# Permanently retire unreachable SWIM peers on each daemon without changing Raft membership.
+swift run indra retire NODE_UUID [NODE_UUID ...]
 # Monitor membership, probes, and builds. Press S for the selected node’s services or use --json for one snapshot.
 swift run indra monitor
 # Read telemetry and rollout.builds/raft; caughtUpVoters uses the observed leader's commit, including joint voters.

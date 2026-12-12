@@ -29,6 +29,7 @@ package enum ControlRequest: Codable, Sendable {
   case session(String, Data)
   case ping(String)
   case join(PeerAddress)
+  case retire(Set<UUID>)
   case reload
 
   var isApplicationRequest: Bool {
@@ -240,6 +241,9 @@ private func handle(_ request: ControlRequest, runtime: NodeRuntime) async throw
     return controlFrame(opcode: .serviceCommandReply, payload: payload)
   case .ping(let target): reply = .pong(try await runtime.ping(target))
   case .join(let address): reply = .pong(try await runtime.join(address))
+  case .retire(let ids):
+    try await runtime.retire(ids)
+    reply = .status(await runtime.status())
   case .reload:
     try await runtime.reload()
     reply = .status(await runtime.status())

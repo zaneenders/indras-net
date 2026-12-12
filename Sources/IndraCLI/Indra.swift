@@ -15,9 +15,8 @@ struct Indra: AsyncParsableCommand {
     version: BuildIdentity.current.summary,
     subcommands: [
       Initialize.self, Configure.self, Config.self, Daemon.self, Status.self, Nodes.self, Monitor.self, Services.self,
-      Health.self,
-      Ping.self,
-      Join.self, Reload.self, Upgrade.self, SetuCommand.self, BlobCommand.self, RaftCommand.self, JobsCommand.self
+      Health.self, Ping.self, Join.self, Retire.self, Reload.self, Upgrade.self, SetuCommand.self, BlobCommand.self,
+      RaftCommand.self, JobsCommand.self
     ])
 }
 
@@ -324,6 +323,21 @@ struct Join: AsyncParsableCommand {
       try await NodeControl.request(
         .join(address), socket: options.controlSocket(), timeout: .seconds(65)),
       json: options.json)
+  }
+}
+
+struct Retire: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(
+    abstract: "Permanently retire unreachable peer UUIDs from this daemon's SWIM membership and discovery history.")
+  @OptionGroup var options: LocalOptions
+  @Argument(help: "Remote node UUIDs to retire on this daemon.", transform: parseUUID) var ids: [UUID]
+
+  func run() async throws {
+    guard
+      case .status(let status) = try await NodeControl.request(
+        .retire(Set(ids)), socket: options.controlSocket(), timeout: .seconds(65))
+    else { throw IndraError("Unexpected daemon response") }
+    try printStatus(status, json: options.json)
   }
 }
 

@@ -96,7 +96,7 @@ struct SocketClientTests {
           let value = try await client.state.value(for: "key")
           #expect(value == .string("shared"))
         }
-        for request: ControlRequest in [.status, .reload, .serviceCommand("indra.raft.v1", Data())] {
+        for request: ControlRequest in [.status, .reload, .retire([UUID()]), .serviceCommand("indra.raft.v1", Data())] {
           let error = try await #require(throws: IndraError.self) {
             try await NodeControl.request(request, socket: socket, timeout: .seconds(2))
           }

@@ -264,6 +264,46 @@ package actor NodeRuntime {
     return try await contact(PeerAddress(target), retryOnDisconnect: true)
   }
 
+  func retire(_ ids: Set<UUID>) async throws {
+    guard !stopped, peerHistoryPath != nil else { throw IndraError("Peer history is unavailable") }
+    guard !ids.isEmpty, !ids.contains(identity.id) else { throw IndraError("Supply remote peer UUIDs") }
+
+    // Validate the entire batch before changing either SWIM or the persisted retry list.
+    let members = status().members.filter { ids.contains($0.node.id) }
+    var addresses: Set<PeerAddress> = []
+    for id in ids where !peerHistory.isRetired(id) {
+      if let member = members.first(where: { $0.node.id == id }) {
+        guard member.state == .unreachable else { throw IndraError("Peer \(id) is not unreachable") }
+        addresses.insert(member.node.address)
+      } else if let saved = peerHistory.peers.first(where: { $0.id == id }),
+        discoveryErrors[saved.address.description] != nil
+      {
+        // After a restart, a decommissioned peer may only exist in discovery history.
+        addresses.insert(saved.address)
+      } else {
+        throw IndraError("No unreachable peer with UUID \(id)")
+      }
+    }
+    if let seed = configuration.seeds.first(where: addresses.contains) {
+      throw IndraError("Remove \(seed) from the configured seeds first")
+    }
+
+    peerHistory.retire(ids)
+    peerHistoryNeedsSave = true
+    for member in members {
+      peers.retire(member.node)
+      if case .applied(let change) = swim.confirmDead(node: member.node.swimNode) { record(change) }
+    }
+    for address in addresses {
+      bootstraps[address]?.task?.cancel()
+      discoveryErrors[address.description] = nil
+    }
+    await savePeerHistory(force: true)
+    if let error = discoveryErrors["peer-history"] {
+      throw IndraError("Retired in memory but could not save peer history: \(error)")
+    }
+  }
+
   package func runMembership() async throws {
     guard !stopped else { return }
     let task = startMembership()
@@ -395,6 +435,7 @@ package actor NodeRuntime {
           let result = await probe(
             node, payload: payload, timeout: timeout, sequenceNumber: number, pingRequestOrigin: origin)
           guard !stopped, !Task.isCancelled else { throw CancellationError() }
+          guard !peerHistory.isRetired(target.id) else { throw IndraError("Peer has been retired") }
           for reply in onPingResponse(
             response: result, pingRequestOrigin: origin,
             pingRequestSequenceNumber: originSequence)
@@ -451,7 +492,9 @@ package actor NodeRuntime {
   }
 
   private func savePeerHistory(force: Bool) async {
-    if force { await peerHistorySave?.value }
+    if force {
+      while let pending = peerHistorySave { await pending.value }
+    }
     guard force || !stopped else { return }
     guard peerHistorySave == nil, peerHistoryNeedsSave, let peerHistoryPath else { return }
     let now = ContinuousClock.now
@@ -586,9 +629,10 @@ package actor NodeRuntime {
       } while serviceRefreshRequested && !stopped && !Task.isCancelled
       refreshingServices = false
     case .ping(let target, let payload, let timeout, let sequenceNumber):
+      guard isCurrent(target) else { return }
       let response = await probe(
         target, payload: payload, timeout: timeout, sequenceNumber: sequenceNumber, pingRequestOrigin: nil)
-      guard !stopped, !Task.isCancelled else { return }
+      guard !stopped, !Task.isCancelled, let peer = peers[target], !peerHistory.isRetired(peer.id) else { return }
       // SWIM intentionally omits a directive for direct timeout -> suspect transitions.
       let previous = swim.status(of: target).map(Member.State.init)
       let directives = onPingResponse(response: response, pingRequestOrigin: nil, pingRequestSequenceNumber: nil)
@@ -596,8 +640,8 @@ package actor NodeRuntime {
         if case .gossipProcessed(let gossip) = directive { record(gossip) }
         if case .sendPingRequests(let directive) = directive { pendingWork.yield(.indirect(directive)) }
       }
-      if case .timeout = response, let current = swim.status(of: target), let node = peers[target] {
-        telemetry.recordChange(node: node, previous: previous, current: Member.State(current))
+      if case .timeout = response, let current = swim.status(of: target) {
+        telemetry.recordChange(node: peer, previous: previous, current: Member.State(current))
       }
     case .indirect(let directive): await probeIndirectly(directive)
     }
@@ -621,7 +665,7 @@ package actor NodeRuntime {
   }
 
   private func probeIndirectly(_ directive: SWIM.Instance.SendPingRequestDirective) async {
-    guard let target = try? identity(for: directive.target) else { return }
+    guard isCurrent(directive.target), let target = try? identity(for: directive.target) else { return }
     let response = await withTaskGroup(of: SWIM.PingResponse.self) { tasks in
       for detail in directive.requestDetails {
         tasks.addTask { await self.indirectRequest(detail, target: target, timeout: directive.timeout) }
@@ -650,6 +694,7 @@ package actor NodeRuntime {
   ) async -> SWIM.PingResponse {
     let response: SWIM.PingResponse
     do {
+      guard isCurrent(target), isCurrent(detail.peerToPingRequestThrough) else { throw CancellationError() }
       let reply = try await request(
         .pingRequest(
           target: target, sequenceNumber: detail.sequenceNumber,
@@ -663,7 +708,7 @@ package actor NodeRuntime {
         target: target.swimNode, pingRequestOrigin: identity.swimNode,
         timeout: timeout, sequenceNumber: detail.sequenceNumber)
     }
-    if !stopped, !Task.isCancelled {
+    if !stopped, !Task.isCancelled, isCurrent(target) {
       _ = swim.onEveryPingRequestResponse(response, pinged: target.swimNode)
       await updateServices()
     }
@@ -759,6 +804,7 @@ package actor NodeRuntime {
         try Task.checkCancellation()
         guard !stopped else { throw IndraError("Node is stopping") }
       }
+      guard !peerHistory.isRetired(reply.node.id) else { throw IndraError("Peer has been retired") }
       let update = try peers.verify(reply.node, observed: observed, checkedIncumbent: incumbent?.endpoint)
       if update.identityChanged { noteIdentityChange(reply.node.swimNode) }
       for previous in update.retired {
@@ -804,7 +850,7 @@ package actor NodeRuntime {
   }
 
   private func verifyCandidate(_ peer: NodeIdentity) {
-    guard peer.id != identity.id, !peers.retired.contains(peer.endpoint),
+    guard peer.id != identity.id, !peerHistory.isRetired(peer.id), !peers.retired.contains(peer.endpoint),
       bootstraps[peer.address]?.task == nil,
       bootstraps[peer.address]?.retry.map({ $0.nextAttempt <= .now }) ?? true
     else { return }
@@ -875,7 +921,9 @@ package actor NodeRuntime {
       throw IndraError("Peer uses a different cluster or protocol version")
     }
     try sender.validate()
-    guard !peers.retired.contains(sender.endpoint) else { throw IndraError("Peer process has been retired") }
+    guard !peerHistory.isRetired(sender.id), !peers.retired.contains(sender.endpoint) else {
+      throw IndraError("Peer process has been retired")
+    }
     guard sender.id != identity.id || sender.endpoint == identity.endpoint else {
       throw IndraError("Duplicate node ID; generate a separate configuration for each node")
     }
@@ -923,7 +971,7 @@ package actor NodeRuntime {
 
   private func isCurrent(_ node: NodeIdentity) -> Bool {
     if node.id == identity.id { return node.endpoint == identity.endpoint }
-    return peers.accepts(node)
+    return !peerHistory.isRetired(node.id) && peers.accepts(node)
   }
 
   private func isCurrent(_ node: ClusterMembership.Node) -> Bool {

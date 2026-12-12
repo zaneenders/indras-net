@@ -85,6 +85,81 @@ struct PeerHistoryTests {
     }
   }
 
+  @Test func retirementStopsProbesAndRejectsStaleGossipAcrossRestarts() async throws {
+    let files = FileSystem.shared
+    let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))
+    defer { _ = try? await files.removeItem(at: root, strategy: .sequential, recursively: true) }
+    let path = root.appending("peers.json").string
+    let configuration = makeConfiguration(name: "observer", seeds: [])
+    try await withPeerHistoryRuntime(configuration: makeConfiguration(name: "old", seeds: []), historyPath: nil) {
+      old in
+      let peer = await old.identity
+      try await withPeerHistoryRuntime(configuration: configuration, historyPath: path) { observer in
+        _ = try await observer.ping(peer.address.description)
+        try await historyEventually { await observer.status().members.first?.state == .alive }
+        await #expect(throws: IndraError.self) { try await observer.retire([peer.id]) }
+        await old.shutdown()
+        try await historyEventually { await observer.status().members.first?.state == .unreachable }
+        await #expect(throws: IndraError.self) { try await observer.retire([peer.id, UUID()]) }
+        await #expect(throws: IndraError.self) { try await observer.retire([configuration.id]) }
+        #expect(await observer.status().members.first?.node.id == peer.id)
+        try await observer.retire([peer.id])
+        try await observer.retire([peer.id])
+        #expect(await observer.status().members.isEmpty)
+        let saved = try await PeerHistory.load(path: path, nodeID: configuration.id, cluster: configuration.cluster)
+        #expect(saved.isRetired(peer.id))
+        #expect(saved.addresses.isEmpty)
+        let before = await observer.monitor()
+        try await historyEventually { await observer.monitor().protocolPeriod >= before.protocolPeriod + 4 }
+        #expect(await observer.monitor().outbound.ping == before.outbound.ping)
+        #expect(await observer.status().discoveryErrors.isEmpty)
+      }
+      try await withPeerHistoryRuntime(configuration: configuration, historyPath: path) { observer in
+        let sender = historyIdentity(id: UUID(), port: 12345)
+        _ = try await observer.receive(
+          MembershipRequest(
+            version: 1, cluster: configuration.cluster, node: sender,
+            probe: .ping(
+              sequenceNumber: 1, payload: [GossipMember(node: peer, status: .alive(100), protocolPeriod: 100)])))
+        #expect(await observer.status().members.allSatisfy { $0.node.id != peer.id })
+        await #expect(throws: IndraError.self) {
+          _ = try await observer.receive(
+            MembershipRequest(
+              version: 1, cluster: configuration.cluster, node: peer, probe: .ping(sequenceNumber: 2, payload: [])))
+        }
+        var replacement = makeConfiguration(name: "new", seeds: [])
+        replacement.port = peer.address.port
+        try await withPeerHistoryRuntime(configuration: replacement, historyPath: nil) { new in
+          let result = try await observer.ping(peer.address.description)
+          #expect(result.node.id == (await new.identity.id))
+        }
+      }
+    }
+  }
+
+  @Test func retirementHandlesFailedDiscoveryWithoutRemovingSeedsOrOtherOfflinePeers() async throws {
+    let files = FileSystem.shared
+    let root = try await files.createTemporaryDirectory(template: files.temporaryDirectory.appending("XXXXXXXX"))
+    defer { _ = try? await files.removeItem(at: root, strategy: .sequential, recursively: true) }
+    let path = root.appending("peers.json").string
+    let old = historyIdentity(id: UUID(), port: 1)
+    let seed = historyIdentity(id: UUID(), port: 2)
+    let configuration = makeConfiguration(name: "observer", seeds: [seed.address])
+    var history = PeerHistory(nodeID: configuration.id, cluster: configuration.cluster)
+    history.record(seed, at: .now)
+    history.record(old, at: .now)
+    try await history.save(path: path)
+    try await withPeerHistoryRuntime(configuration: configuration, historyPath: path) { observer in
+      try await historyEventually { await observer.status().discoveryErrors.count == 2 }
+      await #expect(throws: IndraError.self) { try await observer.retire([seed.id, old.id]) }
+      try await observer.retire([old.id])
+      let saved = try await PeerHistory.load(path: path, nodeID: configuration.id, cluster: configuration.cluster)
+      #expect(saved.addresses == [seed.address])
+      #expect(saved.retiredIDs == [old.id])
+      #expect(await observer.status().discoveryErrors[old.address.description] == nil)
+    }
+  }
+
   @Test(arguments: [false, true])
   func invalidOrUnavailableHistoryFallsBackToSeeds(corrupt: Bool) async throws {
     let files = FileSystem.shared
