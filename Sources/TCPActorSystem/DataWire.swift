@@ -171,7 +171,9 @@ enum DataWire {
         throw uncertain
       }
       committed = true
-      // The receiver has committed even if the sender disconnects before observing the receipt.
+      // The sender can close as soon as it sees the receipt. That EOF must not cancel
+      // the receiver while the connection drains its final write after a successful commit.
+      try? await connection.setInputCloseHandler(nil)
       try? await send(.committed, value: receipt, connection: connection)
       return receipt
     }

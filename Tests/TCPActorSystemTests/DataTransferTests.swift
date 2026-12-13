@@ -1,11 +1,33 @@
 import Foundation
 import NIOCore
 import Networking
-import TCPActorSystem
+import Synchronization
 import Testing
+
+@testable import TCPActorSystem
 
 @Suite(.timeLimit(.minutes(1)))
 struct DataTransferTests {
+  @Test func committedDownloadDoesNotCancelItsOwnerOnSocketClose() async throws {
+    try await withSystems(host: "127.0.0.1", port: 0, callTimeout: .seconds(2), connectTimeout: .seconds(2)) {
+      sender, receiver in
+      let bytes = ByteBuffer(string: "abc")
+      let ticket = try await sender.transfers.offer(to: receiver.endpoint, byteCount: 3) {
+        .source(MemorySource(bytes: bytes, beforeRead: {}))
+      }
+      let sink = MemorySink()
+      let cancelled = Mutex(false)
+      let connection = try await FramedTCP<ActorFraming>.connect(
+        host: ticket.endpoint.host, port: ticket.endpoint.port, connectTimeout: .seconds(2))
+      let receipt = try await DataWire.connect(
+        ticket, connection: connection, transfers: receiver.transfers, open: { .sink(sink) },
+        cancel: { cancelled.withLock { $0 = true } })
+      #expect(await receiver.transfers.receipt(for: ticket.id) == receipt)
+      #expect(await sink.published == bytes)
+      #expect(!cancelled.withLock { $0 })
+    }
+  }
+
   @Test func transfersBytesWhileRPCRemainsUsableAndConsumesTheTicketOnce() async throws {
     try await withSystems(host: "127.0.0.1", port: 0, callTimeout: .seconds(2), connectTimeout: .seconds(2)) {
       receiver, sender in
