@@ -4,6 +4,7 @@ import NIOCore
 import Networking
 import OrderedCollections
 import RaftCore
+import SetuCore
 import Synchronization
 import TCPActorSystem
 import Testing
@@ -426,6 +427,10 @@ struct RaftForwardingTests {
           requestID: UUID(), socket: leader.socket)
       }
       let caughtUp = try await returned.waitForStatus(timeout: .seconds(45)) { $0.appliedIndex >= latest }
+      let activity = returned.context.actorSystem.transfers.monitor.snapshot()
+      #expect(activity.receivedBytes >= firstChunk.totalLength)
+      #expect(
+        activity.recent.contains { $0.kind == .raftSnapshot && $0.direction == .receive && $0.state == .complete })
       #expect(caughtUp.snapshotIndex == compacted.snapshotIndex)
       #expect(caughtUp.term == elected.term)
       #expect(caughtUp.leader == elected.leader)
@@ -880,7 +885,20 @@ struct RaftForwardingTests {
       await #expect(throws: RaftServiceError.wrongReplica) {
         try await service.append(RaftAppendRequest(heartbeat), bodies: nil, identity: foreign)
       }
-      await #expect(throws: RaftServiceError.wrongReplica) { try await service.install(snapshot, identity: foreign) }
+      let transfers = replica.context.actorSystem.transfers
+      let ticket = try await transfers.offer(to: replica.node.endpoint, byteCount: 1, kind: .raftSnapshot) {
+        Issue.record("Invalid metadata must be rejected before opening the data stream")
+        throw RPCError.invalidMessage
+      }
+      defer { await transfers.withdraw(ticket.id) }
+      await #expect(throws: RaftServiceError.wrongReplica) {
+        try await service.install(snapshot, ticket: ticket, identity: foreign)
+      }
+      let local = RaftIdentity(
+        cluster: Daemon.cluster, storeID: store.uuidString, bootstrapNode: replica.node.id.uuidString)
+      await #expect(throws: RPCError.invalidMessage) {
+        try await service.install(snapshot, ticket: ticket, identity: local)
+      }
       #expect(try await service.status(cluster: Daemon.cluster) == before)
     }
   }

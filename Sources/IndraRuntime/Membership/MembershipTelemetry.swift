@@ -1,5 +1,6 @@
 import DequeModule
 import SWIM
+package import SetuCore
 
 package struct ProbeTotals: Codable, Sendable {
   package private(set) var ping: UInt64 = 0
@@ -55,6 +56,7 @@ package struct MonitorSnapshot: Codable, Sendable {
   package let inFlight: Int
   package let events: [ProbeEvent]
   package let changes: [MembershipChange]
+  package let transfers: TransferSnapshot
 }
 
 struct MembershipTelemetry: Sendable {

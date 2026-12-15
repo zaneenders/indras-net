@@ -1,6 +1,7 @@
 import Distributed
 import Foundation
 package import IndraRuntime
+import SetuCore
 package import TCPActorSystem
 import _NIOFileSystem
 
@@ -87,7 +88,7 @@ package distributed actor SetuService {
     try FileSink.validate(size: size)
     let path = try directory.path(for: name)
     let journal = directory.journal
-    return try await actorSystem.transfers.offer(to: peer, byteCount: size) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: size, kind: .file) {
       .sink(try await FileSink(path: path, journal: journal))
     }
   }
@@ -98,7 +99,7 @@ package distributed actor SetuService {
     guard let info = try await FileSystem.shared.info(forFileAt: path, infoAboutSymbolicLink: true),
       info.type == .regular
     else { throw IndraError("Unknown shared file") }
-    return try await actorSystem.transfers.offer(to: peer, byteCount: info.size) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: info.size, kind: .file) {
       .source(try await FileSource(path: path, followLinks: false))
     }
   }

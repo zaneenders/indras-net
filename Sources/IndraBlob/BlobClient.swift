@@ -2,6 +2,7 @@ import Crypto
 import Distributed
 package import Foundation
 package import IndraRuntime
+import SetuCore
 import SystemPackage
 import TCPActorSystem
 import _NIOFileSystem
@@ -57,22 +58,53 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
     -> BlobRef
   {
     guard copies > 0 else { throw BlobStoreError.invalidCopyCount }
-    let hosts = await hosts(for: blob)
-    guard !hosts.isEmpty else { throw BlobStoreError.insufficientCopies }
     let prior = try await catalog.replicas(of: blob.sha256)
     if let prior, prior.blob != blob { throw BlobStoreError.integrityMismatch }
+    return try await distribute(blob, copies: copies, prior: prior, source: source)
+  }
+
+  package func repair(sha256: String) async throws -> BlobRef {
+    guard let prior = try await replicas(of: sha256) else { throw BlobStoreError.unavailable }
+    return try await distribute(prior.blob, copies: prior.targetCopies, prior: prior, source: nil)
+  }
+
+  private func distribute(
+    _ blob: BlobRef, copies: Int, prior: BlobReplicas?,
+    source: (@Sendable () async throws -> any DataSource)?
+  ) async throws -> BlobRef {
+    let hosts = await hosts(for: blob)
+    guard !hosts.isEmpty else { throw BlobStoreError.insufficientCopies }
     let recorded = Set(prior?.nodeIDs ?? [])
     var target = prior?.targetCopies ?? 0
     var confirmed: Set<UUID> = []
+    var donor: UUID?
+    // With no original file, find a healthy seed before repairing a higher-ranked host.
+    if source == nil {
+      for host in hosts {
+        try Task.checkCancellation()
+        let service = try BlobService.resolve(id: host.registration.address, using: system)
+        if (try? await service.has(blob)) == true {
+          donor = host.node.id
+          break
+        }
+      }
+      try Task.checkCancellation()
+      guard donor != nil else { throw BlobStoreError.unavailable }
+    }
+    var retrying = false
     for host in hosts where !confirmed.contains(host.node.id) {
       try Task.checkCancellation()
+      if retrying { system.transfers.monitor.recordRetry() }
       do {
         let service = try BlobService.resolve(id: host.registration.address, using: system)
-        try await store(blob, from: source, on: service)
+        try await store(blob, from: source, donor: donor, on: service)
       } catch {
         try Task.checkCancellation()
+        retrying = true
         continue
       }
+      retrying = false
+      donor = host.node.id
       if !recorded.contains(host.node.id) || target < copies {
         try await catalog.record(blob, on: host.node.id, targetCopies: copies)
         target = max(target, copies)
@@ -84,7 +116,7 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
   }
 
   private func store(
-    _ blob: BlobRef, from source: @escaping @Sendable () async throws -> any DataSource, on service: BlobService
+    _ blob: BlobRef, from source: (@Sendable () async throws -> any DataSource)?, donor: UUID?, on service: BlobService
   ) async throws {
     do {
       if try await service.has(blob) { return }
@@ -94,12 +126,25 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
       // A large existing copy can take longer to hash than a control RPC allows.
       try Task.checkCancellation()
     }
+    if let donor {
+      do {
+        try await replicate(blob, from: donor, on: service)
+        return
+      } catch {
+        try Task.checkCancellation()
+        // A lost poll response may follow a durable rename. Check before another upload.
+        if (try? await service.has(blob)) == true { return }
+        guard source != nil else { throw error }
+        system.transfers.monitor.recordRetry()
+      }
+    }
+    guard let source else { throw BlobStoreError.unavailable }
     let ticket = try await service.offerPut(blob, from: system.endpoint)
-    guard ticket.endpoint == service.id.endpoint, ticket.byteCount == blob.byteCount else {
+    guard ticket.kind == .blob, ticket.endpoint == service.id.endpoint, ticket.byteCount == blob.byteCount else {
       throw RPCError.invalidMessage
     }
     do {
-      let receipt = try await system.transfers.transfer(ticket) {
+      let receipt = try await system.transfers.transfer(ticket, resume: nil) {
         .source(try await source())
       }
       guard receipt.sha256 == blob.sha256, receipt.byteCount == blob.byteCount else {
@@ -110,6 +155,36 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
       guard uncertain.expected.sha256 == blob.sha256, uncertain.expected.byteCount == blob.byteCount,
         try await service.has(blob)
       else { throw uncertain }
+    }
+  }
+
+  private func replicate(_ blob: BlobRef, from donor: UUID, on service: BlobService) async throws {
+    let id = try await service.replicate(blob, from: donor)
+    do {
+      var delay = Duration.milliseconds(20)
+      let stallLimit = Duration.seconds(180)
+      var deadline = ContinuousClock.now + stallLimit
+      var received: Int64 = 0
+      while ContinuousClock.now < deadline {
+        try Task.checkCancellation()
+        switch try await service.pollReplica(id) {
+        case .running(let bytes):
+          guard bytes >= received, bytes <= blob.byteCount else { throw RPCError.invalidMessage }
+          if bytes > received { deadline = .now + stallLimit }
+          received = bytes
+        case .complete(let receipt):
+          guard receipt.id == id, receipt.sha256 == blob.sha256, receipt.byteCount == blob.byteCount else {
+            throw BlobStoreError.integrityMismatch
+          }
+          return
+        }
+        try await Task.sleep(for: delay)
+        delay = min(.seconds(1), delay * 2)
+      }
+      throw RPCError.timedOut
+    } catch {
+      await withTaskCancellationShield { try? await service.cancelReplica(id) }
+      throw error
     }
   }
 
@@ -126,13 +201,15 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
 
   func get(_ blob: BlobRef, sink: @escaping @Sendable () async throws -> any DataSink) async throws {
     var failure = BlobStoreError.unavailable
-    for host in await hosts(for: blob) {
+    for (index, host) in await hosts(for: blob).enumerated() {
       try Task.checkCancellation()
+      if index > 0 { system.transfers.monitor.recordRetry() }
       let ticket: TransferTicket
+      let service: BlobService
       do {
-        let service = try BlobService.resolve(id: host.registration.address, using: system)
+        service = try BlobService.resolve(id: host.registration.address, using: system)
         ticket = try await service.offerGet(blob, for: system.endpoint)
-        guard ticket.endpoint == service.id.endpoint, ticket.byteCount == blob.byteCount else {
+        guard ticket.kind == .blob, ticket.endpoint == service.id.endpoint, ticket.byteCount == blob.byteCount else {
           throw BlobStoreError.integrityMismatch
         }
       } catch {
@@ -140,8 +217,8 @@ package struct BlobClient: BlobStore, OwnedBlobStore {
         continue
       }
       do {
-        _ = try await system.transfers.transfer(ticket) {
-          .sink(try await sink())
+        _ = try await system.transfers.download(ticket, sink: try await sink()) {
+          try await service.offerGet(blob, for: system.endpoint)
         }
         return
       } catch let error as CommitUnconfirmed {
@@ -180,11 +257,12 @@ extension BlobClient {
     let service = try await host(for: ref.host)
     if try await service.hasOwned(ref) { return }
     let ticket = try await service.offerOwnedPut(ref, from: system.endpoint)
-    guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
+    guard ticket.kind == .ownedBlob, ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount
+    else {
       throw RPCError.invalidMessage
     }
     do {
-      let receipt = try await system.transfers.transfer(ticket) {
+      let receipt = try await system.transfers.transfer(ticket, resume: nil) {
         let source: any DataSource
         switch input {
         case .file(let path): source = try await FileSource(path: FilePath(path), followLinks: false)
@@ -213,11 +291,12 @@ extension BlobClient {
   func get(_ ref: OwnedBlobRef, sink: @escaping @Sendable () async throws -> any DataSink) async throws {
     let service = try await host(for: ref.host)
     let ticket = try await service.offerOwnedGet(ref, for: system.endpoint)
-    guard ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount else {
+    guard ticket.kind == .ownedBlob, ticket.endpoint == service.id.endpoint, ticket.byteCount == ref.content.byteCount
+    else {
       throw RPCError.invalidMessage
     }
-    _ = try await system.transfers.transfer(ticket) {
-      .sink(try await sink())
+    _ = try await system.transfers.download(ticket, sink: try await sink()) {
+      try await service.offerOwnedGet(ref, for: system.endpoint)
     }
   }
 

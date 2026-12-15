@@ -1,7 +1,9 @@
 import Foundation
 import IndraNode
 import NIOCore
+import SetuCore
 import Synchronization
+import TCPActorSystem
 import Testing
 import _NIOFileSystem
 
@@ -165,6 +167,15 @@ struct BlobStoreTests {
         root: root)
       defer { await other.stop() }
 
+      let discovery = ContinuousClock.now + .seconds(15)
+      for context in [first.context, second.context, reader.context] {
+        while await context.receptionist.services().filter({
+          ($0.node.id == firstID || $0.node.id == secondID) && $0.registration.key.hasPrefix("indra.blobs.")
+        }).count < 2 {
+          guard ContinuousClock.now < discovery else { throw BlobStoreError.unavailable }
+          try await Task.sleep(for: .milliseconds(50))
+        }
+      }
       let source = root.appending("source")
       let bytes = [UInt8](repeating: 0x41, count: 1_200_000) + [0, 0xff]
       try await bytes.write(
@@ -187,6 +198,16 @@ struct BlobStoreTests {
       let remote = try await reader.context.ownedBlobs.reference(on: firstID, allocation: allocation, content: ref)
       #expect(try await first.context.ownedBlobs.reference(on: firstID, allocation: allocation, content: ref) == remote)
       #expect(try await blobs.put(fileAt: source.string, copies: 2) == ref)
+      let uploads = reader.context.actorSystem.transfers.monitor.snapshot().recent
+      #expect(uploads.count { $0.kind == .blob && $0.direction == .send } == 1)
+      _ = try await FileSystem.shared.removeItem(at: source, strategy: .sequential, recursively: false)
+      let missing = firstStorage.appending(ref.sha256)
+      _ = try await FileSystem.shared.removeItem(at: missing, strategy: .sequential, recursively: false)
+      #expect(try await blobs.repair(sha256: ref.sha256) == ref)
+      #expect(try await [UInt8](contentsOf: missing, maximumSizeAllowed: .bytes(1_200_002)) == bytes)
+      let repaired = first.context.actorSystem.transfers.monitor.snapshot().recent
+      #expect(repaired.first?.kind == .blob && repaired.first?.direction == .receive)
+      #expect(repaired.first?.peer == "\(second.address.host):\(second.address.port)")
       // The third host must be discoverable before asserting it cannot count toward this store's copies.
       while await !reader.context.receptionist.services().contains(where: {
         $0.node.id == otherID && $0.registration.key.hasPrefix("indra.blobs.")
@@ -195,10 +216,10 @@ struct BlobStoreTests {
         try await Task.sleep(for: .milliseconds(50))
       }
       await #expect(throws: BlobStoreError.insufficientCopies) {
-        try await blobs.put(fileAt: source.string, copies: 3)
+        try await blobs.put(fileAt: missing.string, copies: 3)
       }
+      await #expect(throws: BlobStoreError.insufficientCopies) { try await blobs.repair(sha256: ref.sha256) }
       let saved = try JSONEncoder().encode(ref)
-      _ = try await FileSystem.shared.removeItem(at: source, strategy: .sequential, recursively: false)
       let observed = try #require(try await second.context.blobs.replicas(of: ref.sha256))
       await first.stop()
       let survivingCopy = root.appending("surviving-copy")
@@ -357,6 +378,8 @@ struct BlobStoreTests {
         options: .modifyFile(createIfNecessary: false, permissions: nil))
       let destination = root.appending("download")
       await #expect(throws: BlobStoreError.integrityMismatch) { try await blobs.get(ref, to: destination.string) }
+      await #expect(throws: BlobStoreError.unavailable) { try await blobs.repair(sha256: ref.sha256) }
+      await #expect(throws: BlobStoreError.invalidReference) { try await blobs.repair(sha256: "../invalid") }
       #expect(try await FileSystem.shared.info(forFileAt: destination, infoAboutSymbolicLink: true) == nil)
       #expect(try await blobs.put(fileAt: source.string, copies: 1) == ref)
       try await blobs.get(ref, to: destination.string)

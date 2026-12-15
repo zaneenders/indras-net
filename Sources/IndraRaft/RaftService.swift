@@ -3,6 +3,7 @@ package import Foundation
 package import IndraRuntime
 import NIOCore
 import RaftCore
+import SetuCore
 import TCPActorSystem
 import _NIOFileSystem
 
@@ -71,6 +72,7 @@ distributed actor RaftService {
   private let host: RaftHost
   private let transport: RaftTransport
   private let hooks: TransferHooks?
+  private var receivingWindow = false
 
   private init(
     actorSystem: TCPActorSystem, host: RaftHost, transport: RaftTransport, hooks: TransferHooks?
@@ -211,25 +213,48 @@ distributed actor RaftService {
     _ request: RaftAppendRequest, bodies: RaftBodyTransfer?, identity: RaftIdentity
   ) async throws -> RaftAppendResponse {
     try validateIdentity(identity)
+    let arguments = request.arguments
     var received: [Data] = []
     if let bodies {
+      try await transport.validateSource(bodies.ticket, leader: arguments.leaderId)
       received = try await RaftTransport.timed(until: .now + RaftBodyTransfer.timeout) { [actorSystem, hooks] in
         try await bodies.receive(using: actorSystem.transfers, beforeReceive: hooks?.beforeBodyReceive)
       }
     }
     do {
-      return .appended(try await host.append(request.arguments, bodies: received))
+      return .appended(try await host.append(arguments, bodies: received))
     } catch let missing as MissingValueBodies {
       return .missing(missing.references)
     }
   }
 
   distributed func install(
-    _ request: InstallSnapshot.Args, identity: RaftIdentity
+    _ request: InstallSnapshot.Args, ticket: TransferTicket, identity: RaftIdentity
   ) async throws -> InstallSnapshot.Reply {
     try validateIdentity(identity)
-    let reply = try await host.install(request, now: { .now })
-    await hooks?.beforeSnapshotReply?(request, reply)
+    guard request.data.isEmpty, request.checksum.count == RaftSnapshotFile.checksumLength,
+      ticket.kind == .raftSnapshot,
+      ticket.byteCount == (try RaftTransport.windowSize(offset: request.offset, total: request.totalLength))
+    else { throw RPCError.invalidMessage }
+    guard !receivingWindow else { throw RPCError.overloaded }
+    receivingWindow = true
+    defer { receivingWindow = false }
+    try await transport.validateSource(ticket, leader: request.leaderId)
+    let sink = try BufferSink(length: Int(ticket.byteCount), maximum: RaftTransport.snapshotChunkBytes)
+    _ = try await RaftTransport.timed(until: .now + .seconds(8)) { [actorSystem] in
+      try await actorSystem.transfers.transfer(ticket, resume: nil) { .sink(sink) }
+    }
+    let bytes = try await sink.bytes()
+    try Task.checkCancellation()
+    // Only verified windows enter the normal Raft transition, which rechecks term,
+    // membership, draft identity and offset, then validates the full snapshot before install.
+    let chunk = InstallSnapshot.Args(
+      term: request.term, rpcId: request.rpcId, leaderId: request.leaderId,
+      lastIncludedIndex: request.lastIncludedIndex, lastIncludedTerm: request.lastIncludedTerm,
+      offset: request.offset, totalLength: request.totalLength, checksum: request.checksum,
+      data: Data(bytes.readableBytesView))
+    let reply = try await host.install(chunk, now: { .now })
+    await hooks?.beforeSnapshotReply?(chunk, reply)
     return reply
   }
 

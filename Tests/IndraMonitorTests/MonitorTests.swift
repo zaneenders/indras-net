@@ -1,4 +1,5 @@
 import Foundation
+import SetuCore
 import Slate
 import TCPActorSystem
 import Testing
@@ -40,13 +41,15 @@ import Testing
     var copyBuffer = CopyBuffer()
     let size = TerminalSize(columns: 80, rows: 24)
     let members = zip(fixture.members, ["b", "c", "d"]).map { member, digit in
-      Member(node: NodeIdentity(
-        id: member.node.id, name: member.node.name, endpoint: member.node.endpoint,
-        build: BuildIdentity(commit: String(repeating: digit, count: 40), isDirty: false)), state: .alive)
+      Member(
+        node: NodeIdentity(
+          id: member.node.id, name: member.node.name, endpoint: member.node.endpoint,
+          build: BuildIdentity(commit: String(repeating: digit, count: 40), isDirty: false)), state: .alive)
     }
     func show(_ peers: [Member]) {
       let status = NodeStatus(
-        node: fixture.node, cluster: fixture.cluster, members: peers, seeds: [], retiredIDs: nil, configurationError: nil,
+        node: fixture.node, cluster: fixture.cluster, members: peers, seeds: [], retiredIDs: nil,
+        configurationError: nil,
         discoveryErrors: [:])
       screen.model.apply(reading(status: status, uptime: 1, inbound: 0, outbound: 0, services: [], raft: nil))
     }
@@ -56,7 +59,8 @@ import Testing
     show(members)
     for (index, member) in ([fixture.node] + members.map(\.node)).enumerated() {
       let build = try #require(member.build)
-      #expect(try render(screen.model, size: size).contains("Build \(index + 1)/4 (b next): \(build.summary) ×1 running"))
+      #expect(
+        try render(screen.model, size: size).contains("Build \(index + 1)/4 (b next): \(build.summary) ×1 running"))
       _ = screen.event(.key(.character("b"), modifiers: []), copyBuffer: &copyBuffer)
     }
     #expect(screen.model.buildIndex == 0)
@@ -770,6 +774,21 @@ import Testing
     return screen
   }
 
+  @Test func setuTabDisplaysLocalTransferHealthWithoutRaftActions() throws {
+    let screen = monitorWithRaftLeader()
+    screen.model.selectTab(.raft)
+    var buffer = CopyBuffer()
+    _ = screen.event(.key(.character("L"), modifiers: []), copyBuffer: &buffer)
+    #expect(screen.model.tab == .transfers)
+    #expect(screen.model.membershipEditor == nil)
+    for size in [TerminalSize(columns: 60, rows: 22), TerminalSize(columns: 120, rows: 36)] {
+      let text = try render(screen.model, size: size)
+      #expect(text.contains("SETU / TRANSFERS"))
+      #expect(text.contains("Retries 0"))
+      #expect(text.contains("No transfers yet"))
+    }
+  }
+
   @Test func servicesTabIncludesLocalAndRemoteHostsAndCyclesInBothDirections() throws {
     let status = fixtureStatus(process: UUID())
     let screen = MonitorScreen(socket: nil)
@@ -873,7 +892,8 @@ import Testing
     let snapshot = MonitorSnapshot(
       status: status, uptimeSeconds: 10, protocolPeriod: 1, localHealthMultiplier: 0,
       probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000,
-      outbound: ProbeTotals(), inbound: ProbeTotals(), inFlight: 0, events: events, changes: changes)
+      outbound: ProbeTotals(), inbound: ProbeTotals(), inFlight: 0, events: events, changes: changes,
+      transfers: TransferMonitor().snapshot())
     var model = MonitorModel()
     model.apply(.snapshot(snapshot, services: [], raft: nil, configuredStore: nil, receivedAt: .now))
     model.move(255)
@@ -934,7 +954,8 @@ private func fixtureStatus(process: UUID) -> NodeStatus {
       state: index == 2 ? .suspect : .alive)
   }
   return NodeStatus(
-    node: node, cluster: "test", members: peers, seeds: [], retiredIDs: nil, configurationError: nil, discoveryErrors: [:])
+    node: node, cluster: "test", members: peers, seeds: [], retiredIDs: nil, configurationError: nil,
+    discoveryErrors: [:])
 }
 
 private func reading(
@@ -948,7 +969,7 @@ private func reading(
   let snapshot = MonitorSnapshot(
     status: status, uptimeSeconds: uptime, protocolPeriod: 1, localHealthMultiplier: 0,
     probeIntervalMilliseconds: 3000, requestTimeoutMilliseconds: 2000, outbound: outgoing, inbound: incoming,
-    inFlight: 0, events: [], changes: [])
+    inFlight: 0, events: [], changes: [], transfers: TransferMonitor().snapshot())
   let store = raft?.compactMap { report -> RaftStoreIdentity? in
     guard case .responded(let status) = report.outcome else { return nil }
     return status.store

@@ -1,7 +1,7 @@
 import Foundation
 package import NIOCore
+import SetuCore
 package import SystemPackage
-import TCPActorSystem
 import _NIOFileSystem
 
 #if canImport(Darwin)

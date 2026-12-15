@@ -1,5 +1,6 @@
 import Foundation
 import NIOCore
+import SetuCore
 import TCPActorSystem
 
 // Only the ticket and the boundaries of the concatenated values travel on the RPC connection.
@@ -16,13 +17,16 @@ struct RaftBodyTransfer: Codable, Sendable {
       lengths.append(body.count)
       bytes.writeBytes(body)
     }
-    let source = Source(bytes: bytes)
-    let ticket = try await transfers.offer(to: peer, byteCount: Int64(bytes.readableBytes)) { .source(source) }
+    let source = BufferSource(bytes: bytes)
+    let ticket = try await transfers.offer(to: peer, byteCount: Int64(bytes.readableBytes), kind: .raftValue) {
+      .source(source)
+    }
     return Self(ticket: ticket, lengths: lengths)
   }
 
   func receive(using transfers: DataTransfers, beforeReceive: (@Sendable () async -> Void)?) async throws -> [Data] {
-    guard (1...Int64(ReplicationLimits.maximumPayloadBytes)).contains(ticket.byteCount) else {
+    guard ticket.kind == .raftValue, (1...Int64(ReplicationLimits.maximumPayloadBytes)).contains(ticket.byteCount)
+    else {
       throw RPCError.invalidMessage
     }
     var remaining = Int(ticket.byteCount)
@@ -32,41 +36,15 @@ struct RaftBodyTransfer: Codable, Sendable {
     }
     guard remaining == 0 else { throw RPCError.invalidMessage }
 
-    let sink = Sink()
-    _ = try await transfers.transfer(ticket) {
+    let sink = try BufferSink(length: Int(ticket.byteCount), maximum: ReplicationLimits.maximumPayloadBytes)
+    _ = try await transfers.transfer(ticket, resume: nil) {
       await beforeReceive?()
       return .sink(sink)
     }
-    var bytes = await sink.bytes
+    var bytes = try await sink.bytes()
     return try lengths.map { length in
       guard let slice = bytes.readSlice(length: length) else { throw RPCError.invalidMessage }
       return Data(slice.readableBytesView)
     }
-  }
-
-  private struct Source: DataSource {
-    let bytes: ByteBuffer
-
-    func read(at offset: Int64, maximumBytes: Int) throws -> ByteBuffer {
-      let start = Int(offset)
-      guard let slice = bytes.getSlice(at: start, length: min(maximumBytes, bytes.readableBytes - start)) else {
-        throw RPCError.invalidMessage
-      }
-      return slice
-    }
-
-    func close() {}
-  }
-
-  private actor Sink: DataSink {
-    var bytes = ByteBuffer()
-
-    func write(_ chunk: ByteBuffer, at offset: Int64) throws {
-      guard offset == bytes.readableBytes else { throw RPCError.invalidMessage }
-      bytes.writeImmutableBuffer(chunk)
-    }
-
-    func commit(receipt: TransferReceipt) {}
-    func abort() {}
   }
 }

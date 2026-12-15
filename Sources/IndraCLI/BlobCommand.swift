@@ -7,7 +7,7 @@ import _NIOFileSystem
 struct BlobCommand: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
     commandName: "blob", abstract: "Store and retrieve immutable files.",
-    subcommands: [Put.self, Get.self, Replicas.self, Inventory.self])
+    subcommands: [Put.self, Get.self, Repair.self, Replicas.self, Inventory.self])
 
   fileprivate static let controlName = "indra.blob.control"
   fileprivate static let catalogName = "indra.blob.catalog"
@@ -47,6 +47,7 @@ struct BlobCommand: AsyncParsableCommand {
 private enum BlobRequest: Codable, Sendable {
   case put(path: String, copies: Int)
   case get(BlobRef, path: String)
+  case repair(String)
   case poll(UUID)
 }
 
@@ -68,6 +69,8 @@ private actor BlobTransfers {
     switch request {
     case .put(let path, let copies):
       return try start { [store] in try await store.put(fileAt: path, copies: copies) }
+    case .repair(let digest):
+      return try start { [store] in try await store.repair(sha256: digest) }
     case .get(let blob, let path):
       return try start { [store] in
         try await store.get(blob, to: path)
@@ -254,6 +257,17 @@ private func printBlobJSON(_ value: some Encodable) throws {
   let encoder = JSONEncoder()
   encoder.outputFormatting = [.sortedKeys]
   print(String(decoding: try encoder.encode(value), as: UTF8.self))
+}
+
+private struct Repair: AsyncParsableCommand {
+  static let configuration = CommandConfiguration(abstract: "Restore the target copy count from a verified replica.")
+  @OptionGroup var control: BlobControl
+  @Argument(help: "Lowercase SHA-256 digest.") var sha256: String
+
+  func run() async throws {
+    guard BlobRef.isValidSHA256(sha256) else { throw ValidationError("Expected a lowercase SHA-256 digest") }
+    try await printBlobJSON(control.run(.repair(sha256)))
+  }
 }
 
 private struct Put: AsyncParsableCommand {

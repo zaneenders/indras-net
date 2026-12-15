@@ -4,11 +4,70 @@ import IndraNode
 import IndraRaft
 import IndraRuntime
 import NIOCore
+import Synchronization
 import Testing
 import _NIOFileSystem
 
 @Suite(.timeLimit(.minutes(1)))
 struct SocketClientTests {
+  private enum FileJob: JobDefinition {
+    typealias Input = BlobRef
+    typealias Output = BlobRef
+    typealias Stage = NoJobStage
+    static let name = "file-job"
+    static let version: UInt32 = 1
+    static let attemptPolicy = JobAttemptPolicy<Stage>.fixedTimeout(.seconds(20))
+  }
+
+  @Test func fileJobsUseVerifiedBlobsAndCleanUpAfterRetry() async throws {
+    try await withDaemon { socket, root, _ in
+      try await IndraClient.withConnection(socket: socket) { client in
+        let input = root.appending("source")
+        let bytes = [UInt8](repeating: 42, count: 1_200_000)
+        try await bytes.write(
+          toFileAt: input, absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+        let ref = try await client.blobs.put(fileAt: input.string, copies: 1)
+        #expect(try await client.blobs.repair(sha256: ref.sha256) == ref)
+        let attempts = Mutex<[FilePath]>([])
+        try await client.jobs.registerFileJob(
+          FileJob.self, queue: "files", maxConcurrent: 1, blobs: client.blobs, outputCopies: 1,
+          scratchDirectory: root.string
+        ) { source, output, context in
+          attempts.withLock { $0.append(FilePath(source).removingLastComponent()) }
+          #expect(try await [UInt8](contentsOf: FilePath(source), maximumSizeAllowed: .bytes(1_200_000)) == bytes)
+          try await [UInt8(7)].write(
+            toFileAt: FilePath(output), absoluteOffset: 0, options: .newFile(replaceExisting: false, permissions: nil))
+          if context.attempt == 1 { throw JobFailure.retryable(code: "interrupted") }
+        }
+        let id = JobID<FileJob>(UUID())
+        var batch = StateBatch()
+        batch.enqueue(
+          try JobSubmission(
+            id, input: ref,
+            options: JobOptions(
+              queue: "files", notBefore: .now, maximumAttempts: 2, initialRetryDelay: .zero, maximumRetryDelay: .zero)))
+        try await client.state.commit(batch, requestID: UUID())
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
+          if case .succeeded(let result, let count) = try await client.jobs.status(id) {
+            #expect(count == 2)
+            let output = root.appending("result")
+            try await client.blobs.get(result, to: output.string)
+            #expect(try await [UInt8](contentsOf: output, maximumSizeAllowed: .bytes(1)) == [7])
+            let directories = attempts.withLock { $0 }
+            #expect(Set(directories).count == 2)
+            for path in directories {
+              #expect(try await FileSystem.shared.info(forFileAt: path, infoAboutSymbolicLink: true) == nil)
+            }
+            return
+          }
+          try await Task.sleep(for: .milliseconds(100))
+        }
+        Issue.record("File job did not complete")
+      }
+    }
+  }
+
   private enum DoubleNumber: JobDefinition {
     typealias Input = Int
     typealias Output = Int

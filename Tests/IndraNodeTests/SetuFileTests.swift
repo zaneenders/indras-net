@@ -1,4 +1,5 @@
 import NIOCore
+import SetuCore
 import TCPActorSystem
 import Testing
 import _NIOFileSystem
@@ -198,10 +199,10 @@ struct SetuFileTests {
     let server = receiverDials ? sender : receiver
     let client = receiverDials ? receiver : sender
     let ticket = try await server.transfers.offer(
-      to: client.endpoint, byteCount: 1,
+      to: client.endpoint, byteCount: 1, kind: .file,
       open: receiverDials ? openSource : openSink)
     do {
-      _ = try await client.transfers.transfer(ticket, open: receiverDials ? openSink : openSource)
+      _ = try await client.transfers.transfer(ticket, resume: nil, open: receiverDials ? openSink : openSource)
       Issue.record("Expected an unconfirmed commit")
     } catch let error as CommitUnconfirmed {
       #expect(error.expected.id == ticket.id)

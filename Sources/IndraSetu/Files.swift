@@ -1,7 +1,7 @@
 import Foundation
 import IndraRuntime
 import NIOCore
-import TCPActorSystem
+import SetuCore
 import _NIOFileSystem
 
 package struct SharedFile: Codable, Sendable {

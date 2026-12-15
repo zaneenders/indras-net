@@ -18,6 +18,7 @@ let package = Package(
   name: "IndrasNet",
   platforms: [.macOS(.v27)],
   products: [
+    .library(name: "SetuCore", targets: ["SetuCore"]),
     .library(name: "IndraClient", targets: ["IndraClient"]),
     .library(name: "IndraNode", targets: ["IndraNode"]),
     .executable(name: "indra", targets: ["IndraCLI"])
@@ -39,6 +40,19 @@ let package = Package(
     .package(url: "ssh://git@github.com/zaneenders/slate.git", revision: "3ea077821bbdd1bbb51e0cc10430302421be6e6c")
   ],
   targets: [
+    .target(
+      name: "SetuCore",
+      dependencies: [
+        .product(name: "Crypto", package: "swift-crypto"),
+        .product(name: "NIOCore", package: "swift-nio")
+      ],
+      swiftSettings: sharedSwiftSettings
+    ),
+    .testTarget(
+      name: "SetuCoreTests",
+      dependencies: ["SetuCore", .product(name: "NIOCore", package: "swift-nio")],
+      swiftSettings: sharedSwiftSettings
+    ),
     .target(
       name: "BTree",
       dependencies: [
@@ -98,6 +112,7 @@ let package = Package(
     .target(
       name: "IndraBlob",
       dependencies: [
+        "SetuCore",
         "IndraRuntime", "TCPActorSystem",
         .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -108,12 +123,16 @@ let package = Package(
     ),
     .testTarget(
       name: "IndraBlobTests",
-      dependencies: ["IndraNode", .product(name: "NIOCore", package: "swift-nio"), .product(name: "_NIOFileSystem", package: "swift-nio")],
+      dependencies: [
+        "IndraNode", "TCPActorSystem", "SetuCore", .product(name: "NIOCore", package: "swift-nio"),
+        .product(name: "_NIOFileSystem", package: "swift-nio")
+      ],
       swiftSettings: sharedSwiftSettings
     ),
     .target(
       name: "IndraRuntime",
       dependencies: [
+        "SetuCore",
         "BTree", "Networking", "TCPActorSystem",
         .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "SWIM", package: "swift-cluster-membership"),
@@ -149,6 +168,7 @@ let package = Package(
     .target(
       name: "IndraRaft",
       dependencies: [
+        "SetuCore",
         "BTree", "IndraRuntime", "RaftCore", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "Crypto", package: "swift-crypto"),
@@ -164,6 +184,7 @@ let package = Package(
     .testTarget(
       name: "IndraRaftTests",
       dependencies: [
+        "SetuCore",
         "BTree", "IndraRuntime", "IndraRaft", "Networking", "RaftCore", "TCPActorSystem",
         .product(name: "NIOCore", package: "swift-nio"),
         .product(name: "OrderedCollections", package: "swift-collections"),
@@ -183,6 +204,7 @@ let package = Package(
     .target(
       name: "IndraSetu",
       dependencies: [
+        "SetuCore",
         "IndraRuntime", "TCPActorSystem",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -192,12 +214,15 @@ let package = Package(
     ),
     .target(
       name: "IndraMonitor",
-      dependencies: ["BTree", "IndraRaft", "IndraRuntime", "TCPActorSystem", .product(name: "Slate", package: "slate")],
+      dependencies: [
+        "SetuCore", "BTree", "IndraRaft", "IndraRuntime", "TCPActorSystem", .product(name: "Slate", package: "slate")
+      ],
       swiftSettings: sharedSwiftSettings
     ),
     .testTarget(
       name: "IndraMonitorTests",
       dependencies: [
+        "SetuCore",
         "IndraMonitor", "IndraRaft", "IndraRuntime", "TCPActorSystem", .product(name: "Slate", package: "slate")
       ],
       swiftSettings: sharedSwiftSettings
@@ -215,7 +240,9 @@ let package = Package(
     .testTarget(
       name: "IndraNodeTests",
       dependencies: [
-        "IndraClient", "IndraNode", "IndraHealth", "IndraJobTestNode", "IndraMonitor", "IndraRaft", "IndraRuntime", "IndraSetu",
+        "SetuCore",
+        "IndraClient", "IndraNode", "IndraHealth", "IndraJobTestNode", "IndraMonitor", "IndraRaft", "IndraRuntime",
+        "IndraSetu",
         "TCPActorSystem", "Networking",
         .product(name: "Configuration", package: "swift-configuration"),
         .product(name: "NIOCore", package: "swift-nio"),
@@ -236,8 +263,8 @@ let package = Package(
     .target(
       name: "TCPActorSystem",
       dependencies: [
+        "SetuCore",
         "Networking",
-        .product(name: "Crypto", package: "swift-crypto"),
         .product(name: "Logging", package: "swift-log"),
         .product(name: "SystemPackage", package: "swift-system"),
         .product(name: "NIOPosix", package: "swift-nio"),
@@ -247,7 +274,7 @@ let package = Package(
     ),
     .testTarget(
       name: "TCPActorSystemTests",
-      dependencies: ["TCPActorSystem", "Networking", .product(name: "NIOCore", package: "swift-nio")],
+      dependencies: ["SetuCore", "TCPActorSystem", "Networking", .product(name: "NIOCore", package: "swift-nio")],
       swiftSettings: sharedSwiftSettings
     ),
     .testTarget(

@@ -2,12 +2,25 @@ import Foundation
 import IndraRuntime
 import NIOCore
 import RaftCore
+import SetuCore
 import Synchronization
 import TCPActorSystem
 import _NIOFileSystem
 
 final class RaftTransport: Sendable {
-  static let snapshotChunkBytes = 16 * 1_024
+  static let snapshotChunkBytes = ReplicationLimits.maximumPayloadBytes
+
+  // The first, small offer also probes the follower's staged offset on a retry.
+  static func windowSize(offset: UInt64, total: UInt64) throws -> Int64 {
+    guard offset < total, total <= UInt64(Int64.max) else { throw RPCError.invalidMessage }
+    let limit = offset == 0 ? 16 * 1_024 : snapshotChunkBytes
+    return min(Int64(limit), Int64(total - offset))
+  }
+
+  func validateSource(_ ticket: TransferTicket, leader: PeerId) async throws {
+    guard try await target(leader).service.id.endpoint == ticket.endpoint else { throw RPCError.invalidMessage }
+  }
+
   private struct Route: Sendable {
     weak var receptionist: Receptionist?
     var identity: RaftIdentity?
@@ -180,16 +193,21 @@ final class RaftTransport: Sendable {
     var offset: UInt64 = 0
     while offset < request.totalLength {
       try Task.checkCancellation()
-      let size = min(UInt64(Self.snapshotChunkBytes), request.totalLength - offset)
-      let chunk = try await image.readChunk(fromAbsoluteOffset: Int64(offset), length: .bytes(Int64(size)))
+      let size = try Self.windowSize(offset: offset, total: request.totalLength)
+      let chunk = try await image.readChunk(fromAbsoluteOffset: Int64(offset), length: .bytes(size))
       guard chunk.readableBytes == size else { throw RPCError.invalidMessage }
+      let source = BufferSource(bytes: chunk)
+      let ticket = try await system.transfers.offer(
+        to: target.service.id.endpoint, byteCount: size, kind: .raftSnapshot
+      ) { .source(source) }
+      defer { await system.transfers.withdraw(ticket.id) }
       let args = InstallSnapshot.Args(
         term: request.term, rpcId: request.rpcId, leaderId: request.leaderId,
         lastIncludedIndex: request.lastIncludedIndex, lastIncludedTerm: request.lastIncludedTerm,
         offset: offset, totalLength: request.totalLength, checksum: request.checksum,
-        data: Data(chunk.readableBytesView))
+        data: Data())
       let reply = try await Self.timed(until: .now + .seconds(10)) {
-        try await target.service.install(args, identity: identity)
+        try await target.service.install(args, ticket: ticket, identity: identity)
       }
       guard reply.rpcId == args.rpcId, reply.lastIncludedIndex == args.lastIncludedIndex else {
         throw RPCError.invalidMessage
@@ -200,9 +218,13 @@ final class RaftTransport: Sendable {
         guard reply.nextOffset == request.totalLength else { throw RPCError.invalidMessage }
         return reply
       }
-      guard reply.nextOffset > offset, reply.nextOffset < request.totalLength else {
+      let end = offset + UInt64(size)
+      guard reply.nextOffset == end || (offset == 0 && reply.nextOffset > end),
+        reply.nextOffset < request.totalLength
+      else {
         throw RPCError.invalidMessage
       }
+      if reply.nextOffset > end { system.transfers.monitor.recordRetry() }
       offset = reply.nextOffset
     }
     throw RPCError.invalidMessage

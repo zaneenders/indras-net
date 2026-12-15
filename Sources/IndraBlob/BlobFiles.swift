@@ -1,26 +1,18 @@
-import Crypto
 import IndraRuntime
 import NIOCore
+import SetuCore
 import SystemPackage
-import TCPActorSystem
 import _NIOFileSystem
 
 extension FileSource {
   func reference() async throws -> BlobRef {
-    var hash = SHA256()
-    var offset: Int64 = 0
-    while offset < info.size {
-      try Task.checkCancellation()
-      let limit = Int(min(info.size - offset, 256 * 1_024))
-      let chunk = try await read(at: offset, maximumBytes: limit)
-      guard chunk.readableBytes > 0 else { throw BlobStoreError.integrityMismatch }
-      hash.update(bytes: chunk.readableBytesSpan)
-      offset += Int64(chunk.readableBytes)
-    }
-    guard try await read(at: offset, maximumBytes: 1).readableBytes == 0 else {
+    var stream = try TransferStream(byteCount: info.size)
+    do {
+      try await stream.send(from: self, limit: nil) { _, _ in }
+      return try BlobRef(sha256: stream.finish(), byteCount: info.size)
+    } catch is TransferError {
       throw BlobStoreError.integrityMismatch
     }
-    return try BlobRef(sha256: hash.finalize().hexString, byteCount: offset)
   }
 }
 

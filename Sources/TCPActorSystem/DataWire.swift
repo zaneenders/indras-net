@@ -1,32 +1,28 @@
-package import Crypto
 import Foundation
 import NIOCore
 import Networking
+import SetuCore
 import Synchronization
-
-extension SHA256.Digest {
-  package var hexString: String {
-    map { byte in
-      let digits = String(byte, radix: 16)
-      return byte < 16 ? "0" + digits : digits
-    }.joined()
-  }
-}
 
 enum ActorFraming: TCPFraming {
   static let maximumPayloadBytes: UInt32 = 4 * 1024 * 1024
   static let connectionLimits = [DataWire.target: UInt32(DataWire.blockBytes)]
 }
 
+struct InterruptedDownload: Error {
+  let stream: TransferStream
+}
+
 enum DataWire {
   static let target: UInt32 = 0x4441_5441
-  static let blockBytes = 256 * 1024
+  static let blockBytes = TransferStream.blockBytes
   typealias Frames = NIOAsyncChannelInboundStream<Frame>.AsyncIterator
 
   private struct Open: Codable {
     let version: Int
     let ticket: UUID
     let peer: ActorEndpoint
+    let offset: Int64
   }
 
   private enum Opcode: UInt32 {
@@ -39,7 +35,7 @@ enum DataWire {
   }
 
   static func connect(
-    _ ticket: TransferTicket, connection: Connection, transfers: DataTransfers,
+    _ ticket: TransferTicket, connection: Connection, transfers: DataTransfers, resume: TransferStream?,
     open: @Sendable () async throws -> TransferBody, cancel: @escaping @Sendable () -> Void
   ) async throws -> TransferReceipt {
     try await connection.executeThenClose { inbound, _ in
@@ -51,14 +47,15 @@ enum DataWire {
         version == WireMessage.version, endpoint == ticket.endpoint
       else { throw TransferError("Unexpected peer on transfer connection") }
       try await send(
-        .open, value: Open(version: 1, ticket: ticket.id, peer: transfers.endpoint), connection: connection)
+        .open, value: Open(version: 2, ticket: ticket.id, peer: transfers.endpoint, offset: resume?.offset ?? 0),
+        connection: connection)
       let ready = try await next(&frames, expecting: .ready)
       guard ready.readableBytes == 0 else { throw RPCError.invalidMessage }
       try Task.checkCancellation()
       do {
         return try await stream(
           open: open, cancel: cancel, ticket: ticket, frames: &frames, connection: connection, transfers: transfers,
-          accepting: false)
+          accepting: false, peer: ticket.endpoint, resume: resume, offset: resume?.offset ?? 0)
       } catch {
         throw await reportFailure(error, events: events, connection: connection)
       }
@@ -73,13 +70,13 @@ enum DataWire {
     do {
       guard first.opcode == Opcode.open.rawValue else { throw RPCError.invalidMessage }
       let request = try JSONDecoder().decode(Open.self, from: Data(first.payload.readableBytesView))
-      guard request.version == 1 else { throw TransferError("Unsupported data protocol version") }
+      guard request.version == 2 else { throw TransferError("Unsupported data protocol version") }
       let (ticket, open) = try await transfers.claim(request.ticket, peer: request.peer)
       defer { await transfers.release(ticket.id) }
       try Task.checkCancellation()
       _ = try await stream(
         open: open, cancel: cancel, ticket: ticket, frames: &frames, connection: connection, transfers: transfers,
-        accepting: true)
+        accepting: true, peer: request.peer, resume: nil, offset: request.offset)
     } catch {
       throw await reportFailure(error, events: events, connection: connection)
     }
@@ -87,19 +84,21 @@ enum DataWire {
 
   private static func stream(
     open: @Sendable () async throws -> TransferBody, cancel: @escaping @Sendable () -> Void,
-    ticket: TransferTicket, frames: inout Frames, connection: Connection, transfers: DataTransfers, accepting: Bool
+    ticket: TransferTicket, frames: inout Frames, connection: Connection, transfers: DataTransfers, accepting: Bool,
+    peer: ActorEndpoint, resume: TransferStream?, offset: Int64
   ) async throws -> TransferReceipt {
     let systemIDs = ManagedActorSystemWork.systemIDs.union([transfers.endpoint.systemID])
     return try await ManagedActorSystemWork.$systemIDs.withValue(systemIDs) {
       try await runTransfer(
         open: open, cancel: cancel, ticket: ticket, frames: &frames, connection: connection, transfers: transfers,
-        accepting: accepting)
+        accepting: accepting, peer: peer, resume: resume, offset: offset)
     }
   }
 
   private static func runTransfer(
     open: @Sendable () async throws -> TransferBody, cancel: @escaping @Sendable () -> Void,
-    ticket: TransferTicket, frames: inout Frames, connection: Connection, transfers: DataTransfers, accepting: Bool
+    ticket: TransferTicket, frames: inout Frames, connection: Connection, transfers: DataTransfers, accepting: Bool,
+    peer: ActorEndpoint, resume: TransferStream?, offset: Int64
   ) async throws -> TransferReceipt {
     // Input may close while storage is suspended and the iterator is not being polled.
     try await connection.setInputCloseHandler(cancel)
@@ -110,77 +109,93 @@ enum DataWire {
       await withTaskCancellationShield {
         switch body {
         case .source(let source): await source.close()
-        case .sink(let sink): if !committed { await sink.abort() }
+        case .sink(let sink): if resume == nil && !committed { await sink.abort() }
         }
       }
     }
     try Task.checkCancellation()
-    if accepting { try await write(.ready, bytes: ByteBuffer(), connection: connection) }
-
-    var offset: Int64 = 0
-    var hash = SHA256()
+    guard offset >= 0, offset <= ticket.byteCount,
+      offset == 0 || (ticket.kind != .raftSnapshot && ticket.kind != .raftValue)
+    else { throw RPCError.invalidMessage }
+    let direction: TransferActivity.Direction
     switch body {
-    case .source(let source):
-      while offset < ticket.byteCount {
-        try Task.checkCancellation()
-        let limit = Int(min(Int64(blockBytes), ticket.byteCount - offset))
-        let bytes = try await source.read(at: offset, maximumBytes: limit)
-        guard (1...limit).contains(bytes.readableBytes) else { throw TransferError("Source size changed") }
-        hash.update(bytes: bytes.readableBytesSpan)
-        try await write(.bytes, bytes: bytes, connection: connection)
-        offset += Int64(bytes.readableBytes)
+    case .source:
+      guard resume == nil else { throw RPCError.invalidMessage }
+      direction = .send
+    case .sink:
+      guard offset == 0 || !accepting, resume == nil || resume?.byteCount == ticket.byteCount else {
+        throw RPCError.invalidMessage
       }
-      try Task.checkCancellation()
-      guard try await source.read(at: offset, maximumBytes: 1).readableBytes == 0 else {
-        throw TransferError("Source exceeds offered size")
-      }
-      let receipt = makeReceipt(ticket, hash: hash)
-      // EOF can follow a valid acknowledgement in the same socket read. Drain that reply.
-      try await connection.setInputCloseHandler(nil)
-      try Task.checkCancellation()
-      do {
-        try await send(.finish, value: receipt, connection: connection)
-        let reply = try await next(&frames, expecting: .committed)
-        guard try JSONDecoder().decode(TransferReceipt.self, from: Data(reply.readableBytesView)) == receipt else {
-          throw RPCError.invalidMessage
-        }
-      } catch let rejection as TransferError {
-        throw rejection
-      } catch {
-        throw CommitUnconfirmed(expected: receipt)
-      }
-      return receipt
-    case .sink(let sink):
-      while offset < ticket.byteCount {
-        try Task.checkCancellation()
-        let bytes = try await next(&frames, expecting: .bytes)
-        guard (1...blockBytes).contains(bytes.readableBytes),
-          Int64(bytes.readableBytes) <= ticket.byteCount - offset
-        else { throw TransferError("Data exceeds offered size") }
-        hash.update(bytes: bytes.readableBytesSpan)
-        try await sink.write(bytes, at: offset)
-        offset += Int64(bytes.readableBytes)
-      }
-      let finish = try await next(&frames, expecting: .finish)
-      let receipt = makeReceipt(ticket, hash: hash)
-      guard try JSONDecoder().decode(TransferReceipt.self, from: Data(finish.readableBytesView)) == receipt else {
-        throw TransferError("Transfer integrity check failed")
-      }
-      do { try await transfers.commit(sink, receipt: receipt) } catch let uncertain as CommitUnconfirmed {
-        committed = true
-        throw uncertain
-      }
-      committed = true
-      // The sender can close as soon as it sees the receipt. That EOF must not cancel
-      // the receiver while the connection drains its final write after a successful commit.
-      try? await connection.setInputCloseHandler(nil)
-      try? await send(.committed, value: receipt, connection: connection)
-      return receipt
+      direction = .receive
     }
-  }
-
-  private static func makeReceipt(_ ticket: TransferTicket, hash: SHA256) -> TransferReceipt {
-    TransferReceipt(id: ticket.id, byteCount: ticket.byteCount, sha256: hash.finalize().hexString)
+    if accepting { try await write(.ready, bytes: ByteBuffer(), connection: connection) }
+    return try await transfers.monitor.track(
+      id: ticket.id, peer: "\(peer.host):\(peer.port)", kind: ticket.kind, direction: direction,
+      total: ticket.byteCount - offset
+    ) { progress in
+      var stream = try resume ?? TransferStream(byteCount: ticket.byteCount)
+      switch body {
+      case .source(let source):
+        try await stream.restorePrefix(from: source, through: offset)
+        let rate: TransferRate? =
+          switch ticket.kind {
+          case .raftValue, .raftSnapshot: nil
+          case .blob, .ownedBlob, .file: await transfers.bulkRate
+          }
+        try await stream.send(from: source, limit: rate) { bytes, end in
+          try await write(.bytes, bytes: bytes, connection: connection)
+          progress(end - offset)
+        }
+        let receipt = try stream.receipt(id: ticket.id)
+        // EOF can follow a valid acknowledgement in the same socket read. Drain that reply.
+        try await connection.setInputCloseHandler(nil)
+        try Task.checkCancellation()
+        do {
+          try await send(.finish, value: receipt, connection: connection)
+          let reply = try await next(&frames, expecting: .committed)
+          guard try JSONDecoder().decode(TransferReceipt.self, from: Data(reply.readableBytesView)) == receipt else {
+            throw RPCError.invalidMessage
+          }
+        } catch let rejection as TransferError {
+          throw rejection
+        } catch {
+          throw CommitUnconfirmed(expected: receipt)
+        }
+        return receipt
+      case .sink(let sink):
+        while stream.remaining > 0 {
+          let bytes: ByteBuffer
+          do {
+            try Task.checkCancellation()
+            bytes = try await next(&frames, expecting: .bytes)
+          } catch {
+            guard resume != nil, stream.offset > offset, !(error is TransferError),
+              error as? RPCError != .invalidMessage
+            else { throw error }
+            throw InterruptedDownload(stream: stream)
+          }
+          let start = stream.offset
+          try stream.append(bytes, at: start)
+          try await sink.write(bytes, at: start)
+          progress(stream.offset - offset)
+        }
+        let finish = try await next(&frames, expecting: .finish)
+        let receipt = try stream.receipt(id: ticket.id)
+        guard try JSONDecoder().decode(TransferReceipt.self, from: Data(finish.readableBytesView)) == receipt else {
+          throw TransferError("Transfer integrity check failed")
+        }
+        do { try await transfers.commit(sink, receipt: receipt) } catch let uncertain as CommitUnconfirmed {
+          committed = true
+          throw uncertain
+        }
+        committed = true
+        // The sender can close as soon as it sees the receipt. That EOF must not cancel
+        // the receiver while the connection drains its final write after a successful commit.
+        try? await connection.setInputCloseHandler(nil)
+        try? await send(.committed, value: receipt, connection: connection)
+        return receipt
+      }
+    }
   }
 
   private static func next(_ frames: inout Frames, expecting opcode: Opcode) async throws -> ByteBuffer {
@@ -201,7 +216,7 @@ enum DataWire {
     _ error: any Error, events: TransferEvents, connection: Connection
   ) async -> any Error {
     // Close without a rejection: a sender waiting for the acknowledgement must report uncertainty.
-    if error is CommitUnconfirmed { return error }
+    if error is CommitUnconfirmed || error is InterruptedDownload { return error }
     if let rejection = events.rejection.withLock({ $0 }) { return rejection }
     if !Task.isCancelled {
       let bytes = ByteBuffer(bytes: String(describing: error).utf8.prefix(4096))

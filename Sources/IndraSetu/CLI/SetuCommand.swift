@@ -1,7 +1,7 @@
 package import ArgumentParser
 import Foundation
 import IndraRuntime
-import TCPActorSystem
+import SetuCore
 import _NIOFileSystem
 
 package struct SetuCommand: AsyncParsableCommand {

@@ -67,7 +67,7 @@ swift run indra nodes
 swift run indra retire NODE_UUID [NODE_UUID ...]
 # Monitor membership, probes, and builds. Press S for the selected node’s services or use --json for one snapshot.
 swift run indra monitor
-# Read telemetry and rollout.builds/raft; caughtUpVoters uses the observed leader's commit, including joint voters.
+# Read local Setu transfers, membership telemetry and rollout health.
 swift run indra monitor --json
 # Show this CLI build’s commit and dirty status.
 swift run indra --version
@@ -108,7 +108,7 @@ swift run indra jobs list --queue QUEUE
 swift run indra jobs show JOB_UUID
 # Submit a write to the current leader from any daemon.
 swift run indra store put example value --request-id 509C4B05-4BFC-4D7C-99EE-D010E2163354
-# Click Raft or press Shift+L to compare replicas in the monitor.
+# Click Raft to compare replicas or Setu to see local throughput, retries and recent transfers.
 swift run indra monitor
 # Enable immutable blob storage on this node at its next start.
 swift run indra configure --blob-directory /absolute/blobs
@@ -118,9 +118,15 @@ swift run indra blob put /absolute/file --copies 2
 swift run indra blob get SHA256 --bytes BYTE_COUNT --output /absolute/destination
 # Show recorded replicas, current reachability, and copy-count risks.
 swift run indra blob replicas SHA256
+# Rebuild missing or damaged copies from a verified peer to the catalog’s target count.
+swift run indra blob repair SHA256
+# Distribute a completed backup and save its reference for verified retrieval.
+swift run indra blob put /absolute/backup.tar --copies 3 > backup-ref.json
 # Check the impact of stopping a storage node. Pass --cursor TOKEN to continue.
 swift run indra blob inventory NODE_UUID --limit 50 --json
-# Enable Setu file transfers at the next daemon start.
+# Limit each outgoing file or blob stream to 8 MiB/s (minimum 16384 B/s). Raft is exempt.
+INDRA_SETU_BYTES_PER_SECOND=8388608 swift run indra daemon
+# Enable the optional Setu shared folder at the next daemon start.
 swift run indra configure --setu-directory /absolute/shared
 # Send a file and print its verified receipt.
 swift run indra setu send /absolute/file --peer beta

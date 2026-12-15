@@ -1,4 +1,5 @@
 import TCPActorSystem
+
 public import struct Foundation.UUID
 
 public struct BlobRef: Codable, Hashable, Sendable {
@@ -65,6 +66,7 @@ package protocol BlobCatalog: Sendable {
 public protocol BlobStore: Sendable {
   func put(fileAt path: String, copies: Int) async throws -> BlobRef
   func get(_ blob: BlobRef, to path: String) async throws
+  func repair(sha256: String) async throws -> BlobRef
   func replicas(of sha256: String) async throws -> BlobReplicas?
   func inventory(on nodeID: UUID, after cursor: StateCursor?, limit: Int) async throws -> BlobInventoryPage
 }

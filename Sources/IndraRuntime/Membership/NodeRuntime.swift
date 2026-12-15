@@ -1,6 +1,7 @@
 import ClusterMembership
 import Foundation
 import SWIM
+import SetuCore
 package import TCPActorSystem
 
 private enum MembershipWork: Sendable {
@@ -160,7 +161,8 @@ package actor NodeRuntime {
       probeIntervalMilliseconds: configuration.probeIntervalMilliseconds,
       requestTimeoutMilliseconds: configuration.requestTimeoutMilliseconds,
       outbound: telemetry.outbound, inbound: telemetry.inbound, inFlight: telemetry.inFlight,
-      events: Array(telemetry.events), changes: Array(telemetry.changes))
+      events: Array(telemetry.events), changes: Array(telemetry.changes), transfers: system.transfers.monitor.snapshot()
+    )
   }
 
   package func reload() async throws {

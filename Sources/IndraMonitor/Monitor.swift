@@ -56,6 +56,7 @@ private func raftReports(socket: String) async -> [ServiceReport<RaftStatus>]? {
 enum MonitorTab: String, CaseIterable, Sendable {
   case swim = "SWIM"
   case raft = "Raft"
+  case transfers = "Setu"
   case services = "Services"
 }
 
@@ -260,7 +261,7 @@ struct MonitorModel: Sendable {
   }
 
   var membershipEditor: MonitorRaftMembership? {
-    guard tab != .services else { return nil }
+    guard tab == .swim || tab == .raft else { return nil }
     if tab == .swim {
       guard error == nil, let node = status?.node, isWorker(node), let group = nonmemberGroup(for: node),
         group.id == configuredStore, group.configuration?.previousVoters == nil
@@ -305,6 +306,7 @@ struct MonitorModel: Sendable {
   }
 
   mutating func move(_ offset: Int) {
+    if tab == .transfers { return }
     if tab == .services {
       let hosts = serviceHosts
       guard !hosts.isEmpty else { return }

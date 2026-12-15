@@ -1,7 +1,7 @@
-import Crypto
 package import Foundation
 package import IndraRuntime
 import NIOCore
+import SetuCore
 import SystemPackage
 import TCPActorSystem
 
@@ -9,6 +9,7 @@ private enum Operation: Codable, Sendable {
   case reference(UUID, UUID, BlobRef)
   case release(OwnedBlobRef)
   case put(BlobRef, Int)
+  case repair(String)
   case putOwned(OwnedBlobRef)
   case get(BlobRef)
   case getOwned(OwnedBlobRef)
@@ -84,6 +85,8 @@ package struct SocketBlobs: BlobStore, OwnedBlobStore {
       case .release(let ref):
         try await client.release(ref)
         try await session.send(true)
+      case .repair(let sha256):
+        try await session.send(client.repair(sha256: sha256))
       case .put(let ref, let copies):
         let result = try await client.put(ref, copies: copies) { Relay(session: session, expected: ref) }
         try await session.send(Upload.complete(result))
@@ -128,6 +131,10 @@ package struct SocketBlobs: BlobStore, OwnedBlobStore {
     }
   }
 
+  package func repair(sha256: String) async throws -> BlobRef {
+    try await run(.repair(sha256)) { try await $0.receive(BlobRef.self) }
+  }
+
   package func put(fileAt path: String, copies: Int) async throws -> BlobRef {
     guard copies > 0 else { throw BlobStoreError.invalidCopyCount }
     let source = try await FileSource(path: FilePath(path), followLinks: true)
@@ -156,7 +163,7 @@ package struct SocketBlobs: BlobStore, OwnedBlobStore {
       while true {
         switch try await session.receive(Upload.self) {
         case .read(let offset, let limit):
-          guard (0...expected.byteCount).contains(offset), (1...262_144).contains(limit) else {
+          guard (0...expected.byteCount).contains(offset), (1...TransferStream.blockBytes).contains(limit) else {
             throw BlobStoreError.invalidReference
           }
           let bytes = try await source.read(at: offset, maximumBytes: limit)
@@ -190,26 +197,18 @@ package struct SocketBlobs: BlobStore, OwnedBlobStore {
     let staged = try await StagedFile(path: file, publication: .createOnly, journal: journal)
     do {
       try await run(operation) { session in
-        var count: Int64 = 0
-        var hash = SHA256()
+        var stream = try TransferStream(byteCount: expected.byteCount)
         while true {
           var frame = try await session.receiveBytes()
           if frame.readableBytes == 0 { break }
-          let offset = frame.readInteger(as: Int64.self)
-          if offset == 0 {
-            count = 0
-            hash = SHA256()
-          }
-          guard offset == count, frame.readableBytes > 0,
-            Int64(frame.readableBytes) <= expected.byteCount - count
-          else { throw BlobStoreError.integrityMismatch }
-          try await staged.write(frame, at: count)
-          hash.update(bytes: frame.readableBytesSpan)
-          count += Int64(frame.readableBytes)
-          try progress(count)
+          guard let offset = frame.readInteger(as: Int64.self) else { throw BlobStoreError.integrityMismatch }
+          if offset == 0 { stream = try TransferStream(byteCount: expected.byteCount) }
+          do { try stream.append(frame, at: offset) } catch { throw BlobStoreError.integrityMismatch }
+          try await staged.write(frame, at: offset)
+          try progress(stream.offset)
           try await session.send(true)
         }
-        guard count == expected.byteCount, hash.finalize().hexString == expected.sha256 else {
+        guard stream.remaining == 0, try stream.finish() == expected.sha256 else {
           throw BlobStoreError.integrityMismatch
         }
       }

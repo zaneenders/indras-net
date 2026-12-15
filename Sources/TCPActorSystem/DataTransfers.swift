@@ -1,51 +1,18 @@
 package import Foundation
-package import NIOCore
+import NIOCore
 import Networking
-
-package protocol DataSource: Sendable {
-  func read(at offset: Int64, maximumBytes: Int) async throws -> ByteBuffer
-  func close() async
-}
-
-package protocol DataSink: Sendable {
-  func write(_ bytes: ByteBuffer, at offset: Int64) async throws
-  /// The receiver computed and matched this receipt against the sender before requesting publication.
-  func commit(receipt: TransferReceipt) async throws
-  func abort() async
-}
-
-package enum TransferBody: Sendable {
-  case source(any DataSource)
-  case sink(any DataSink)
-}
+package import SetuCore
 
 package struct TransferTicket: Codable, Sendable {
   package let id: UUID
   package let endpoint: ActorEndpoint
   package let byteCount: Int64
+  package let kind: TransferKind
 }
 
-package struct TransferReceipt: Codable, Sendable, Equatable {
-  package let id: UUID
-  package let byteCount: Int64
-  package let sha256: String
-}
-
-package struct TransferError: Error, CustomStringConvertible, Sendable {
-  package let description: String
-
-  package init(_ description: String) { self.description = description }
-}
-
-/// A sink published the destination but could not confirm its durability.
-package struct UnconfirmedPublication: Error, CustomStringConvertible, Sendable {
-  package let description: String
-  package init(detail: String) { self.description = "Publication durability unconfirmed: " + detail }
-}
-
-package struct CommitUnconfirmed: Error, CustomStringConvertible, Sendable {
-  package let expected: TransferReceipt
-  package var description: String { "Commit unconfirmed for transfer \(expected.id)" }
+package enum PullStatus: Codable, Sendable {
+  case running(bytes: Int64)
+  case complete(TransferReceipt)
 }
 
 package actor DataTransfers {
@@ -62,10 +29,15 @@ package actor DataTransfers {
     let task: Task<TransferReceipt, any Error>
   }
 
+  package nonisolated let monitor = TransferMonitor()
+  private(set) var bulkRate: TransferRate?
+  package func setBulkRate(_ rate: TransferRate) { bulkRate = rate }
+
   nonisolated let endpoint: ActorEndpoint
   private let connectTimeout: TimeAmount
   private var offers: [UUID: Offer] = [:]
   private var outbound: [UUID: OutboundTransfer] = [:]
+  private var pulls: [UUID: Task<Void, Never>] = [:]
   private var serving: Set<UUID> = []
   private var receipts: [TransferReceipt] = []
   private var closingTask: Task<Void, Never>?
@@ -78,11 +50,12 @@ package actor DataTransfers {
 
   /// A service authorizes a peer over RPC. Open storage only when that peer claims the ticket.
   package func offer(
-    to peer: ActorEndpoint, byteCount: Int64, open: @escaping @Sendable () async throws -> TransferBody
+    to peer: ActorEndpoint, byteCount: Int64, kind: TransferKind,
+    open: @escaping @Sendable () async throws -> TransferBody
   ) throws -> TransferTicket {
     guard !stopped else { throw RPCError.shutDown }
     guard byteCount >= 0, offers.count + serving.count < 128 else { throw TransferError("Transfer offer refused") }
-    let ticket = TransferTicket(id: UUID(), endpoint: endpoint, byteCount: byteCount)
+    let ticket = TransferTicket(id: UUID(), endpoint: endpoint, byteCount: byteCount, kind: kind)
     let expires = ContinuousClock.now + .seconds(60)
     let expiration = Task { [weak self] in
       do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
@@ -118,12 +91,69 @@ package actor DataTransfers {
 
   package func receipt(for id: UUID) -> TransferReceipt? { receipts.last { $0.id == id } }
 
+  // A peer-to-peer copy may outlive the initiating control RPC. No task is retained
+  // after completion. Polling then uses the same bounded, post-publication receipt log.
+  package func startPull(
+    _ ticket: TransferTicket, sink: @escaping @Sendable () async throws -> any DataSink
+  ) throws {
+    guard !stopped else { throw RPCError.shutDown }
+    guard pulls.count < 8, pulls[ticket.id] == nil else { throw RPCError.overloaded }
+    pulls[ticket.id] = Task {
+      defer { pulls[ticket.id] = nil }
+      _ = try? await transfer(ticket, resume: nil) { .sink(try await sink()) }
+    }
+  }
+
+  package func pollPull(_ id: UUID) throws -> PullStatus {
+    // Publication can finish before the connection drains its acknowledgement.
+    if let receipt = receipt(for: id) { return .complete(receipt) }
+    if pulls[id] != nil { return .running(bytes: monitor.receivedBytes(for: id)) }
+    throw TransferError("Failed or expired transfer")
+  }
+
+  package func cancelPull(_ id: UUID) { pulls[id]?.cancel() }
+
+  // Keep the unpublished sink and incremental digest only within this call.
+  // Each retry needs a fresh, single-use grant for the same peer and content.
+  package func download(
+    _ initial: TransferTicket, sink: any DataSink,
+    refresh: @Sendable () async throws -> TransferTicket
+  ) async throws -> TransferReceipt {
+    var published = false
+    defer {
+      if !published { await withTaskCancellationShield { await sink.abort() } }
+    }
+    var ticket = initial
+    var stream = try TransferStream(byteCount: initial.byteCount)
+    let maximumAttempts = 3
+    for attempt in 0..<maximumAttempts {
+      do {
+        let result = try await transfer(ticket, resume: stream) { .sink(sink) }
+        published = true
+        return result
+      } catch let error as CommitUnconfirmed {
+        published = true
+        throw error
+      } catch let paused as InterruptedDownload {
+        try Task.checkCancellation()
+        guard attempt + 1 < maximumAttempts else { throw RPCError.disconnected }
+        try await Task.sleep(for: .milliseconds(100 << attempt))
+        ticket = try await refresh()
+        guard ticket.endpoint == initial.endpoint, ticket.byteCount == initial.byteCount, ticket.kind == initial.kind
+        else { throw RPCError.invalidMessage }
+        stream = paused.stream
+        monitor.recordRetry()
+      }
+    }
+    preconditionFailure()
+  }
+
   package func transfer(
-    _ ticket: TransferTicket, open: @escaping @Sendable () async throws -> TransferBody
+    _ ticket: TransferTicket, resume: TransferStream?, open: @escaping @Sendable () async throws -> TransferBody
   ) async throws -> TransferReceipt {
     try Task.checkCancellation()
     guard !stopped else { throw RPCError.shutDown }
-    guard ticket.byteCount >= 0, outbound[ticket.id] == nil else {
+    guard ticket.byteCount >= 0, outbound.count < 128, outbound[ticket.id] == nil else {
       throw TransferError("Cannot start transfer")
     }
     let dial = Task { [connectTimeout] in
@@ -137,7 +167,8 @@ package actor DataTransfers {
         throw RPCError.shutDown
       }
       return try await withTaskCancellationHandler {
-        try await DataWire.connect(ticket, connection: connection, transfers: self, open: open, cancel: owner.cancel)
+        try await DataWire.connect(
+          ticket, connection: connection, transfers: self, resume: resume, open: open, cancel: owner.cancel)
       } onCancel: {
         connection.channel.close(promise: nil)
       }
@@ -158,6 +189,8 @@ package actor DataTransfers {
       return
     }
     let active = Array(outbound.values)
+    let pending = Array(pulls.values)
+    for pull in pending { pull.cancel() }
     for offer in offers.values { offer.expiration.cancel() }
     offers.removeAll()
     for transfer in active {
@@ -182,6 +215,7 @@ package actor DataTransfers {
 
   func shutdown() async {
     await close()
+    for pull in pulls.values { await pull.value }
     for transfer in outbound.values { _ = await transfer.task.result }
   }
 }

@@ -1,6 +1,7 @@
 package import Foundation
 import NIOCore
 import Networking
+import SetuCore
 import SystemPackage
 import TCPActorSystem
 import _NIOFileSystem
@@ -153,10 +154,15 @@ private func listen(
 ) async throws {
   let configuration = source.configuration
   let transportTimeout = NodeRuntime.transportTimeoutMilliseconds(configuration: configuration)
+  let bulkRate = try ProcessInfo.processInfo.environment["INDRA_SETU_BYTES_PER_SECOND"].map { value in
+    guard let bytes = Int64(value) else { throw IndraError("Invalid INDRA_SETU_BYTES_PER_SECOND") }
+    return try TransferRate(bytesPerSecond: bytes)
+  }
   let system = try await TCPActorSystem(
     host: configuration.listenHost, advertisedHost: configuration.advertisedHost, port: configuration.port,
     callTimeout: max(NodeControl.commandTimeout, .milliseconds(transportTimeout)),
     connectTimeout: .milliseconds(transportTimeout))
+  if let bulkRate { await system.transfers.setBulkRate(bulkRate) }
   let runtime = NodeRuntime(
     configuration: configuration, configurationPath: source.path,
     peerHistoryPath: source.path + ".peers.json", system: system)

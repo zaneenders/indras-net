@@ -4,6 +4,7 @@ import IndraNode
 import IndraSetu
 import NIOCore
 import Networking
+import SetuCore
 import Synchronization
 import TCPActorSystem
 import Testing

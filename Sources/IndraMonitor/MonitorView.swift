@@ -1,6 +1,7 @@
 import Foundation
 import IndraRaft
 import IndraRuntime
+import SetuCore
 import Slate
 import TCPActorSystem
 
@@ -45,6 +46,9 @@ struct MonitorView: Block {
         } else if model.tab == .raft {
           raftDashboard
           MonitorLine(text: raftControls, style: MonitorPalette.muted)
+        } else if model.tab == .transfers {
+          transferDashboard
+          MonitorLine(text: "Local node   Esc back  Q quit", style: MonitorPalette.muted)
         } else if model.tab == .services {
           serviceDashboard
           MonitorLine(text: "N/P host  ←→ registration  Esc back  Q quit", style: MonitorPalette.muted)
@@ -81,6 +85,7 @@ struct MonitorView: Block {
     Row(gap: 1, alignment: .topLeading) {
       tab(.swim)
       tab(.raft)
+      tab(.transfers)
       tab(.services)
       if raftOverlay == nil {
         Text("H/L tabs", style: MonitorPalette.muted)
@@ -102,6 +107,66 @@ struct MonitorView: Block {
     } else {
       label
     }
+  }
+
+  private var transferDashboard: some Block {
+    var rows: [MonitorLine] = []
+    if let stats = model.snapshot?.transfers {
+      rows.append(
+        MonitorLine(
+          text:
+            "Sent \(volume(Double(stats.sentBytes)))   Received \(volume(Double(stats.receivedBytes)))   Retries \(stats.retries)",
+          style: MonitorPalette.normal))
+      rows.append(
+        MonitorLine(
+          text:
+            "OK \(stats.completed)   Failed \(stats.failed)   Cancelled \(stats.cancelled)   Unconfirmed \(stats.unconfirmed)",
+          style: MonitorPalette.normal))
+      let space = max(0, size.rows - 11)
+      let running = stats.active.prefix(space)
+      var peers: [String: String] = [:]
+      for member in model.serviceHosts {
+        let endpoint = member.node.endpoint
+        peers["\(endpoint.host):\(endpoint.port)"] = member.node.name
+      }
+      rows.append(MonitorLine(text: "ACTIVE / \(stats.active.count)", style: MonitorPalette.accent))
+      rows += running.map { transferLine($0, peers: peers) }
+      rows.append(MonitorLine(text: "RECENT / newest first", style: MonitorPalette.accent))
+      rows += stats.recent.prefix(space - running.count).map { transferLine($0, peers: peers) }
+      if stats.recent.isEmpty && stats.active.isEmpty {
+        rows.append(MonitorLine(text: "No transfers yet", style: MonitorPalette.muted))
+      }
+    }
+    return MonitorPanel(title: "SETU / TRANSFERS") { lines(rows) }
+      .frame(width: .fill, height: .fill, alignment: .topLeading)
+  }
+
+  private func transferLine(_ row: TransferActivity, peers: [String: String]) -> MonitorLine {
+    let arrow = row.direction == .send ? "↑" : "↓"
+    let peer = peers[row.peer] ?? row.peer
+    let progress = row.state == .running ? "/\(volume(Double(row.total)))" : ""
+    let style: Style =
+      switch row.state {
+      case .complete: MonitorPalette.good
+      case .running: MonitorPalette.normal
+      case .cancelled, .unconfirmed: MonitorPalette.warning
+      case .failed: MonitorPalette.bad
+      }
+    return MonitorLine(
+      text:
+        "\(arrow) \(row.kind.rawValue) \(row.state.rawValue) \(volume(Double(row.bytes)))\(progress) \(volume(row.bytesPerSecond))/s \(peer)",
+      style: style)
+  }
+
+  private func volume(_ bytes: Double) -> String {
+    var scaled = bytes
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+      if scaled < 1024 || unit == "TiB" {
+        return String(format: scaled < 10 && unit != "B" ? "%.1f" : "%.0f", scaled) + unit
+      }
+      scaled /= 1024
+    }
+    preconditionFailure()
   }
 
   private var raftControls: String {

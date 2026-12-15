@@ -2,6 +2,7 @@ import Distributed
 package import Foundation
 package import IndraRuntime
 import NIOCore
+import SetuCore
 import SystemPackage
 package import TCPActorSystem
 import _NIOFileSystem
@@ -10,6 +11,8 @@ package distributed actor BlobService {
   package typealias ActorSystem = TCPActorSystem
   private let hostID: UUID
   private let storageID: UUID
+  private let storeID: UUID
+  private weak var receptionist: Receptionist?
   private let directory: FilePath
   private let journal: StagingJournal
 
@@ -17,10 +20,13 @@ package distributed actor BlobService {
     ServiceKey("indra.blobs.v2." + storeID.uuidString)
   }
 
-  private init(actorSystem: TCPActorSystem, hostID: UUID, storageID: UUID, directory: FilePath, journal: StagingJournal)
-  {
+  private init(
+    context: ServiceContext, actorSystem: TCPActorSystem, storageID: UUID, directory: FilePath, journal: StagingJournal
+  ) {
     self.actorSystem = actorSystem
-    self.hostID = hostID
+    self.hostID = context.nodeID
+    self.storeID = context.storeID
+    self.receptionist = context.receptionist
     self.storageID = storageID
     self.directory = directory
     self.journal = journal
@@ -45,7 +51,7 @@ package distributed actor BlobService {
     let storageID = try await bind(directory, storeID: context.storeID, nodeID: context.nodeID, journal: journal)
     try await journal.recover()
     let service = BlobService(
-      actorSystem: context.actorSystem, hostID: context.nodeID, storageID: storageID, directory: directory,
+      context: context, actorSystem: context.actorSystem, storageID: storageID, directory: directory,
       journal: journal)
     try await context.receptionist.register(service, with: serviceKey(storeID: context.storeID))
   }
@@ -115,10 +121,38 @@ package distributed actor BlobService {
     return true
   }
 
+  // Only resolve peers advertising blob storage in this store. The initiator
+  // supplies a node ID, never an arbitrary network address or filesystem path.
+  distributed func replicate(_ ref: BlobRef, from node: UUID) async throws -> UUID {
+    guard node != hostID, let receptionist,
+      let host = await receptionist.services(for: Self.serviceKey(storeID: storeID)).first(where: { $0.node.id == node }
+      )
+    else { throw BlobStoreError.unavailable }
+    let source = try BlobService.resolve(id: host.registration.address, using: actorSystem)
+    let ticket = try await source.offerGet(ref, for: actorSystem.endpoint)
+    guard ticket.endpoint == source.id.endpoint, ticket.byteCount == ref.byteCount, ticket.kind == .blob else {
+      throw RPCError.invalidMessage
+    }
+    let path = directory.appending(ref.sha256)
+    let journal = self.journal
+    try await actorSystem.transfers.startPull(ticket) {
+      try await BlobFileSink(path: path, expected: ref, journal: journal, publication: .replace)
+    }
+    return ticket.id
+  }
+
+  distributed func pollReplica(_ id: UUID) async throws -> PullStatus {
+    try await actorSystem.transfers.pollPull(id)
+  }
+
+  distributed func cancelReplica(_ id: UUID) async {
+    await actorSystem.transfers.cancelPull(id)
+  }
+
   package distributed func offerPut(_ ref: BlobRef, from peer: ActorEndpoint) async throws -> TransferTicket {
     let path = directory.appending(ref.sha256)
     let journal = self.journal
-    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.byteCount) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.byteCount, kind: .blob) {
       // Every publisher must match this digest before rename, including concurrent uploads and repairs.
       .sink(try await BlobFileSink(path: path, expected: ref, journal: journal, publication: .replace))
     }
@@ -127,7 +161,7 @@ package distributed actor BlobService {
   package distributed func offerGet(_ ref: BlobRef, for peer: ActorEndpoint) async throws -> TransferTicket {
     guard try await exists(ref) else { throw BlobStoreError.unavailable }
     let path = directory.appending(ref.sha256)
-    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.byteCount) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.byteCount, kind: .blob) {
       .source(try await FileSource(path: path, followLinks: false))
     }
   }
@@ -164,7 +198,7 @@ extension BlobService {
   package distributed func offerOwnedGet(_ ref: OwnedBlobRef, for peer: ActorEndpoint) async throws -> TransferTicket {
     let path = try ownedPath(ref)
     guard try await ownedExists(ref, at: path) else { throw BlobStoreError.unavailable }
-    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount, kind: .ownedBlob) {
       .source(try await FileSource(path: path, followLinks: false))
     }
   }
@@ -172,7 +206,7 @@ extension BlobService {
   package distributed func offerOwnedPut(_ ref: OwnedBlobRef, from peer: ActorEndpoint) async throws -> TransferTicket {
     let path = try ownedPath(ref)
     let journal = self.journal
-    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount) {
+    return try await actorSystem.transfers.offer(to: peer, byteCount: ref.content.byteCount, kind: .ownedBlob) {
       .sink(try await BlobFileSink(path: path, expected: ref.content, journal: journal, publication: .createOnly))
     }
   }

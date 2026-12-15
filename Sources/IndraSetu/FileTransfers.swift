@@ -1,7 +1,8 @@
 import Distributed
 package import Foundation
 import IndraRuntime
-package import TCPActorSystem
+package import SetuCore
+import TCPActorSystem
 import _NIOFileSystem
 
 package enum FileCommand: Codable, Sendable {
@@ -87,12 +88,12 @@ actor FileTransfers {
           throw IndraError("Expected a regular source file")
         }
         let ticket = try await remote.receive(name: name, size: info.size, from: system.endpoint, cluster: cluster)
-        guard ticket.endpoint == remote.id.endpoint, ticket.byteCount == info.size else {
+        guard ticket.kind == .file, ticket.endpoint == remote.id.endpoint, ticket.byteCount == info.size else {
           throw RPCError.invalidMessage
         }
         await record(ticket: ticket, for: jobID)
         do {
-          return try await system.transfers.transfer(ticket) {
+          return try await system.transfers.transfer(ticket, resume: nil) {
             .source(try await FileSource(path: FilePath(path), followLinks: true))
           }
         } catch let uncertain as CommitUnconfirmed {
@@ -108,10 +109,15 @@ actor FileTransfers {
       return try submit(file: name, peer: peer) { [self] jobID in
         let remote = try await service(peer)
         let ticket = try await remote.fetch(name: name, for: system.endpoint, cluster: cluster)
-        guard ticket.endpoint == remote.id.endpoint else { throw RPCError.invalidMessage }
+        guard ticket.kind == .file, ticket.endpoint == remote.id.endpoint else { throw RPCError.invalidMessage }
         await record(ticket: ticket, for: jobID)
         try FileSink.validate(size: ticket.byteCount)
-        return try await system.transfers.transfer(ticket) { .sink(try await FileSink(path: path, journal: journal)) }
+        let sink = try await FileSink(path: path, journal: journal)
+        return try await system.transfers.download(ticket, sink: sink) { [self] in
+          let renewed = try await remote.fetch(name: name, for: system.endpoint, cluster: cluster)
+          await record(ticket: renewed, for: jobID)
+          return renewed
+        }
       }
     case .jobs: return .jobs(jobs)
     case .job(let id), .cancel(let id):
