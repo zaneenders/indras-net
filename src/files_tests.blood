@@ -1,0 +1,94 @@
+namespace indra
+
+test "Setu validates names, rejects out of order chunks, and publishes a verified receipt" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        for bad in ["", "../outside", ".hidden", "/tmp/foo", "foo\\bar", "a\nb"] {
+            assert !file_server("", root, [], ["files", "setu", "begin", bad.clone()]).ok
+        }
+        let started = file_server("", root, [], ["files", "setu", "begin", "résumé"])
+        assert started.ok
+        let id = started.body.clone()
+        assert !file_server("", root, [], ["files", "setu", "write", id.clone(), "2", "YQ=="]).ok
+        assert file_server("", root, [], ["files", "setu", "write", id.clone(), "0", "YQ=="]).ok
+        assert file_server("", root, [], ["files", "setu", "write", id.clone(), "1", "YmM="]).ok
+        assert !std.sys.Fs.exists(tmp.join("résumé"))?
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        let done = file_server("", root, [], ["files", "setu", "commit", "résumé", id.clone(), sha, "3"])
+        assert done.ok
+        assert std.sys.Fs.read_text(tmp.join("résumé"))? == "abc"
+        assert file_server("", root, [], ["files", "setu", "receipt", id.clone()]).body == done.body
+        assert !file_server("", root, [], ["files", "setu", "begin", "résumé"]).ok
+        let listing = file_server("", root, [], ["files", "setu", "list", "", "10"])
+        assert std.json.decode<Vec<SharedEntry>>(listing.body)?.len() == 1
+        assert file_server("", root, [], ["files", "setu", "read", "résumé", "1"]).body == "YmM="
+    }
+}
+
+test "blob commits reject mismatched data, detect damaged replicas, and repair atomically" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        let sha = file_digest("abc")
+        assert !file_server("", "", [], ["files", "blob", "begin", sha.clone()]).ok
+        assert !file_server(root, "", [], ["files", "blob", "begin", "../secret"]).ok
+        let started = file_server(root, "", [], ["files", "blob", "begin", sha.clone()])
+        assert started.ok
+        let id = started.body.clone()
+        assert file_server(root, "", [], ["files", "blob", "write", id.clone(), "0", "YWJk"]).ok
+        assert !file_server(root, "", [], ["files", "blob", "commit", sha.clone(), id, sha.clone(), "3"]).ok
+        assert !std.sys.Fs.exists(tmp.join(sha))?
+        std.sys.write_text(tmp.join(sha), "wrong")?
+        assert !file_server(root, "", [], ["files", "blob", "info", sha.clone()]).ok
+        let next = file_server(root, "", [], ["files", "blob", "begin", sha.clone()])
+        assert next.ok
+        assert file_server(root, "", [], ["files", "blob", "write", next.body.clone(), "0", "YWJj"]).ok
+        assert file_server(root, "", [], ["files", "blob", "commit", sha.clone(), next.body.clone(), sha.clone(), "3"]).ok
+        assert file_server(root, "", [], ["files", "blob", "info", sha.clone()]).ok
+        assert std.sys.Fs.read_text(tmp.join(sha))? == "abc"
+    }
+}
+
+test "download verifies each chunk and fails closed on destination races" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let path = tmp.join("source")?
+        let bytes = std.bytes.Bytes.with_capacity(FILE_CHUNK + 1)
+        for i in 0..(FILE_CHUNK + 1) { bytes.push_byte((i % 251).to_u8()) }
+        std.sys.Fs.write(path, bytes.into_vec())?
+        let info = file_info(path, "")?
+        assert info.byteCount == FILE_CHUNK + 1
+        let output = tmp.join("output")?
+        assert copy_file_chunks("setu", disk_endpoint(path), disk_endpoint(output), info)?.ok
+        assert file_info(output, "")?.sha256 == info.sha256
+        std.sys.write_text(output, "occupied")?
+        let result: Option<Reply> = try copy_file_chunks("setu", disk_endpoint(path), disk_endpoint(output), info)
+        assert result.is_none()
+        assert std.sys.Fs.read_text(output)? == "occupied"
+        assert std.sys.Fs.list(tmp.path())?.len() == 2
+    }
+}
+
+test "Setu refuses symlinks and hides them from listings" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move tmp)?
+        let root = tmp.path()
+        std.sys.write_text(tmp.join(".private"), "hidden")?
+        std.sys.Fs.symlink(tmp.join(".private"), tmp.join("link"))?
+        assert !file_server("", root, [], ["files", "setu", "info", "link"]).ok
+        assert !file_server("", root, [], ["files", "setu", "read", "link", "0"]).ok
+        assert file_server("", root, [], ["files", "setu", "list", "", "10"]).body == "[]"
+    }
+}
+
+test "inventory reports risks if a node stops" {
+    assert blob_risks(0, 2) == ["no reachable copies", "below target"]
+    assert blob_risks(1, 2) == ["last reachable copy", "below target"]
+    assert blob_risks(2, 2).is_empty()
+    assert blob_risks(2, 0) == ["absent from catalog"]
+}

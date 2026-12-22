@@ -1,0 +1,276 @@
+namespace indra
+
+// A local path is never put on the wire. Only peer-relative leaf names cross the network.
+enum FileEndpoint {
+    Disk { root: str, name: str },
+    Node { peer: str, name: str },
+}
+
+fn source_chunk(service: str, source: FileEndpoint, at: u64) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match source {
+        .Disk { root, name } => success(file_chunk(std.path.join(root, name), at)?),
+        .Node { peer, name } => rpc(peer, ["files", service.clone(), "read", name.clone(), "$at"]),
+    }
+}
+
+fn cancel_file(service: str, target: FileEndpoint, id: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    match target {
+        .Disk { root, .. } => remove_stage(stage_path(root, id)),
+        .Node { peer, .. } => {
+            let _ = rpc(peer, ["files", service.clone(), "abort", id.clone()])
+        },
+    }
+}
+
+fn copy_file_chunks(service: str, source: FileEndpoint, target: FileEndpoint, info: FileReceipt) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if info.byteCount > FILE_LIMIT || !file_id(info.sha256) { return failure("invalid file reference") }
+    let rate = 0u64
+    if std.sys.Env.var("INDRA_SETU_BYTES_PER_SECOND") is .Some(raw) {
+        rate = std.num.parse_u64(raw) ?? 0
+        if rate < 16384 { return failure("INDRA_SETU_BYTES_PER_SECOND must be at least 16384") }
+    }
+    let started = match target {
+        .Disk { root, name } => success(start_file(root, name)?),
+        .Node { peer, name } => rpc(peer, ["files", service.clone(), "begin", name.clone()]),
+    }
+    if !started.ok { return started }
+    let id = started.body.clone()
+    if !file_id(id) { return failure("invalid transfer ID") }
+    defer cancel_file(service, target, id)
+    let at = 0u64
+    while at < info.byteCount {
+        let start = std.sys.Clock.now()
+        let chunk = source_chunk(service, source, at)?
+        if !chunk.ok { return chunk }
+        let sent = match target {
+            .Disk { root, .. } => append_file(root, id, at, chunk.body)?,
+            .Node { peer, .. } => rpc(peer, ["files", service.clone(), "write", id.clone(), "$at", chunk.body.clone()]),
+        }
+        if !sent.ok { return sent }
+        let size = std.num.min(FILE_CHUNK, info.byteCount - at)
+        at = at + size
+        if sent.body != "$at" { return failure("unexpected transfer offset") }
+        if rate > 0 {
+            let target_ns = size * 1000000000 / rate
+            let elapsed = std.sys.Clock.now() - start
+            if elapsed < target_ns { std.sys.Clock.sleep(std.time.nanos(target_ns - elapsed)) }
+        }
+    }
+    let receipt = FileReceipt { id: id.clone(), sha256: info.sha256.clone(), byteCount: info.byteCount }
+    match target {
+        .Disk { root, name } => publish_file(root, name, receipt, false)?,
+        .Node { peer, name } => {
+            let result = rpc(peer, ["files", service.clone(), "commit", name.clone(), receipt.id.clone(),
+                receipt.sha256.clone(), "${receipt.byteCount}"])
+            if result.ok && result.body != std.json.encode(receipt) { return failure("invalid receipt") }
+            result
+        },
+    }
+}
+
+fn file_option(a: Vec<str>, key: str) -> str {
+    for i in 2..a.len() {
+        if a[i] == key && i + 1 < a.len() { return a[i + 1].clone() }
+    }
+    ""
+}
+
+fn disk_endpoint(path: str) -> FileEndpoint {
+    FileEndpoint.Disk { root: std.path.parent(path) ?? ".", name: std.path.file_name(path) ?? "" }
+}
+
+fn get_file(service: str, source: FileEndpoint, output: str, count: str) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if output.is_empty() || (std.path.file_name(output) ?? "").is_empty() { return failure("specify --output PATH") }
+    if std.sys.Fs.exists(output)? { return failure("destination already exists") }
+    let .Node { peer, name } = source else { return failure("expected remote source") }
+    let result = rpc(peer, ["files", service.clone(), "info", name.clone()])
+    if !result.ok { return result }
+    let info = std.json.decode<FileReceipt>(result.body)?
+    if service == "blob" && (info.sha256 != name || "${info.byteCount}" != count) {
+        return failure("blob reference mismatch")
+    }
+    copy_file_chunks(service, source, disk_endpoint(output), info)?
+}
+
+fn setu_client(local: str, a: Vec<str>) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let peer = file_option(a, "--peer")
+    if peer.is_empty() { peer = local.clone() }
+    if a.contains("--no-wait") { return failure("only synchronous transfers are supported") }
+    if a[1] == "list" { return rpc(peer, ["files", "setu", "list", "", "18446744073709551615"]) }
+    if a.len() < 3 { return failure("expected setu send|get|receipt NAME or setu list") }
+    let name = a[2].clone()
+    if a[1] == "receipt" { return rpc(peer, ["files", "setu", "receipt", name]) }
+    if a[1] == "get" {
+        let output = file_option(a, "--output")
+        if !output.is_empty() { return get_file("setu", .Node { peer, name }, output, "")? }
+        let remote = rpc(peer, ["files", "setu", "info", name.clone()])
+        if !remote.ok { return remote }
+        let info = std.json.decode<FileReceipt>(remote.body)?
+        let source = FileEndpoint.Node { peer, name: name.clone() }
+        let target = FileEndpoint.Node { peer: local.clone(), name }
+        return copy_file_chunks("setu", source, target, info)?
+    }
+    if a[1] == "send" {
+        let leaf = std.path.file_name(name) ?? ""
+        if !shared_name(leaf) { return failure("invalid shared file name") }
+        let info = file_info(name, "")?
+        let target = FileEndpoint.Node { peer, name: leaf }
+        return copy_file_chunks("setu", disk_endpoint(name), target, info)?
+    }
+    failure("expected setu send|get|list|receipt")
+}
+
+@derive(std.Json)
+struct BlobLocations {
+    sha256: str,
+    byteCount: u64,
+    copies: u64,
+    replicas: Vec<str>,
+}
+
+@derive(std.Json)
+struct BlobImpact {
+    sha256: str,
+    byteCount: u64,
+    target: u64,
+    reachable: u64,
+    afterStop: u64,
+    risks: Vec<str>,
+}
+
+@derive(std.Json)
+struct BlobPage { entries: Vec<BlobImpact>, nextCursor: Option<str> }
+
+fn blob_risks(reachable: u64, target: u64) -> Vec<str> {
+    let risks: Vec<str> = []
+    if reachable == 0 { risks.push("no reachable copies") }
+    if reachable == 1 { risks.push("last reachable copy") }
+    if reachable < target { risks.push("below target") }
+    if target == 0 { risks.push("absent from catalog") }
+    risks
+}
+
+fn inventory(local: str, node: str, peers: Vec<str>, a: Vec<str>) -> Reply
+    needs { std.sys.Net, std.sys.Clock } fails { std.json.Bad } {
+    let limit = if a.contains("--limit") { std.num.parse_u64(file_option(a, "--limit")) ?? 0 } else { 100u64 }
+    if limit == 0 || limit > 100 { return failure("expected --limit 1...100") }
+    let cursor = file_option(a, "--cursor")
+    if !cursor.is_empty() && !file_id(cursor) { return failure("invalid inventory cursor") }
+    let list = rpc(node, ["files", "blob", "list", cursor, "${limit + 1}"])
+    if !list.ok { return list }
+    let rows = std.json.decode<Vec<SharedEntry>>(list.body)?
+    let entries: Vec<BlobImpact> = []
+    let next: Option<str> = .None
+    for row in rows {
+        if entries.len() == limit {
+            next = .Some(entries[limit - 1].sha256.clone())
+            break
+        }
+        let target = routed(local, ["catalog", "get", row.name.clone()])
+        if !target.ok && target.body != "Unknown blob" { return target }
+        let copies = std.num.parse_u64(target.body) ?? 0
+        let reachable = 0u64
+        let after = 0u64
+        for peer in peers {
+            if rpc(peer, ["files", "blob", "info", row.name.clone()]).ok {
+                reachable = reachable + 1
+                if peer != node { after = after + 1 }
+            }
+        }
+        entries.push(BlobImpact {
+            sha256: row.name.clone(), byteCount: row.size, target: copies, reachable,
+            afterStop: after, risks: blob_risks(after, copies),
+        })
+    }
+    success(std.json.encode(BlobPage { entries, nextCursor: next }))
+}
+
+fn blob_client(local: str, a: Vec<str>) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if a.len() < 3 { return failure("expected blob put|get|replicas|inventory|repair ARG") }
+    let arg = a[2].clone()
+    let op = a[1].clone()
+    let roster = rpc(local, ["peers"])
+    if !roster.ok { return roster }
+    let peers = std.json.decode<Vec<str>>(roster.body)?
+    if op == "inventory" { return inventory(local, arg, peers, a)? }
+    if op == "get" {
+        let count = file_option(a, "--bytes")
+        let output = file_option(a, "--output")
+        if !file_id(arg) || count.is_empty() || output.is_empty() {
+            return failure("expected blob get SHA256 --bytes N --output PATH")
+        }
+        let result = failure("no storage peers")
+        for peer in peers {
+            result = get_file("blob", .Node { peer: peer.clone(), name: arg.clone() }, output, count)?
+            if result.ok { return result }
+        }
+        return result
+    }
+    if op != "put" && op != "repair" && op != "replicas" { return failure("unknown blob operation") }
+    let info = if op == "put" { file_info(arg, "")? } else {
+        if !file_id(arg) { return failure("invalid SHA-256") }
+        FileReceipt { id: "", sha256: arg.clone(), byteCount: 0 }
+    }
+    let sha = info.sha256.clone()
+
+    let catalog = routed(local, ["catalog", "get", sha.clone()])
+    if !catalog.ok && catalog.body != "Unknown blob" { return catalog }
+    let desired = std.num.parse_u64(catalog.body) ?? 0
+    if op == "put" {
+        let requested = std.num.parse_u64(file_option(a, "--copies")) ?? 0
+        if requested == 0 { return failure("specify positive --copies") }
+        desired = std.num.max(requested, desired)
+    } else if desired == 0 { return failure("blob absent from catalog") }
+    let good: Vec<str> = []
+    let missing: Vec<str> = []
+    for peer in peers {
+        if good.contains(peer) || missing.contains(peer) { continue }
+        let result = rpc(peer, ["files", "blob", "info", sha.clone()])
+        if result.ok {
+            let found = std.json.decode<FileReceipt>(result.body)?
+            if found.sha256 == sha {
+                good.push(peer.clone())
+                info.byteCount = found.byteCount
+                continue
+            }
+        }
+        missing.push(peer.clone())
+    }
+    if op != "replicas" && good.len() < desired {
+        if op == "repair" && good.is_empty() { return failure("no verified copy available") }
+        let source = if op == "put" { disk_endpoint(arg) } else {
+            FileEndpoint.Node { peer: good[0].clone(), name: sha.clone() }
+        }
+        for peer in missing {
+            let target = FileEndpoint.Node { peer: peer.clone(), name: sha.clone() }
+            let result = copy_file_chunks("blob", source, target, info)?
+            if result.ok { good.push(peer.clone()) }
+            if good.len() >= desired { break }
+        }
+        if good.len() < desired { return failure("verified ${good.len()} of $desired requested copies") }
+    }
+    if op == "put" {
+        let (pid, nonce) = std.sys.Fs.temp_seed(sha)
+        let request = file_digest("$pid-$nonce-$sha-$desired")
+        let saved = routed(local, ["catalog", "put", sha.clone(), "$desired", "--request-id", request])
+        if !saved.ok { return saved }
+    }
+    success(std.json.encode(BlobLocations { sha256: sha, byteCount: info.byteCount, copies: desired, replicas: good }))
+}
+
+pub fn file_client(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if args.len() < 2 { return failure("missing file command") }
+    try {
+        if args[0] == "setu" { setu_client(peer, args)? } else { blob_client(peer, args)? }
+    } catch {
+        std.sys.IoError { kind, path } => failure("$path: $kind"),
+        std.Malformed { .. } => failure("invalid transfer data"),
+        std.json.Bad { .. } => failure("malformed file response"),
+    }
+}

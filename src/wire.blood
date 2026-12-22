@@ -1,0 +1,76 @@
+namespace indra
+
+@derive(std.Json)
+pub struct Reply { ok: bool, body: str }
+
+pub fn success(body: str) -> Reply { Reply { ok: true, body: body.clone() } }
+pub fn failure(body: str) -> Reply { Reply { ok: false, body: body.clone() } }
+
+fn address(peer: str) -> std.sys.SocketAddr fails { std.Malformed } {
+    let fields = peer.split(":")
+    if fields.len() != 2 { fail std.Malformed { at: 0 } }
+    let port = std.num.parse_u64(fields[1]) ?? 0
+    if port == 0 || port > 65535 { fail std.Malformed { at: 0 } }
+    std.sys.SocketAddr.parse_ip(fields[0], port.to_u16())?
+}
+
+const FRAME_LIMIT: u64 = 67108864
+
+fn wire_error(kind: std.sys.IoKind) -> std.sys.IoError {
+    std.sys.IoError { kind, path: "indra RPC" }
+}
+
+fn retry_io(kind: std.sys.IoKind, deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if kind != .WouldBlock { fail wire_error(kind) }
+    if std.sys.Clock.now() >= deadline { fail wire_error(.TimedOut) }
+    std.sys.Clock.sleep(std.time.millis(1))
+}
+
+fn send_frame(fd: std.os.Fd, data: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    if data.len() >= FRAME_LIMIT { fail wire_error(.Invalid) }
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(data)
+    tx.push_byte(10)
+    let pos: u64 = 0
+    while pos < tx.len() {
+        try {
+            let sent = std.sys.Net.send_from(fd, tx, pos)?
+            if sent == 0 { fail wire_error(.BrokenPipe) }
+            pos = pos + sent
+        } catch { std.sys.IoError { kind, .. } => retry_io(kind, deadline)? }
+    }
+}
+
+fn read_frame(fd: std.os.Fd, deadline: u64) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let rx = std.bytes.Bytes.new()
+    while rx.len() < FRAME_LIMIT {
+        try {
+            let n = std.sys.Net.recv_upto(fd, mut rx, std.num.min(65536, FRAME_LIMIT - rx.len()))?
+            if n == 0 { fail wire_error(.UnexpectedEof) }
+            if rx.view_of()[rx.len() - 1] == 10 { return rx.to_str()? }
+        } catch { std.sys.IoError { kind, .. } => retry_io(kind, deadline)?, _ => ? }
+    }
+    fail wire_error(.Invalid)
+}
+
+fn exchange(peer: str, args: Vec<str>, timeout: u64) -> Reply
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let fd = std.sys.Net.connect(address(peer)?, .Some(std.os.Timespec { sec: 0, nsec: 150000000 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sys.Clock.now() + timeout
+    send_frame(fd, std.json.encode(args), deadline)?
+    std.json.decode<Reply>(read_frame(fd, deadline)?)?
+}
+
+pub fn rpc(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    exchange(peer, args, 15000000000) ?? failure("RPC failed for $peer")
+}
+
+test "reject invalid endpoints" {
+    assert (try address("127.0.0.1:70000")).is_err()
+    assert (try address("127.0.0.1:0")).is_err()
+    assert (try address("127.0.0.1:7331")).is_ok()
+}

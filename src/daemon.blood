@@ -1,0 +1,89 @@
+namespace indra
+
+fn tick(mut n: Node)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
+    discover(mut n.discovery, n.config, n.raft.voters)
+    if n.config.client { return }
+    let now = std.sys.Clock.now()
+    if now >= n.election && n.raft.leader != n.raft.id {
+        raft_elect(mut n.raft)
+        persist(mut n)?
+        reset_election(mut n)?
+        n.heartbeat = now
+    }
+    if now >= n.heartbeat {
+        raft_tick(mut n.raft)
+        persist(mut n)?
+        replicate(mut n)?
+        n.heartbeat = std.sys.Clock.now() + 150000000
+        let _ = replay(mut n)?
+    }
+}
+
+fn process(mut n: Node, fd: std.os.Fd)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
+    let data = read_frame(fd, std.sys.Clock.now() + 1000000000) ?? ""
+    let args = std.json.decode<Vec<str>>(data) ?? []
+    let response = handle(mut n, args)?
+    // A client can disappear while its operation is committing.
+    if (try send_frame(fd, std.json.encode(response), std.sys.Clock.now() + 1000000000)).is_err() {
+        return
+    }
+}
+
+fn event_loop(mut n: Node)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(address(n.config.listen)?, opts)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.eprintln("indra ${n.config.name} listening on ${n.config.listen}")
+    while true {
+        tick(mut n)?
+        let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            },
+            _ => ?
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        process(mut n, fd)?
+    }
+}
+
+fn serve(c: Config, config_path: str) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    if !c.blob.is_empty() { std.sys.Fs.make_dir_all(c.blob)? }
+    if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
+    let n = Node {
+        config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: raft_new(c.peer, [c.genesis.clone()]), state: new_state(),
+        applied: 0, started: std.sys.Clock.now(), election: 0, heartbeat: 0,
+    }
+    restore_members(mut n)?
+    if c.client {
+        event_loop(mut n)?
+        return success("stopped")
+    }
+    std.sys.Fs.make_dir_all(c.directory)?
+    let lock = std.sys.Fs.open(std.path.join(c.directory, "lock"), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let path = std.path.join(c.directory, "raft.json")
+    if std.sys.Fs.exists(path)? {
+        let disk = std.json.decode<Disk>(std.sys.Fs.read_text(path)?)?
+        if disk.checksum != file_digest(disk.raft) { return failure("replica checksum mismatch") }
+        n.raft = raft_load(disk.raft)?
+        if disk.store != c.store || n.raft.id != c.peer || n.raft.initial != [c.genesis.clone()] {
+            return failure("replica identity does not match configuration")
+        }
+        let _ = replay(mut n)?
+    } else { persist(mut n)? }
+    if n.raft.voters.len() > 1 { reset_election(mut n)? }
+    event_loop(mut n)?
+    success("stopped")
+}

@@ -1,0 +1,78 @@
+namespace indra
+
+test "multi-level splits, replacements, empty branches and root collapse" {
+    let tree = Page.empty()
+    for i in 0..2048u64 {
+        let key = "item-${(i * 17) % 2048}"
+        tree.write(key, StoredValue { body: key.clone(), document: false })
+    }
+    assert tree.children.len() > 1
+    assert !tree.children[0].children.is_empty()
+    for i in 0..2048u64 {
+        let key = "item-$i"
+        let .Some(v) = tree.read(key) else {
+            assert false
+            return
+        }
+        assert v.body == key
+        tree.write(key, StoredValue { body: "replaced", document: true })
+    }
+    for i in 0..2048u64 {
+        let key = "item-$i"
+        let .Some(v) = tree.read(key) else {
+            assert false
+            return
+        }
+        assert v.body == "replaced" && v.document
+        assert tree.delete(key)
+        assert !tree.delete(key)
+        assert tree.read(key).is_none()
+    }
+    assert tree.keys.is_empty()
+    assert tree.children.is_empty()
+}
+
+fn check_page(page: Page, root: bool) -> u64 {
+    assert root || page.keys.len() >= PAGE_CAPACITY / 2
+    assert page.keys.len() <= PAGE_CAPACITY
+    for i in 1..page.keys.len() {
+        assert page.keys[i - 1] < page.keys[i]
+    }
+    if page.children.is_empty() {
+        assert page.values.len() == page.keys.len()
+        return page.keys.len()
+    }
+    assert page.children.len() == page.keys.len()
+    assert page.values.is_empty()
+    let total = 0u64
+    for i in 0..page.children.len() {
+        assert page.keys[i] == page.children[i].keys[0]
+        total = total + check_page(page.children[i], false)
+    }
+    total
+}
+
+test "mixed writes and erases maintain page occupancy and separator keys" {
+    let root = Page.empty()
+    let expected = Map.new<str, str>()
+    let seed = 771u64
+    for i in 0..12000u64 {
+        seed = (seed * 16807) % 2147483647
+        let key = "k-${seed % 1800}"
+        if seed % 7 < 3 {
+            assert root.delete(key) == expected.remove(key).is_some()
+        } else {
+            root.write(key, StoredValue { body: "$i", document: false })
+            expected.insert(key.clone(), "$i")
+        }
+        if i % 101 == 0 { assert check_page(root, true) == expected.len() }
+    }
+    assert check_page(root, true) == expected.len()
+    for key in expected.keys_view() {
+        let .Some(v) = root.read(key) else {
+            assert false
+            return
+        }
+        assert v.body == expected.get(key)?
+    }
+}

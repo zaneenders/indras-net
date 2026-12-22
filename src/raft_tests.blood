@@ -1,0 +1,293 @@
+namespace indra
+
+fn raft_exchange(mut from: Raft, mut to: Raft) fails { std.json.Bad } {
+    let request = raft_request(from, to.id)
+    assert !request.is_empty()
+    let reply = raft_receive(mut to, request)?
+    raft_reply(mut from, to.id, reply)?
+}
+
+test "Raft bootstrap and restart retain data and clear leadership" {
+    let r = raft_new("a", ["a"])
+    assert raft_submit(mut r, "lost") == 0
+    raft_elect(mut r)
+    assert r.leader == "a"
+    assert r.commit == 1
+    assert raft_submit(mut r, "one") == 2
+    assert r.commit == 2
+    let restored = raft_load(raft_save(r))?
+    assert restored.leader.is_empty()
+    assert restored.commit == 2
+    assert restored.log[1].payload == "one"
+    raft_elect(mut restored)
+    assert restored.term == 2
+    assert restored.commit == 3
+}
+
+test "Raft quorum, election and overwrite an isolated leader's speculative suffix" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    raft_elect(mut a)
+    assert a.leader.is_empty()
+    raft_exchange(mut a, mut b)?
+    assert a.leader == "a"
+    assert a.commit == 0
+    assert raft_submit(mut a, "one") == 2
+    raft_exchange(mut a, mut b)?
+    assert a.commit == 2
+    assert b.commit == 0
+    raft_exchange(mut a, mut c)?
+    assert c.commit == 2
+    assert raft_submit(mut a, "uncommitted") == 3
+    assert a.commit == 2
+    raft_elect(mut b)
+    raft_exchange(mut b, mut c)?
+    assert b.leader == "b"
+    assert raft_submit(mut b, "two") == 4
+    raft_exchange(mut b, mut c)?
+    assert b.commit == 4
+    raft_exchange(mut b, mut a)?
+    assert a.leader == "b"
+    assert a.log == b.log
+    assert a.commit == 4
+    assert a.log[1].payload == "one"
+    assert a.log[3].payload == "two"
+}
+
+test "Raft grants a single vote per term across restart and rejects old logs" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    raft_elect(mut a)
+    raft_elect(mut b)
+    raft_exchange(mut a, mut c)?
+    assert c.contact
+    c = raft_load(raft_save(c))?
+    raft_exchange(mut b, mut c)?
+    assert b.leader == ""
+    assert !c.contact
+    raft_exchange(mut a, mut c)?
+    raft_elect(mut b)
+    raft_exchange(mut b, mut c)?
+    assert b.leader == ""
+    assert !c.contact
+    raft_exchange(mut a, mut c)?
+    assert a.leader.is_empty()
+    assert a.term == 2
+}
+
+test "Raft joint configuration requires both majorities until stable" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let d = raft_new("d", initial)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert raft_change(mut a, []) == 0
+    assert raft_change(mut a, ["a", "a"]) == 0
+    assert raft_change(mut a, ["a", "d", "e"]) == 4
+    assert raft_change(mut a, ["a", "b"]) == 0
+    assert raft_submit(mut a, "busy") == 0
+    raft_exchange(mut a, mut b)?
+    assert a.commit == 2
+    let e = raft_new("e", initial)
+    raft_exchange(mut a, mut d)?
+    assert a.learners.len() == 2
+    raft_exchange(mut a, mut e)?
+    assert a.old == initial
+    raft_exchange(mut a, mut b)?
+    assert a.commit == 2
+    raft_exchange(mut a, mut d)?
+    assert a.commit == 3
+    assert a.old.is_empty()
+    assert a.log.len() == 4
+    raft_exchange(mut a, mut d)?
+    assert a.commit == 4
+    raft_exchange(mut a, mut d)?
+    assert d.commit == 4
+    let loaded = raft_load(raft_save(d))?
+    assert loaded.voters == a.voters
+    assert loaded.old.is_empty()
+    assert loaded.commit == 4
+}
+
+test "Raft catchup retries missing prefix then streams bounded batches" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    for i in 1..=130 {
+        assert raft_submit(mut a, "$i") == i + 1
+    }
+    for _ in 0..3 { raft_exchange(mut a, mut b)? }
+    assert a.commit == 131
+    raft_elect(mut b)
+    raft_exchange(mut b, mut a)?
+    raft_exchange(mut b, mut a)?
+    raft_exchange(mut b, mut c)?
+    assert c.commit == 0
+    raft_exchange(mut b, mut c)?
+    assert c.commit == 64
+    raft_exchange(mut b, mut c)?
+    assert c.commit == 128
+    raft_exchange(mut b, mut c)?
+    assert c.commit == 132
+    assert c.log == b.log
+}
+
+test "Raft rejects invalid disk state before use" {
+    let a = raft_new("a", ["a"])
+    a.commit = 1
+    let failed = try raft_load(raft_save(a))
+    assert failed.is_err()
+}
+
+test "Raft adding a missing learner times out without requiring its vote" {
+    let a = raft_new("a", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"]) == 4
+    let restored = raft_load(raft_save(a))?
+    assert restored.learners.contains("b")
+    for _ in 0..20 { raft_tick(mut a) }
+    assert a.learners.is_empty()
+    assert a.voters.len() == 1
+    assert a.commit == 3
+    assert raft_submit(mut a, "ok") == 4
+}
+
+test "Raft leader removal finalizes under new majority then steps down" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"]) == 4
+    for _ in 0..3 { raft_exchange(mut a, mut b)? }
+    assert a.commit == 4
+    assert raft_change(mut a, ["b"]) == 6
+    raft_exchange(mut a, mut b)?
+    assert a.leader == "a"
+    raft_exchange(mut a, mut b)?
+    assert a.leader.is_empty()
+    assert a.commit == 6
+    raft_elect(mut a)
+    assert !a.candidate
+    raft_elect(mut b)
+    assert b.leader == "b"
+    assert b.retired.contains("a")
+    let restored = raft_load(raft_save(b))?
+    assert restored.retired.contains("a")
+    assert raft_change(mut b, ["a", "b"]) == 0
+}
+
+test "Raft isolated incumbent yields leadership after quorum timeout" {
+    let a = raft_new("a", ["a", "b"])
+    let b = raft_new("b", ["a", "b"])
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    assert a.leader == "a"
+    for _ in 0..10 { raft_tick(mut a) }
+    assert a.leader.is_empty()
+}
+
+test "Raft heartbeat persists vote, log and commit changes only" {
+    let a = raft_new("a", ["a", "b"])
+    let b = raft_new("b", ["a", "b"])
+    assert a.dirty
+    a = raft_load(raft_save(a))?
+    assert !a.dirty
+    raft_elect(mut a)
+    assert a.dirty
+    a.dirty = false
+    b.dirty = false
+    raft_exchange(mut a, mut b)?
+    assert a.dirty && b.dirty
+    a.dirty = false
+    b.dirty = false
+    raft_exchange(mut a, mut b)?
+    assert a.dirty && b.dirty
+    a.dirty = false
+    b.dirty = false
+    raft_exchange(mut a, mut b)?
+    assert !a.dirty && b.dirty
+    b.dirty = false
+    raft_exchange(mut a, mut b)?
+    assert !a.dirty && !b.dirty
+    assert raft_submit(mut a, "ok") == 2
+    assert a.dirty
+}
+
+test "Raft inherited entries need a current term commit" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    for i in 1..=63 { assert raft_submit(mut a, "$i") == i + 1 }
+    raft_exchange(mut a, mut b)?
+    assert b.log.len() == 64 && b.commit == 0
+    raft_elect(mut b)
+    raft_exchange(mut b, mut c)?
+    raft_exchange(mut b, mut c)?
+    raft_exchange(mut b, mut c)?
+    assert c.log.len() == 64
+    assert b.commit == 0
+    raft_exchange(mut b, mut c)?
+    assert b.commit == 65
+}
+
+test "Raft committed prefixes resist conflicting requests and stale acknowledgments" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    assert raft_submit(mut a, "ok") == 2
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert b.commit == 2
+    let stale = raft_receive(mut b, raft_request(a, "b"))?
+    let request = RaftRequest {
+        id: "c", term: 3, election: false, prev: 1, prev_term: 1, commit: 2,
+        entries: [RaftEntry { term: 3, payload: "replaced", voters: [], old: [], target: [] }],
+    }
+    let response = raft_receive(mut b, std.json.encode(request))?
+    assert !std.json.decode<RaftReply>(response)?.success
+    assert b.log[1].payload == "ok"
+    raft_exchange(mut a, mut b)?
+    assert a.term == 3 && a.leader.is_empty()
+    raft_reply(mut a, "b", stale)?
+    assert a.term == 3 && a.leader.is_empty()
+}
+
+test "Raft restored joint elections need a quorum in both configurations" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let d = raft_new("d", initial)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert raft_change(mut a, ["a", "d"]) == 4
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    a = raft_load(raft_save(a))?
+    assert !a.old.is_empty()
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    assert a.candidate && a.leader.is_empty()
+    raft_exchange(mut a, mut d)?
+    assert a.leader == "a"
+    for _ in 0..3 {
+        raft_exchange(mut a, mut d)?
+        if !a.old.is_empty() { raft_exchange(mut a, mut b)? }
+    }
+    assert a.commit == 5
+    assert a.old.is_empty()
+    assert a.retired.contains("b")
+}

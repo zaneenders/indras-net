@@ -1,0 +1,218 @@
+namespace indra
+
+@derive(std.Json)
+struct Submission {
+    id: str,
+    queue: str,
+    name: str,
+    version: u64,
+    input: str,
+    maximumAttempts: u64,
+    initialRetryDelay: u64,
+    maximumRetryDelay: u64,
+    notBefore: u64,
+    timeout: u64,
+}
+
+@derive(std.Json)
+struct Attempt {
+    number: u64, worker: str, startedAt: u64, finishedAt: Option<u64>,
+    outcome: str, result: str,
+}
+
+@derive(std.Json)
+struct Job {
+    submission: Submission,
+    state: str,
+    attempts: u64,
+    eligibleAt: u64,
+    revision: u64,
+    expiresAt: u64,
+    deadline: u64,
+    progress: u64,
+    history: Vec<Attempt>,
+}
+
+fn read_jobs(s: State, args: Vec<str>) -> Reply {
+    if args[1] == "next" && args.len() == 6 {
+        let .Some(version) = job_number(args[4]) else { return failure("Invalid version") }
+        let .Some(now) = job_number(args[5]) else { return failure("Invalid time") }
+        let chosen = ""
+        let due = 0u64
+        for id in s.jobs.keys_view() {
+            let .Some(job) = s.jobs.get_view(id) else { continue }
+            if job.submission.queue != args[2] || job.submission.name != args[3] ||
+                job.submission.version != version { continue }
+            if job.state != "running" && job.state != "queued" { continue }
+            let time = if job.state == "running" { job.expiresAt } else { job.eligibleAt }
+            if time <= now && (chosen.is_empty() || time < due || (time == due && id < chosen)) {
+                chosen = id.clone()
+                due = time
+            }
+        }
+        if chosen.is_empty() { return success("") }
+        let .Some(job) = s.jobs.get_view(chosen) else { return failure("Job not found") }
+        return success(std.json.encode(job))
+    }
+    if args[1] == "show" && args.len() == 3 {
+        let .Some(j) = s.jobs.get_view(args[2]) else { return failure("Job not found") }
+        return success(std.json.encode(j))
+    }
+    if args[1] != "list" || args.len() != 4 || args[2] != "--queue" {
+        return failure("Expected jobs list --queue QUEUE or jobs show ID")
+    }
+    let ids = s.jobs.keys()
+    ids.sort()
+    let body = "ID  DEFINITION  VERSION  STATE  ATTEMPTS"
+    for id in ids {
+        let .Some(j) = s.jobs.get_view(id) else { continue }
+        if j.submission.queue == args[3] {
+            body.push("\n$id  ${j.submission.name}  ${j.submission.version}  ${j.state}  ${j.attempts}")
+        }
+    }
+    success(body)
+}
+
+fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
+    let ids = Set.new<str>()
+    let depth = Map.new<str, u64>()
+    for job in jobs {
+        if job.name.is_empty() || job.queue.is_empty() || job.id.is_empty() ||
+            job.name.len() > 128 || job.queue.len() > 128 || job.maximumAttempts == 0 ||
+            job.initialRetryDelay > job.maximumRetryDelay || job.timeout == 0 {
+            return failure("Invalid job options")
+        }
+        if !ids.insert(job.id.clone()) || s.jobs.contains(job.id) {
+            return failure("Job ID already exists")
+        }
+        let count = depth.get_cloned(job.queue) ?? (s.queue_depths.get_cloned(job.queue) ?? 0)
+        if count >= 4096 { return failure("Queue is full") }
+        depth.insert(job.queue.clone(), count + 1)
+    }
+    depth.for_each { queue, count => s.queue_depths.insert(queue.clone(), count) }
+    for job in jobs {
+        s.jobs.insert(job.id.clone(), Job {
+            submission: job.clone(), state: "queued", attempts: 0, eligibleAt: job.notBefore,
+            revision: 0, expiresAt: 0, deadline: 0, progress: 0, history: [],
+        })
+    }
+    success("accepted")
+}
+
+fn write_job(mut s: State, args: Vec<str>) -> Reply {
+    if args[1] == "enqueue" && args.len() == 3 {
+        let .Ok(job) = try std.json.decode<Submission>(args[2]) else { return failure("Invalid submission") }
+        return enqueue(mut s, [move job])
+    }
+    if args.len() < 6 { return failure("Expected job ID, attempt, time, and operation arguments") }
+    let .Some(token) = job_number(args[3]) else { return failure("Invalid job attempt") }
+    let .Some(now) = job_number(args[4]) else { return failure("Invalid time") }
+    let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+    if token != job.attempts { return failure("Stale attempt") }
+    let result = transition(mut job, args, now, s.leases)
+    if result.ok {
+        if args[1] == "claim" { s.leases = s.leases + 1 }
+        if args[1] == "finish" || args[1] == "expire" {
+            s.leases = s.leases - 1
+            if job.state != "queued" {
+                let depth = s.queue_depths.get_cloned(job.submission.queue) ?? 0
+                if depth > 1 {
+                    s.queue_depths.insert(job.submission.queue.clone(), depth - 1)
+                } else {
+                    let _ = s.queue_depths.remove(job.submission.queue)
+                }
+            }
+        }
+        s.jobs.insert(args[2].clone(), move job)
+    }
+    result
+}
+
+fn job_deadline(now: u64, interval: u64) -> u64 {
+    let limit = 18446744073709551615u64
+    now + std.num.min(limit - now, interval)
+}
+
+fn retry_delay(job: Job) -> u64 {
+    let delay = job.submission.initialRetryDelay
+    if delay == 0 { return 0 }
+    let cap = job.submission.maximumRetryDelay
+    let i = 1u64
+    while i < job.attempts {
+        if delay > cap / 2 { return cap }
+        delay = delay * 2
+        i = i + 1
+    }
+    delay
+}
+
+fn transition(mut job: Job, args: Vec<str>, now: u64, leases: u64) -> Reply {
+    let op = args[1]
+    if op == "claim" && args.len() == 6 {
+        if job.state != "queued" || now < job.eligibleAt || job.attempts >= job.submission.maximumAttempts ||
+            leases >= 256 || args[5].is_empty() || now == 18446744073709551615u64 {
+            return failure("Job unavailable")
+        }
+        job.state = "running"
+        job.attempts = job.attempts + 1
+        job.revision = 1
+        job.progress = 0
+        job.deadline = job_deadline(now, job.submission.timeout)
+        job.expiresAt = std.num.min(job.deadline, job_deadline(now, 15000))
+        if job.history.len() >= 16 { let _ = job.history.try_remove(0) }
+        job.history.push(Attempt {
+            number: job.attempts, worker: args[5].clone(), startedAt: now,
+            finishedAt: .None, outcome: "running", result: "",
+        })
+        return success(std.json.encode(job))
+    }
+    if job.state != "running" { return failure("No active lease") }
+    let i = job.history.len() - 1
+    if now < job.history[i].startedAt { return failure("Time before claim") }
+    if op == "renew" || op == "expire" {
+        let .Some(revision) = job_number(args[5]) else { return failure("Invalid lease revision") }
+        if revision != job.revision { return failure("Stale lease") }
+    }
+    if op == "renew" && args.len() == 7 && now < job.expiresAt {
+        let .Some(progress) = job_number(args[6]) else { return failure("Invalid progress") }
+        let advanced = progress > job.progress
+        if advanced {
+            job.progress = progress
+            job.deadline = std.num.max(job.deadline, job_deadline(now, job.submission.timeout))
+        }
+        let grant = std.num.min(job.deadline, job_deadline(now, 15000))
+        if advanced || grant > job.expiresAt {
+            job.expiresAt = std.num.max(job.expiresAt, grant)
+            job.revision = job.revision + 1
+        }
+        return success(std.json.encode(job))
+    }
+    let outcome = "leaseExpired"
+    let result = ""
+    if op == "finish" && args.len() == 7 && now < job.expiresAt {
+        if args[5] != "succeeded" && args[5] != "retryable" && args[5] != "permanent" {
+            return failure("Invalid outcome")
+        }
+        outcome = args[5].clone()
+        result = args[6].clone()
+    } else if op != "expire" || args.len() != 6 || now < job.expiresAt {
+        return failure("Invalid job command or stale lease")
+    }
+    job.history[i].finishedAt = .Some(now)
+    job.history[i].outcome = outcome.clone()
+    job.history[i].result = move result
+    if outcome == "succeeded" {
+        job.state = "succeeded"
+    } else if outcome == "permanent" || job.attempts >= job.submission.maximumAttempts {
+        job.state = "failed"
+    } else {
+        job.state = "queued"
+        job.eligibleAt = job_deadline(now, retry_delay(job))
+    }
+    success(std.json.encode(job))
+}
+
+fn job_number(raw: str) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(raw)
+    value
+}

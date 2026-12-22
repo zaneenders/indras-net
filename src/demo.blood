@@ -1,0 +1,121 @@
+namespace indra
+
+fn demo_config(root: str, name: str, bootstrap: str) -> Config
+    needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bind = std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?
+    let socket = std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })?
+    defer std.sys.Net.close_quiet(move socket)
+    let peer = "127.0.0.1:${std.sys.Net.local_port(socket)?}"
+    let c = Config {
+        store: root.clone(), name: name.clone(), listen: peer.clone(), peer: peer.clone(),
+        genesis: if bootstrap.is_empty() { peer } else { bootstrap.clone() },
+        directory: "$root/$name", blob: "$root/$name-blobs", shared: "$root/$name-shared", client: false,
+    }
+    durable("$root/$name.json", std.json.encode(c))?
+    c
+}
+
+fn launch(root: str, config: Config) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let argv: Vec<str> = [std.sys.Process.self_path()?, "daemon", "--config", "$root/${config.name}.json"]
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false,
+    }
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), opts)?
+    for _ in 0..100 {
+        let status = rpc(config.peer, ["health"])
+        if status.ok && (try std.json.decode<Status>(status.body)) is .Ok(node) {
+            if node.store == config.store { return move child }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    child.abort()
+    fail std.sys.IoError { kind: .TimedOut, path: config.name.clone() }
+}
+
+fn demo_files(root: str, a: str, b: str) -> Reply
+    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let path = "$root/sample"
+    let bytes = std.bytes.of_str("indras-net\n")
+    std.sys.Fs.write(path, bytes)?
+    let put = file_client(a, ["blob", "put", path.clone(), "--copies", "2"])
+    if !put.ok { return put }
+    let get = file_client(b, ["blob", "get", file_digest(bytes), "--bytes", "${bytes.len()}", "--output", "$root/copy"])
+    if !get.ok { return get }
+    if std.sys.Fs.read("$root/copy")? != bytes { return failure("blob mismatch") }
+    let send = file_client(a, ["setu", "send", path.clone(), "--peer", b.clone()])
+    if !send.ok { return send }
+    let fetch = file_client(a, ["setu", "get", "sample", "--peer", b.clone(), "--output", "$root/download"])
+    if !fetch.ok { return fetch }
+    if std.sys.Fs.read("$root/download")? != bytes { return failure("Setu mismatch") }
+    success("files verified")
+}
+
+fn demo(check: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let dir = std.r#test.TempDir.with_prefix("indra-demo")?
+    defer dir.close_quiet()
+    let root = dir.path()
+    let a = demo_config(root, "alpha", "")?
+    let alpha = launch(root, a)?
+    defer alpha.abort()
+    let b = demo_config(root, "beta", a.peer)?
+    let beta = launch(root, b)?
+    defer beta.abort()
+    let c = demo_config(root, "gamma", a.peer)?
+    let gamma = launch(root, c)?
+    defer gamma.abort()
+    for id in [b.peer.clone(), c.peer.clone()] {
+        let change = rpc(a.peer, ["store", "add-node", id.clone()])
+        if !change.ok { return change }
+    }
+    let cmd: Vec<str> = ["store", "put", "demo", "replicated", "--request-id", "smoke"]
+    let initial = routed(a.peer, cmd)
+    if !initial.ok { return initial }
+    std.sys.Clock.sleep(std.time.millis(200))
+    std.sys.Stdio.write_out("${monitor(a.peer, ["nodes"]).body}\n")?
+    if !check {
+        std.sys.Stdio.write_out("export INDRA_CONFIG=$root/alpha.json\nPress Enter to stop the demo.\n")?
+        let input = std.bytes.Bytes.new()
+        let _ = std.sys.Stdio.read_in(mut input)?
+        return success("demo stopped")
+    }
+    let files = demo_files(root, a.peer, b.peer)?
+    if !files.ok { return files }
+    let order = pack(b.peer, ["pack", "42", "books"])
+    if !order.ok { return order }
+    std.sys.Process.kill(alpha.pid().to_u64(), 9)?
+    let deadline = std.sys.Clock.now() + 8000000000
+    while std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(100))
+        let read = routed(b.peer, ["store", "get", "demo"])
+        if !read.ok { continue }
+        if read.body != "replicated" { return failure("lost committed value") }
+        let retry = routed(b.peer, cmd)
+        if !retry.ok || retry.body != initial.body { return failure("lost request receipt") }
+        let updated = routed(c.peer, ["store", "put", "demo", "recovered", "--request-id", "after"])
+        if !updated.ok { return updated }
+        let worked = worker(b.peer, ["worker", "--name", "beta", "--once"])
+        if !worked.ok { return worked }
+        let job = routed(c.peer, ["jobs", "show", "42"])
+        let .Ok(done) = try std.json.decode<Job>(job.body) else { return failure("job missing") }
+        if done.state != "succeeded" || done.attempts != 1 { return failure("job failed") }
+        let .Ok(current) = try std.json.decode<Status>(rpc(b.peer, ["status"]).body) else {
+            return failure("missing replica status")
+        }
+        let restarted = launch(root, a)?
+        defer restarted.abort()
+        for _ in 0..50 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            let .Ok(local) = try std.json.decode<Status>(rpc(a.peer, ["status"]).body) else { continue }
+            if local.commit < current.commit { continue }
+            let result = routed(a.peer, ["store", "get", "demo"])
+            if result.ok && result.body == "recovered" {
+                return success("verified blob, Setu, leader failover, retry, packing job and restart")
+            }
+        }
+        return failure("restart timed out")
+    }
+    failure("election timed out")
+}

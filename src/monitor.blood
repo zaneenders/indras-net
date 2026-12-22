@@ -1,0 +1,45 @@
+namespace indra
+
+@derive(std.Json)
+struct Cluster { nodes: Vec<Status>, unreachable: Vec<str> }
+
+fn cluster(peer: str) -> Cluster needs { std.sys.Net, std.sys.Clock } {
+    let snapshot = Cluster { nodes: [], unreachable: [] }
+    let roster = rpc(peer, ["peers"])
+    let ids = std.json.decode<Vec<str>>(roster.body) ?? [peer.clone()]
+    for id in ids {
+        let response = exchange(id, ["status"], 500000000) ?? failure("offline")
+        if (try std.json.decode<Status>(response.body)) is .Ok(node) {
+            snapshot.nodes.push(node)
+        } else { snapshot.unreachable.push(id.clone()) }
+    }
+    snapshot
+}
+
+fn resolve_peer(peer: str, name: str) -> str needs { std.sys.Net, std.sys.Clock } {
+    if valid_peer(name) { return name.clone() }
+    let found = ""
+    for node in cluster(peer).nodes {
+        if node.name == name {
+            if !found.is_empty() { return "" }
+            found = node.peer.clone()
+        }
+    }
+    found
+}
+
+fn monitor(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    let view = cluster(peer)
+    if view.nodes.is_empty() { return failure("no reachable nodes") }
+    if args.contains("--json") { return success(std.json.encode(view)) }
+    let lines: Vec<str> = ["NAME\tENDPOINT\tROLE\tTERM\tCOMMIT\tSERVICES"]
+    for node in view.nodes {
+        let role = if node.peer == node.leader { "leader" } else if node.voters.contains(node.peer) {
+            "voter"
+        } else { "peer" }
+        let services = std.text.join(node.services, ",")
+        lines.push("${node.name}\t${node.peer}\t$role\t${node.term}\t${node.commit}\t$services")
+    }
+    for id in view.unreachable { lines.push("-\t$id\toffline") }
+    success(std.text.join(lines, "\n"))
+}

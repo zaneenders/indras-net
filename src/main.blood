@@ -1,0 +1,88 @@
+namespace indra
+
+fn usage() -> str {
+    "indra demo [--check]\nindra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]\nindra daemon | config check | configure | health | status | nodes | services | monitor | ping IP:PORT\nindra store status | get KEY | put KEY VALUE --request-id ID | delete KEY --request-id ID | add-node IP:PORT | drop-node IP:PORT\nindra pack JOB_ID INPUT | worker [--once]\nindra jobs list --queue NAME | show ID\nindra blob put PATH | get DIGEST --bytes SIZE --output PATH\nindra setu list | send PATH | get NAME --output PATH\nUse --config PATH or INDRA_CONFIG to select a node, or --endpoint IP:PORT to connect directly."
+}
+
+fn remote(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args[0] == "worker" { return worker(peer, args) }
+    if args[0] == "pack" { return pack(peer, args) }
+    if args[0] == "monitor" || args[0] == "nodes" || args[0] == "services" {
+        return monitor(peer, args)
+    }
+    if args[0] == "blob" || args[0] == "setu" {
+        let cmd = args.clone()
+        for i in 1..cmd.len() {
+            if args[i-1] == "--peer" || (i == 2 && args[1] == "inventory") {
+                let target = resolve_peer(peer, args[i])
+                if target.is_empty() { return failure("unknown or ambiguous peer") }
+                cmd[i] = target
+            }
+        }
+        return file_client(peer, cmd)
+    }
+    if args[0] == "ping" && args.len() == 2 {
+        let target = resolve_peer(peer, args[1])
+        if target.is_empty() { return failure("unknown or ambiguous peer") }
+        return rpc(target, ["health"])
+    }
+    routed(peer, args)
+}
+
+pub fn routed(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    let response = rpc(peer, args)
+    for _ in 0..3 {
+        if response.ok || !response.body.starts_with("redirect ") { break }
+        let target = response.body.split(" ")
+        if target.len() != 2 || !valid_peer(target[1]) { break }
+        response = rpc(target[1], args)
+    }
+    response
+}
+
+fn run(args: Vec<str>) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    if args.is_empty() || args.contains("--help") { return success(usage()) }
+    if args[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
+    if args[0] == "demo" { return demo(args.contains("--check"))? }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let path = option(args, "--config", std.sys.Env.var("INDRA_CONFIG") ?? "$home/.config/indra-blood/config.json")
+    let endpoint = option(args, "--endpoint", "")
+    let cmd: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--config" || args[i] == "--endpoint" {
+            if i + 1 >= args.len() || args[i+1].is_empty() { return failure("missing option value") }
+            i = i + 2
+        } else {
+            cmd.push(args[i].clone())
+            i = i + 1
+        }
+    }
+    if cmd.is_empty() { return failure(usage()) }
+    if !endpoint.is_empty() { return remote(endpoint, cmd) }
+    if cmd[0] == "init" { return initialize(path, cmd)? }
+    let config = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+    if !valid_config(config) { return failure("invalid config at $path") }
+    if cmd[0] == "config" && (cmd.get(1) ?? "") == "check" { return success(std.json.encode(config)) }
+    if cmd[0] == "configure" { return configure(path, mut config, cmd)? }
+    if cmd[0] == "daemon" { return serve(config, path)? }
+    remote(config.peer, cmd)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    let reply = try { run(std.os.args())? } catch {
+        std.sys.IoError { kind, path } => failure("I/O error ${std.text.show(kind)} at $path"),
+        std.Malformed { .. } => failure("invalid address or text"),
+        std.json.Bad { at, expected, .. } => failure("invalid JSON at $at, expected $expected"),
+        std.os.Errno { .. } => failure("system error"),
+    }
+    if !reply.ok {
+        std.sys.Stdio.eprintln(reply.body)
+        return 1
+    }
+    std.sys.Stdio.write_out("${reply.body}\n")?
+    0
+}

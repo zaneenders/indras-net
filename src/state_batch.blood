@@ -1,0 +1,48 @@
+namespace indra
+
+@derive(std.Json)
+struct StoreRow { key: str, value: Option<str>, document: bool }
+
+@derive(std.Json)
+struct StoreBatch { conditions: Vec<StoreRow>, writes: Vec<StoreRow>, jobs: Vec<Submission> }
+
+fn write_batch(mut s: State, raw: str, receipt: str) -> Reply {
+    let .Ok(batch) = try std.json.decode<StoreBatch>(raw) else {
+        return failure("Invalid batch")
+    }
+    for condition in batch.conditions {
+        let actual = s.data.read(condition.key)
+        if condition.value is .Some(expected) {
+            let .Some(v) = actual else { return failure("Condition failed") }
+            if condition.document != v.document { return failure("Condition failed") }
+            if condition.document {
+                let .Some(doc) = parse_document(expected) else { return failure("Invalid condition") }
+                if v.body != doc.body { return failure("Condition failed") }
+            } else if v.body != expected { return failure("Condition failed") }
+        } else if actual.is_some() { return failure("Condition failed") }
+    }
+    let prepared: Vec<Option<StoredValue>> = []
+    for row in batch.writes {
+        if row.value is .Some(body) {
+            if row.document {
+                let .Some(doc) = parse_document(body) else { return failure("Invalid document") }
+                prepared.push(.Some(move doc))
+            } else {
+                prepared.push(.Some(StoredValue { body: body.clone(), document: false }))
+            }
+        } else { prepared.push(.None) }
+    }
+    let result = enqueue(mut s, batch.jobs)
+    if !result.ok { return result }
+    let i = 0u64
+    for item in move prepared {
+        let key = batch.writes[i].key
+        if item is .Some(value) {
+            s.data.write(key, move value)
+        } else {
+            let _ = s.data.delete(key)
+        }
+        i = i + 1
+    }
+    success(receipt)
+}

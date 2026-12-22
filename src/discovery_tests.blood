@@ -1,0 +1,102 @@
+namespace indra
+
+fn discovery_fixture(port: str, client: bool) -> Config {
+    Config {
+        peer: "127.0.0.1:$port", listen: "127.0.0.1:$port", genesis: "127.0.0.1:7001",
+        store: "example", name: "node-$port", directory: "/test", client,
+        blob: "/blobs", shared: "/files",
+    }
+}
+
+test "membership gossips client and file services separately from voters" {
+    let a = discovery_fixture("7001", false)
+    let b = discovery_fixture("7002", true)
+    let c = discovery_fixture("7003", true)
+    let da = discovery_new(a)
+    let db = discovery_new(b)
+    let dc = discovery_new(c)
+    assert discovered(da).is_empty()
+    assert discovered(db).is_empty()
+    let reply = discovery_rpc(mut da, a, ["discovery", a.store.clone(), discovery_status(db)])
+    assert reply.ok
+    assert discovery_merge(mut db, reply.body, a.peer)
+    assert discovered(da).contains(b.peer)
+    assert discovered(db).contains(a.peer)
+    assert discovery_merge(mut dc, discovery_status(da), a.peer)
+    let i = discovery_index(dc, b.peer)
+    assert dc.members[i].services.contains("blob")
+    assert dc.members[i].services.contains("setu")
+    assert !dc.members[i].services.contains("raft")
+    assert discovered(dc).len() == 2
+}
+
+test "membership suspicion is refuted by higher incarnation" {
+    let a = discovery_fixture("7001", false)
+    let b = discovery_fixture("7002", true)
+    let da = discovery_new(a)
+    let db = discovery_new(b)
+    assert discovery_merge(mut da, discovery_status(db), b.peer)
+    discovery_missed(mut da, 1)
+    assert da.members[1].state == "suspect"
+    let stale = discovery_status(da)
+    discovery_missed(mut da, 1)
+    assert da.members[1].state == "unreachable"
+    assert discovered(da).is_empty()
+    assert discovery_merge(mut db, discovery_status(da), a.peer)
+    assert db.members[0].incarnation == 2
+    assert discovery_merge(mut da, discovery_status(db), b.peer)
+    assert discovered(da).contains(b.peer)
+    assert discovery_merge(mut db, stale, a.peer)
+    assert db.members[0].incarnation == 2
+}
+
+test "membership retirement is atomic and stale gossip cannot revive a retired peer" {
+    let a = discovery_fixture("7001", false)
+    let b = discovery_fixture("7002", true)
+    let c = discovery_fixture("7003", true)
+    let da = discovery_new(a)
+    let db = discovery_new(b)
+    let dc = discovery_new(c)
+    assert discovery_merge(mut da, discovery_status(db), b.peer)
+    assert !discovery_rpc(mut da, a, ["retire", b.peer.clone()]).ok
+    discovery_missed(mut da, 1)
+    discovery_missed(mut da, 1)
+    assert !discovery_rpc(mut da, a, ["retire", b.peer.clone(), a.peer.clone()]).ok
+    assert da.members[1].state == "unreachable"
+    assert discovery_rpc(mut da, a, ["retire", b.peer.clone()]).ok
+    assert discovery_merge(mut dc, discovery_status(da), a.peer)
+    assert discovery_merge(mut dc, discovery_status(db), b.peer)
+    assert !discovered(dc).contains(b.peer)
+    assert !discovery_rpc(mut da, a, ["join", b.peer.clone()]).ok
+}
+
+test "membership rejects wrong store, wrong identity and invalid join" {
+    let a = discovery_fixture("7001", false)
+    let b = discovery_fixture("7002", true)
+    let da = discovery_new(a)
+    let db = discovery_new(b)
+    assert !discovery_rpc(mut da, a, ["discovery", "another", discovery_status(db)]).ok
+    assert !discovery_merge(mut da, discovery_status(db), a.peer)
+    assert !discovery_rpc(mut da, a, ["join", a.peer.clone()]).ok
+    assert !discovery_rpc(mut da, a, ["join", "invalid"]).ok
+    assert da.members.len() == 1
+    assert discovery_rpc(mut da, a, ["join", b.peer.clone()]).ok
+    assert da.members.len() == 2
+    assert da.cursor == 1
+    assert da.next_probe == 0
+    assert discovered(da).is_empty()
+}
+
+test "membership reannounces changed service metadata after a restart" {
+    let a = discovery_fixture("7001", false)
+    let b = discovery_fixture("7002", true)
+    let da = discovery_new(a)
+    assert discovery_merge(mut da, discovery_status(discovery_new(b)), b.peer)
+    b.name = "renamed"
+    b.blob = ""
+    let restarted = discovery_new(b)
+    assert discovery_merge(mut restarted, discovery_status(da), a.peer)
+    assert discovery_merge(mut da, discovery_status(restarted), b.peer)
+    assert da.members[1].name == "renamed"
+    assert !da.members[1].services.contains("blob")
+}

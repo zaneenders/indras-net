@@ -1,0 +1,116 @@
+namespace indra
+
+struct Receipt { command: str, reply: Reply }
+
+pub struct State {
+    data: Page,
+    catalog: Map<str, u64>,
+    jobs: Map<str, Job>,
+    queue_depths: Map<str, u64>,
+    receipts: Map<str, Receipt>,
+    leases: u64,
+    revision: u64,
+}
+
+pub fn new_state() -> State {
+    State {
+        data: Page.empty(),
+        catalog: Map.new(),
+        jobs: Map.new(),
+        queue_depths: Map.new(),
+        receipts: Map.new(),
+        leases: 0,
+        revision: 0,
+    }
+}
+
+pub fn is_write(args: Vec<str>) -> bool {
+    if args.len() < 2 { return false }
+    let op = args[1]
+    if args[0] == "catalog" { return op == "put" }
+    if args[0] == "jobs" {
+        return op == "enqueue" || op == "claim" || op == "renew" || op == "finish" || op == "expire"
+    }
+    args[0] == "store" &&
+        (op == "put" || op == "delete" || op == "batch")
+}
+
+fn parse_document(raw: str) -> Option<StoredValue> {
+    let .Ok(v) = try std.json.Value.parse(raw) else { return .None }
+    if !v.is_object() { return .None }
+    .Some(StoredValue { body: v.encode(), document: true })
+}
+
+fn read_state(s: State, args: Vec<str>) -> Reply {
+    if args.len() < 2 { return failure("Expected a store or jobs command") }
+    if args[0] == "jobs" { return read_jobs(s, args) }
+    if args[0] == "catalog" && args.len() == 3 && args[1] == "get" {
+        let .Some(copies) = s.catalog.get_cloned(args[2]) else { return failure("Unknown blob") }
+        return success("$copies")
+    }
+    if args[0] != "store" || args[1] != "get" ||
+        (args.len() != 3 && !(args.len() == 4 && args[3] == "--json")) {
+        return failure("Expected store get KEY [--json]")
+    }
+    let .Some(value) = s.data.read(args[2]) else { return failure("Key not found") }
+    if args.len() == 4 && !value.document { return success(std.json.encode(value.body)) }
+    success(value.body)
+}
+
+fn write_state(mut s: State, args: Vec<str>, id: str) -> Reply {
+    if args[0] == "jobs" { return write_job(mut s, args) }
+    if args[0] == "catalog" {
+        if args.len() != 4 { return failure("Expected catalog put DIGEST COPIES") }
+        let copies = std.num.parse_u64(args[3]) ?? 0
+        if copies == 0 { return failure("Expected a positive copy count") }
+        let desired = std.num.max(copies, s.catalog.get_cloned(args[2]) ?? 0)
+        s.catalog.insert(args[2].clone(), desired)
+        return success("$desired")
+    }
+    let receipt = "index=${s.revision} request_id=$id"
+    if args[1] == "batch" {
+        if args.len() != 3 { return failure("Expected store batch JSON") }
+        return write_batch(mut s, args[2], receipt)
+    }
+    if args[1] == "delete" {
+        if args.len() != 3 { return failure("Expected store delete KEY") }
+        let removed = s.data.delete(args[2])
+        return success("$receipt removed=$removed")
+    }
+    if args.len() != 4 && !(args.len() == 5 && args[4] == "--json") {
+        return failure("Expected store put KEY VALUE [--json]")
+    }
+    if args.len() == 5 {
+        let .Some(value) = parse_document(args[3]) else {
+            return failure("Specify a valid JSON object with --json")
+        }
+        s.data.write(args[2], move value)
+    } else {
+        s.data.write(args[2], StoredValue { body: args[3].clone(), document: false })
+    }
+    success(receipt)
+}
+
+// The same command stream must produce the same receipts on replay, including
+// failed preconditions. All time observations come from the committed command.
+pub fn apply(mut s: State, args: Vec<str>) -> Reply {
+    if !is_write(args) { return read_state(s, args) }
+    let n = args.len()
+    if n < 4 { return failure("Expected --request-id ID") }
+    let end = if n >= 5 && args[n - 1] == "--json" && args[n - 3] == "--request-id" { n - 1 } else { n }
+    if args[end - 2] != "--request-id" || args[end - 1].is_empty() {
+        return failure("Expected --request-id ID")
+    }
+    let id = args[end - 1]
+    let operation = args.slice(0, end - 2)
+    if end < n { operation.push("--json") }
+    let command = std.json.encode(operation)
+    if s.receipts.get_view(id) is .Some(saved) {
+        if saved.command != command { return failure("Request ID already used for a different command") }
+        return saved.reply.clone()
+    }
+    s.revision = s.revision + 1
+    let reply = write_state(mut s, operation, id)
+    s.receipts.insert(id.clone(), Receipt { command, reply: reply.clone() })
+    reply
+}

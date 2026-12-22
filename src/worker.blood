@@ -1,0 +1,78 @@
+namespace indra
+
+fn order_request(id: str, input: str) -> Vec<str> {
+    let key = "orders/$id"
+    let batch = StoreBatch {
+        conditions: [StoreRow { key: key.clone(), value: .None, document: false }],
+        writes: [StoreRow { key, value: .Some("accepted"), document: false }],
+        jobs: [Submission {
+            id: id.clone(), queue: "pack", name: "packing-slip", version: 2, input: input.clone(),
+            maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000,
+            notBefore: 0, timeout: 9000,
+        }],
+    }
+    ["store", "batch", std.json.encode(batch), "--request-id", "order-$id"]
+}
+
+pub fn pack(peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
+    if args.len() != 3 || args[1].is_empty() || args[2].is_empty() {
+        return failure("Expected pack JOB_ID INPUT")
+    }
+    routed(peer, order_request(args[1], args[2]))
+}
+
+fn worker_time() -> str needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1000000
+    "$ms"
+}
+
+fn process_order(peer: str, queue: str, name: str) -> Reply needs { std.sys.Clock, std.sys.Net } {
+    let next = routed(peer, ["jobs", "next", queue.clone(), "packing-slip", "2", worker_time()])
+    if !next.ok || next.body.is_empty() { return next }
+    let .Ok(job) = try std.json.decode<Job>(next.body) else { return failure("Invalid order") }
+    let id = job.submission.id
+    let attempt = job.attempts
+    let request = "worker-$name-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}"
+    if job.state == "running" {
+        return routed(peer, [
+            "jobs", "expire", id.clone(), "$attempt", worker_time(), "${job.revision}",
+            "--request-id", "$request-expire",
+        ])
+    }
+    let claimed = routed(peer, [
+        "jobs", "claim", id.clone(), "$attempt", worker_time(), name.clone(),
+        "--request-id", "$request-claim",
+    ])
+    if !claimed.ok { return claimed }
+    let .Ok(active) = try std.json.decode<Job>(claimed.body) else { return failure("Invalid lease") }
+    let token = active.attempts
+    for stage in 1u64..=2u64 {
+        let renewed = routed(peer, [
+            "jobs", "renew", id.clone(), "$token", worker_time(), "${active.revision}", "$stage",
+            "--request-id", "$request-renew-$stage",
+        ])
+        if !renewed.ok { return renewed }
+        let .Ok(updated) = try std.json.decode<Job>(renewed.body) else { return failure("Invalid renewal") }
+        active = move updated
+        std.sys.Clock.sleep(std.time.millis(4000))
+    }
+    let output = "$name packed ${job.submission.input} for order $id"
+    let finished = routed(peer, [
+        "jobs", "finish", id.clone(), "$token", worker_time(), "succeeded", output.clone(),
+        "--request-id", "$request-finish",
+    ])
+    if !finished.ok { return finished }
+    success(output)
+}
+
+pub fn worker(peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+    let queue = option(args, "--queue", "pack")
+    let name = option(args, "--name", peer)
+    if queue.is_empty() || name.is_empty() { return failure("Expected queue and worker names") }
+    loop {
+        let result = process_order(peer, queue, name)
+        if args.contains("--once") { return result }
+        if !result.body.is_empty() { std.sys.Stdio.eprintln(result.body) }
+        if !result.ok || result.body.is_empty() { std.sys.Clock.sleep(std.time.millis(1000)) }
+    }
+}

@@ -1,0 +1,470 @@
+namespace indra
+
+// Index 0 is the sentinel before the first entry. A joint entry installs both
+// majorities immediately, including on a follower that has yet to commit it.
+@derive(std.Json, Eq)
+pub struct RaftEntry {
+    term: u64,
+    payload: str,
+    voters: Vec<str>,
+    old: Vec<str>,
+    target: Vec<str>,
+}
+
+@derive(std.Json)
+struct RaftDisk {
+    id: str,
+    initial: Vec<str>,
+    term: u64,
+    vote: str,
+    log: Vec<RaftEntry>,
+    commit: u64,
+}
+
+pub struct Raft {
+    id: str,
+    initial: Vec<str>,
+    term: u64,
+    vote: str,
+    log: Vec<RaftEntry>,
+    commit: u64,
+
+    voters: Vec<str>,
+    old: Vec<str>,
+    learners: Vec<str>,
+    retired: Vec<str>,
+    config_index: u64,
+    dirty: bool,
+    leader: str,
+    candidate: bool,
+    contact: bool,
+    votes: Vec<str>,
+    matched: Map<str, u64>,
+    prefix: Map<str, u64>,
+    ticks: u64,
+    waiting: u64,
+    responsive: Vec<str>,
+}
+
+@derive(std.Json)
+struct RaftRequest {
+    id: str,
+    term: u64,
+    election: bool,
+    prev: u64,
+    prev_term: u64,
+    entries: Vec<RaftEntry>,
+    commit: u64,
+}
+
+@derive(std.Json)
+struct RaftReply {
+    id: str,
+    term: u64,
+    election: bool,
+    success: bool,
+    through: u64,
+}
+
+pub fn raft_new(id: str, voters: Vec<str>) -> Raft {
+    Raft {
+        id: id.clone(), initial: voters.clone(), term: 0, vote: "", log: [], commit: 0,
+        voters: voters.clone(), old: [], learners: [], retired: [], config_index: 0, leader: "", candidate: false,
+        contact: false, votes: [], matched: Map.new(), prefix: Map.new(),
+        ticks: 0, waiting: 0, responsive: [], dirty: true,
+    }
+}
+
+pub fn raft_save(r: Raft) -> str {
+    std.json.encode(RaftDisk {
+        id: r.id.clone(), initial: r.initial.clone(), term: r.term,
+        vote: r.vote.clone(), log: r.log.clone(), commit: r.commit,
+    })
+}
+
+fn raft_valid_voters(ids: Vec<str>) -> bool {
+    let seen = Set.new<str>()
+    for id in ids {
+        if id.is_empty() || !seen.insert(id.clone()) { return false }
+    }
+    !ids.is_empty()
+}
+
+fn raft_valid_entry(entry: RaftEntry, low: u64, high: u64) -> bool {
+    if entry.term == 0 || entry.term < low || entry.term > high { return false }
+    if entry.voters.is_empty() { return entry.old.is_empty() && entry.target.is_empty() }
+    entry.payload.is_empty() && raft_valid_voters(entry.voters)
+        && (entry.old.is_empty() || raft_valid_voters(entry.old))
+        && (entry.target.is_empty() || (entry.old.is_empty() && raft_valid_voters(entry.target)))
+}
+
+fn raft_bad() -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: "valid Raft state", found: .Other }
+}
+
+pub fn raft_load(data: str) -> Raft fails { std.json.Bad } {
+    let disk = std.json.decode<RaftDisk>(data)?
+    if disk.id.is_empty() || !raft_valid_voters(disk.initial) || disk.commit > disk.log.len() {
+        fail raft_bad()
+    }
+    let r = raft_new(disk.id, disk.initial)
+    r.term = disk.term
+    r.vote = move disk.vote
+    r.log = move disk.log
+    let low: u64 = 0
+    for entry in r.log {
+        if !raft_valid_entry(entry, low, r.term) { fail raft_bad() }
+        low = entry.term
+    }
+    raft_config(mut r)
+    raft_commit(mut r, disk.commit)
+    r.dirty = false
+    r
+}
+
+fn raft_commit(mut r: Raft, index: u64) {
+    if index == r.commit { return }
+    r.dirty = true
+    for i in r.commit..index {
+        let entry = r.log[i]
+        if entry.voters.is_empty() || !entry.old.is_empty() { continue }
+        let j = i
+        while j > 0 && r.log[j - 1].voters.is_empty() { j = j - 1 }
+        if j == 0 { continue }
+        for voter in r.log[j - 1].old {
+            if !entry.voters.contains(voter) && !r.retired.contains(voter) {
+                r.retired.push(voter.clone())
+            }
+        }
+    }
+    r.commit = index
+}
+
+fn raft_config(mut r: Raft) {
+    r.learners = []
+    r.waiting = 0
+    let n = r.log.len()
+    while n > 0 {
+        let entry = r.log[n - 1]
+        if !entry.voters.is_empty() {
+            r.config_index = n
+            r.voters = entry.voters.clone()
+            r.old = entry.old.clone()
+            for peer in entry.target {
+                if !r.voters.contains(peer) { r.learners.push(peer.clone()) }
+            }
+            return
+        }
+        n = n - 1
+    }
+    r.config_index = 0
+    r.voters = r.initial.clone()
+    r.old = []
+}
+
+fn raft_voter(r: Raft, peer: str) -> bool {
+    r.voters.contains(peer) || r.old.contains(peer)
+}
+
+pub fn raft_peers(r: Raft) -> Vec<str> {
+    let peers: Vec<str> = []
+    for peer in r.voters {
+        if peer != r.id { peers.push(peer.clone()) }
+    }
+    for peer in r.old {
+        if peer != r.id && !r.voters.contains(peer) { peers.push(peer.clone()) }
+    }
+    for peer in r.learners {
+        if peer != r.id { peers.push(peer.clone()) }
+    }
+    peers
+}
+
+fn raft_term_at(r: Raft, index: u64) -> u64 {
+    if index == 0 { 0 } else { r.log[index - 1].term }
+}
+
+// For elections index is the sentinel. For commits count durable replicas
+// of the requested prefix, including the leader only if it is a voter.
+fn raft_majority(r: Raft, ids: Vec<str>, index: u64) -> bool {
+    let count: u64 = 0
+    for id in ids {
+        if id == r.id || (index == 0 && r.votes.contains(id))
+            || (index > 0 && (r.matched.lookup(id) ?? 0) >= index) {
+            count = count + 1
+        }
+    }
+    count > ids.len() / 2
+}
+
+fn raft_quorum(r: Raft, index: u64) -> bool {
+    raft_majority(r, r.voters, index)
+        && (r.old.is_empty() || raft_majority(r, r.old, index))
+}
+
+fn raft_follow(mut r: Raft, term: u64) {
+    if term > r.term {
+        r.dirty = true
+        r.term = term
+        r.vote = ""
+    }
+    r.leader = ""
+    r.candidate = false
+    r.votes = []
+    r.matched = Map.new()
+    r.prefix = Map.new()
+    r.responsive = []
+    r.ticks = 0
+    r.waiting = 0
+}
+
+fn raft_advance(mut r: Raft) {
+    let index = r.log.len()
+    while index > r.commit && raft_term_at(r, index) == r.term {
+        if raft_quorum(r, index) {
+            raft_commit(mut r, index)
+            break
+        }
+        index = index - 1
+    }
+    if r.commit < r.config_index { return }
+    if !r.learners.is_empty() {
+        for peer in r.learners {
+            if (r.matched.lookup(peer) ?? 0) < r.config_index { return }
+        }
+        let target = r.log[r.config_index - 1].target.clone()
+        raft_push(mut r, RaftEntry {
+            term: r.term, payload: "", voters: move target, old: r.voters.clone(), target: [],
+        })
+        raft_config(mut r)
+        return
+    }
+    if !r.old.is_empty() {
+        raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [] })
+        r.config_index = r.log.len()
+        r.old = []
+        if raft_quorum(r, r.config_index) { raft_commit(mut r, r.config_index) }
+    }
+    if r.commit >= r.config_index && !r.voters.contains(r.id) {
+        raft_follow(mut r, r.term)
+    }
+}
+
+fn raft_try_lead(mut r: Raft) {
+    if !raft_quorum(r, 0) { return }
+    r.candidate = false
+    r.leader = r.id.clone()
+    for peer in raft_peers(r) {
+        r.prefix.insert(peer.clone(), r.log.len())
+    }
+    // Commit an entry in this term before relying on inherited log entries.
+    raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: [], old: [], target: [] })
+    raft_advance(mut r)
+}
+
+pub fn raft_elect(mut r: Raft) {
+    if !raft_voter(r, r.id) || r.leader == r.id || r.term == 18446744073709551615 { return }
+    raft_follow(mut r, r.term + 1)
+    r.candidate = true
+    r.vote = r.id.clone()
+    raft_try_lead(mut r)
+}
+
+pub fn raft_submit(mut r: Raft, payload: str) -> u64 {
+    if r.leader != r.id || !r.old.is_empty() || !r.learners.is_empty() || r.config_index > r.commit { return 0 }
+    raft_push(mut r, RaftEntry { term: r.term, payload: payload.clone(), voters: [], old: [], target: [] })
+    raft_advance(mut r)
+    r.log.len()
+}
+
+pub fn raft_change(mut r: Raft, voters: Vec<str>) -> u64 {
+    if r.leader != r.id || !r.old.is_empty() || !r.learners.is_empty() || r.config_index > r.commit
+        || !raft_valid_voters(voters) { return 0 }
+    let additions = false
+    for peer in voters {
+        if r.retired.contains(peer) { return 0 }
+        if !r.voters.contains(peer) { additions = true }
+    }
+    if !additions && voters.len() == r.voters.len() { return 0 }
+    let final_index = r.log.len() + 2
+    if additions {
+        final_index = final_index + 1
+        raft_push(mut r, RaftEntry {
+            term: r.term, payload: "", voters: r.voters.clone(), old: [], target: voters.clone(),
+        })
+    } else {
+        raft_push(mut r, RaftEntry {
+            term: r.term, payload: "", voters: voters.clone(), old: r.voters.clone(), target: [],
+        })
+    }
+    raft_config(mut r)
+    raft_advance(mut r)
+    final_index
+}
+
+pub fn raft_request(r: Raft, peer: str) -> str {
+    if peer == r.id || (!raft_voter(r, peer) && !r.learners.contains(peer)) { return "" }
+    let prev = r.log.len()
+    let entries: Vec<RaftEntry> = []
+    if r.candidate {
+        if r.votes.contains(peer) || !raft_voter(r, peer) { return "" }
+    } else if r.leader == r.id {
+        prev = r.prefix.lookup(peer) ?? 0
+        let bytes: u64 = 0
+        for i in prev..r.log.len() {
+            if entries.len() >= 64 || bytes >= 262144 { break }
+            entries.push(r.log[i].clone())
+            bytes = bytes + r.log[i].payload.len()
+        }
+    } else {
+        return ""
+    }
+    std.json.encode(RaftRequest {
+        id: r.id.clone(), term: r.term, election: r.candidate, prev,
+        prev_term: raft_term_at(r, prev), entries: move entries, commit: r.commit,
+    })
+}
+
+fn raft_grant_vote(mut r: Raft, req: RaftRequest) -> bool {
+    if !r.vote.is_empty() && r.vote != req.id { return false }
+    let last = raft_term_at(r, r.log.len())
+    if req.prev_term < last || (req.prev_term == last && req.prev < r.log.len()) {
+        return false
+    }
+    if r.vote != req.id {
+        r.dirty = true
+        r.vote = req.id.clone()
+    }
+    r.contact = true
+    true
+}
+
+fn raft_append(mut r: Raft, req: RaftRequest) -> (bool, u64) {
+    if !r.leader.is_empty() && r.leader != req.id { return (false, 0) }
+    if r.candidate { raft_follow(mut r, req.term) }
+    r.leader = req.id.clone()
+    r.contact = true
+    if req.prev > r.log.len() { return (false, r.log.len()) }
+    if raft_term_at(r, req.prev) != req.prev_term {
+        let index = req.prev
+        let term = raft_term_at(r, index)
+        while index > 0 && raft_term_at(r, index) == term { index = index - 1 }
+        return (false, index)
+    }
+
+    let through = req.prev
+    let changed = false
+    for entry in req.entries {
+        if through < r.log.len() && entry.term != r.log[through].term {
+            if through < r.commit { return (false, r.commit) }
+            r.log.truncate(through)
+            changed = true
+        }
+        if through == r.log.len() {
+            raft_push(mut r, entry.clone())
+            if !entry.voters.is_empty() { changed = true }
+        }
+        through = through + 1
+    }
+    if changed { raft_config(mut r) }
+    // The suffix past this RPC's last entry may still be divergent.
+    raft_commit(mut r, std.num.max(r.commit, std.num.min(through, req.commit)))
+    (true, through)
+}
+
+pub fn raft_receive(mut r: Raft, data: str) -> str fails { std.json.Bad } {
+    r.contact = false
+    let req = std.json.decode<RaftRequest>(data)?
+    if req.id.is_empty() || req.id == r.id || req.term == 0 || req.prev_term > req.term
+        || (req.prev == 0) != (req.prev_term == 0) || (req.election && !req.entries.is_empty()) {
+        fail raft_bad()
+    }
+    let low = req.prev_term
+    for entry in req.entries {
+        if !raft_valid_entry(entry, low, req.term) { fail raft_bad() }
+        low = entry.term
+    }
+    let retired = r.retired.contains(req.id)
+    if !retired && req.term > r.term { raft_follow(mut r, req.term) }
+    let result: (bool, u64) = if req.term < r.term || retired {
+        (false, 0)
+    } else if req.election {
+        (raft_grant_vote(mut r, req), 0)
+    } else {
+        raft_append(mut r, req)
+    }
+    std.json.encode(RaftReply {
+        id: r.id.clone(), term: r.term, election: req.election,
+        success: result.0, through: result.1,
+    })
+}
+
+pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
+    let reply = std.json.decode<RaftReply>(data)?
+    if reply.id != peer || peer == r.id { fail raft_bad() }
+    if reply.term > r.term {
+        raft_follow(mut r, reply.term)
+        return
+    }
+    if reply.term < r.term || (!raft_voter(r, peer) && !r.learners.contains(peer)) { return }
+    if reply.election {
+        if r.candidate && reply.success && !r.votes.contains(peer) {
+            r.votes.push(peer.clone())
+            raft_try_lead(mut r)
+        }
+    } else if r.leader == r.id {
+        if !r.responsive.contains(peer) { r.responsive.push(peer.clone()) }
+        let matched = r.matched.lookup(peer) ?? 0
+        if reply.success {
+            if reply.through > r.log.len() { fail raft_bad() }
+            if reply.through > matched {
+                r.matched.insert(peer.clone(), reply.through)
+                r.prefix.insert(peer.clone(), reply.through)
+                raft_advance(mut r)
+            }
+        } else {
+            let prev = r.prefix.lookup(peer) ?? 0
+            if prev > matched {
+                let retry = std.num.max(matched, std.num.min(prev - 1, reply.through))
+                r.prefix.insert(peer.clone(), retry)
+            }
+        }
+    }
+}
+
+fn raft_responsive(r: Raft, voters: Vec<str>) -> bool {
+    let count: u64 = 0
+    for id in voters {
+        if id == r.id || r.responsive.contains(id) { count = count + 1 }
+    }
+    count > voters.len() / 2
+}
+
+// Drive once per heartbeat interval, independently of client RPCs.
+pub fn raft_tick(mut r: Raft) {
+    if r.leader != r.id { return }
+    r.ticks = r.ticks + 1
+    if r.ticks == 10 {
+        if !raft_responsive(r, r.voters) || (!r.old.is_empty() && !raft_responsive(r, r.old)) {
+            raft_follow(mut r, r.term)
+            return
+        }
+        r.ticks = 0
+        r.responsive = []
+    }
+    if !r.learners.is_empty() {
+        r.waiting = r.waiting + 1
+        if r.waiting == 20 {
+            raft_push(mut r, RaftEntry {
+                term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [],
+            })
+            raft_config(mut r)
+            raft_advance(mut r)
+        }
+    }
+}
+
+fn raft_push(mut r: Raft, move entry: RaftEntry) {
+    r.dirty = true
+    r.log.push(move entry)
+}

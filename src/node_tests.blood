@@ -1,0 +1,68 @@
+namespace indra
+
+test "configuration is exclusive and rejects overlapping service roots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("node.json")?
+        let args: Vec<str> = ["init", "--store-id", "test", "--replica-directory", tmp.join("raft")?]
+        assert initialize(path, args)?.ok
+        assert !initialize(path, args)?.ok
+        let cfg = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+        assert !configure(path, mut cfg, ["configure", "--setu-directory", tmp.join("raft")?])?.ok
+        let saved = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+        assert saved.shared.is_empty()
+        assert configure(path, mut saved, ["configure", "--name", "new"])?.ok
+        assert std.json.decode<Config>(std.sys.Fs.read_text(path)?)?.name == "new"
+    }
+}
+
+test "recover a durable command and its receipt after a restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let config = demo_config(tmp.path(), "single", "")?
+        std.sys.Fs.make_dir_all(config.directory)?
+        let n = Node {
+            config: config.clone(), config_path: tmp.join("single.json")?, discovery: discovery_new(config), raft: raft_new(config.peer, [config.peer.clone()]),
+            state: new_state(), applied: 0, started: 0, election: 0, heartbeat: 0,
+        }
+        tick(mut n)?
+        let edit = config.clone()
+        assert configure(n.config_path, mut edit, ["configure", "--name", "renamed"])?.ok
+        assert handle(mut n, ["reload"])?.ok
+        assert n.discovery.members[0].name == "renamed"
+        let seed = "127.0.0.1:1"
+        assert handle(mut n, ["join", seed.clone()])?.ok
+        n.discovery = discovery_new(config)
+        restore_members(mut n)?
+        assert n.discovery.members[1].peer == seed
+        assert n.discovery.members[1].state == "new"
+        n.discovery.members[1].state = "unreachable"
+        assert handle(mut n, ["retire", seed.clone()])?.ok
+        n.discovery = discovery_new(config)
+        restore_members(mut n)?
+        assert n.discovery.members[1].state == "retired"
+        let write: Vec<str> = ["store", "put", "key", "original", "--request-id", "1"]
+        let receipt = handle(mut n, write)?
+        assert receipt.ok
+        assert handle(mut n, ["store", "put", "key", "updated", "--request-id", "2"])?.ok
+        let path = std.path.join(config.directory, "raft.json")
+        let bytes = std.sys.Fs.read_text(path)?
+        let disk = std.json.decode<Disk>(bytes)?
+        assert disk.checksum == file_digest(disk.raft)
+        n.raft = raft_load(disk.raft)?
+        n.state = new_state()
+        n.applied = 0
+        let _ = replay(mut n)?
+        raft_elect(mut n.raft)
+        persist(mut n)?
+        assert handle(mut n, write)?.body == receipt.body
+        let before = n.raft.log.len()
+        assert handle(mut n, ["store", "get", "key"])?.body == "updated"
+        assert before == n.raft.log.len()
+        assert !handle(mut n, ["raft", "other-store", "{}"])?.ok
+        durable(path, bytes.replace("original", "tampered"))?
+        assert serve(config, n.config_path)?.body == "replica checksum mismatch"
+    }
+}

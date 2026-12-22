@@ -1,0 +1,6 @@
+Package {
+    name: "indra"
+    src: "src"
+    version: "0.1.0"
+    entry: "indra.main"
+}

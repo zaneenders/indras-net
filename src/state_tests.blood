@@ -1,0 +1,101 @@
+namespace indra
+
+test "receipts replay original result and reject conflicting request IDs" {
+    let s = new_state()
+    let put: Vec<str> = ["store", "put", "x", "first", "--request-id", "a"]
+    let original = apply(mut s, put)
+    assert original.ok
+    assert apply(mut s, ["store", "put", "x", "next", "--request-id", "b"]).ok
+    assert apply(mut s, put).body == original.body
+    assert !apply(mut s, ["store", "delete", "x", "--request-id", "a"]).ok
+    assert apply(mut s, ["store", "get", "x"]).body == "next"
+    assert apply(mut s, ["store", "get", "x", "--json"]).body == "\"next\""
+    assert apply(mut s, ["store", "delete", "x", "--request-id", "c"]).body.contains("removed=true")
+    assert !apply(mut s, ["store", "get", "x"]).ok
+    assert apply(mut s, ["store", "delete", "x", "--request-id", "d"]).body.contains("removed=false")
+}
+
+test "documents reject invalid input and round trip structured values" {
+    let s = new_state()
+    for raw in ["null", "[]", "{}", "{"] {
+        let reply = apply(mut s, ["store", "put", "x", raw.clone(), "--json", "--request-id", raw.clone()])
+        assert reply.ok == (raw == "{}")
+    }
+    let value = r#"{"nested":[null,1,false,"values"]}"#
+    assert apply(mut s, ["store", "put", "x", value.clone(), "--json", "--request-id", "a"]).ok
+    assert apply(mut s, ["store", "get", "x"]).body == value
+    assert !apply(mut s, ["store", "put", "x", "bad"]).ok
+    assert !apply(mut s, []).ok
+}
+
+fn sample_job() -> str {
+    r#"{"id":"j","queue":"pack","name":"box","version":1,"input":"abc","maximumAttempts":3,"initialRetryDelay":100,"maximumRetryDelay":1000,"notBefore":0,"timeout":60000}"#
+}
+
+test "claim, fencing, progress, expiry, backoff, and retained attempts" {
+    let s = new_state()
+    assert apply(mut s, ["jobs", "enqueue", sample_job(), "--request-id", "1"]).ok
+    assert apply(mut s, ["jobs", "list", "--queue", "pack"]).body.contains("box")
+    assert !apply(mut s, ["jobs", "list", "--queue", "other"]).body.contains("box")
+    assert apply(mut s, ["jobs", "claim", "j", "0", "0", "worker", "--request-id", "2"]).ok
+    assert !apply(mut s, ["jobs", "claim", "j", "0", "1", "other", "--request-id", "3"]).ok
+    assert apply(mut s, ["jobs", "renew", "j", "1", "1000", "1", "1", "--request-id", "4"]).ok
+    assert !apply(mut s, ["jobs", "expire", "j", "1", "16000", "1", "--request-id", "5"]).ok
+    assert apply(mut s, ["jobs", "expire", "j", "1", "16000", "2", "--request-id", "6"]).ok
+    assert !apply(mut s, ["jobs", "claim", "j", "1", "16099", "other", "--request-id", "7"]).ok
+    assert apply(mut s, ["jobs", "claim", "j", "1", "16100", "other", "--request-id", "8"]).ok
+    assert !apply(mut s, ["jobs", "finish", "j", "1", "16101", "succeeded", "late", "--request-id", "9"]).ok
+    assert apply(mut s, ["jobs", "finish", "j", "2", "16101", "succeeded", "done", "--request-id", "10"]).ok
+    let reply = apply(mut s, ["jobs", "show", "j"])
+    let record = std.json.decode<Job>(reply.body)?
+    assert record.state == "succeeded"
+    assert record.history.len() == 2
+    assert record.history[0].outcome == "leaseExpired"
+    assert record.history[1].result == "done"
+    assert s.leases == 0
+}
+
+test "atomic jobs and conditional writes" {
+    let s = new_state()
+    let row = StoreRow { key: "x", value: .Some("v"), document: false }
+    let job = std.json.decode<Submission>(sample_job())?
+    let batch = StoreBatch { conditions: [], writes: [row.clone()], jobs: [job.clone(), job.clone()] }
+    assert !apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "1"]).ok
+    assert !apply(mut s, ["store", "get", "x"]).ok
+    assert !apply(mut s, ["jobs", "show", "j"]).ok
+    batch.jobs = [job.clone()]
+    batch.conditions = [row.clone()]
+    assert !apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "2"]).ok
+    batch.conditions = []
+    assert apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "3"]).ok
+    assert apply(mut s, ["store", "get", "x"]).body == "v"
+    assert apply(mut s, ["jobs", "show", "j"]).ok
+}
+
+test "catalog target counts are monotonic and separate from user data" {
+    let s = new_state()
+    assert apply(mut s, ["catalog", "put", "abc", "3", "--request-id", "c1"]).ok
+    assert apply(mut s, ["catalog", "put", "abc", "1", "--request-id", "c2"]).ok
+    assert apply(mut s, ["catalog", "get", "abc"]).body == "3"
+    assert !apply(mut s, ["store", "get", "abc"]).ok
+}
+
+test "order submission, candidate selection and abandoned worker recovery" {
+    let s = new_state()
+    let order = order_request("x", "two field guides")
+    let initial = apply(mut s, order)
+    assert initial.ok
+    assert apply(mut s, order).body == initial.body
+    assert apply(mut s, ["store", "get", "orders/x"]).body == "accepted"
+    assert apply(mut s, ["jobs", "next", "pack", "packing-slip", "1", "0"]).body.is_empty()
+    let next = apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "0"])
+    assert std.json.decode<Job>(next.body)?.submission.id == "x"
+    assert apply(mut s, ["jobs", "claim", "x", "0", "0", "worker", "--request-id", "claim"]).ok
+    assert apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "8999"]).body.is_empty()
+    let expired = apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "9000"])
+    assert std.json.decode<Job>(expired.body)?.state == "running"
+    assert apply(mut s, ["jobs", "expire", "x", "1", "9000", "1", "--request-id", "expire"]).ok
+    assert apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "9999"]).body.is_empty()
+    let retry = apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "10000"])
+    assert std.json.decode<Job>(retry.body)?.attempts == 1
+}
