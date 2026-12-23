@@ -56,9 +56,7 @@ priv fn open_local(options: EmbeddedConfig) -> Mutex<LocalNode>
         } else {
             let c = local_config(options, file_digest(std.sys.Random.bytes(32)?))
             if !valid_config(c, path) { fail EmbeddedError.InvalidConfig }
-            create_replica(c)?
-            durable(path, std.json.encode(c))?
-            c
+            initialize_replica(path, move c, true)?
         }
         let owned = open_owned_storage(config)?
         errdefer close_owned_storage(move owned)

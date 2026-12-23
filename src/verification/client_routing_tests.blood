@@ -1,5 +1,10 @@
 namespace indra
 
+priv layer RoutingEnv = {
+    MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+    std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic,
+}
+
 // Dispatch each completed request synchronously so redirects use the real
 // client and daemon paths without relying on task scheduling.
 priv fn serve_routing_read(listener: std.os.Fd, node: Node) -> bool
@@ -107,8 +112,7 @@ priv fn read_without_founder(configured: bool) -> (Reply, Reply)
 @tag("regression")
 @tag("review")
 test "routing: a joining replica reaches a live seed when the founder is offline" {
-    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+    provide { RoutingEnv } {
         let (direct, read) = read_without_founder(true)?
         assert direct.ok && direct.body == "saved"
         assert read.body == direct.body
@@ -119,8 +123,7 @@ test "routing: a joining replica reaches a live seed when the founder is offline
 @tag("regression")
 @tag("review")
 test "routing: a joining replica reaches a discovered voter when the founder is offline" {
-    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+    provide { RoutingEnv } {
         let (direct, read) = read_without_founder(false)?
         assert direct.ok && direct.body == "saved"
         assert read.body == direct.body
@@ -131,8 +134,7 @@ test "routing: a joining replica reaches a discovered voter when the founder is 
 @tag("regression")
 @tag("review")
 test "routing: a joining replica cannot mask a reachable leader after seed reload" {
-    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+    provide { RoutingEnv } {
         let (direct, read) = read_after_seed_reload(.Leader)?
         assert direct.ok && direct.body == "saved"
         assert read.body == "saved"
@@ -143,11 +145,71 @@ test "routing: a joining replica cannot mask a reachable leader after seed reloa
 @tag("regression")
 @tag("review")
 test "routing: a configured joining seed cannot mask a discovered leader after reload" {
-    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+    provide { RoutingEnv } {
         let (direct, read) = read_after_seed_reload(.Joining)?
         assert direct.ok && direct.body == "saved"
         assert read.body == "saved"
         assert read.ok
+    }
+}
+
+// Vary the order of the seeds, each joiner's path to the leader, where
+// the client starts, and whether the second joiner points back.
+priv fn joining_routes(order: u64, reachable: u64, start: u64, points_back: bool) -> bool
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let a = fixture_node(discovery_fixture("7001", false))
+    create_replica(a.config)?
+    raft_elect(mut a.raft)
+    if !handle(mut a, ["store", "put", "key", "saved", "--request-id", "write"])?.ok { return false }
+    let left = discovery_fixture("7002", false)
+    let right = discovery_fixture("7003", false)
+    left.seeds = [right.peer.clone(), a.config.peer.clone()]
+    right.seeds = [left.peer.clone(), a.config.peer.clone()]
+    if order & 1 != 0 { left.seeds.swap(0, 1) }
+    if order & 2 != 0 { right.seeds.swap(0, 1) }
+    let b = fixture_node(left)
+    let c = fixture_node(right)
+    if !share_gossip(mut b.discovery, mut a.discovery, 0) || !share_gossip(mut c.discovery, mut a.discovery, 0) ||
+        !share_gossip(mut b.discovery, mut c.discovery, 0) || !share_gossip(mut c.discovery, mut b.discovery, 0) {
+        return false
+    }
+    if reachable & 1 == 0 {
+        let i = discovery_index(b.discovery, a.config.peer)
+        b.discovery.members[i].state = "unreachable"
+    }
+    if reachable & 2 == 0 {
+        let i = discovery_index(c.discovery, a.config.peer)
+        c.discovery.members[i].state = "unreachable"
+    }
+    if !points_back {
+        if start == 0 {
+            let i = discovery_index(c.discovery, b.config.peer)
+            c.discovery.members[i].state = "unreachable"
+        } else {
+            let i = discovery_index(b.discovery, c.config.peer)
+            b.discovery.members[i].state = "unreachable"
+        }
+    }
+    let via = if start == 0 { left.peer.clone() } else { right.peer.clone() }
+    let (direct, read) = compare_routed_read(a, b, c, via)?
+    if !direct.ok || direct.body != "saved" { return false }
+    if reachable == 0 {
+        return !read.ok && read.body.starts_with("no active Raft peer") && read.body.contains("cycle") == points_back
+    }
+    read.ok && read.body == direct.body
+}
+
+test "routing: joining seeds skip cycles and dead ends to reach a live leader" {
+    provide { RoutingEnv } { assert joining_routes(0, 3, 0, true)? }
+    provide { RoutingEnv } { assert joining_routes(0, 1, 0, true)? }
+    provide { RoutingEnv } { assert joining_routes(0, 0, 0, true)? }
+    provide { RoutingEnv } { assert joining_routes(0, 1, 0, false)? }
+}
+
+test "verification: joining routes tolerate seed order and partial discovery" (seed: u64) {
+    let trials = 8u64
+    verify.property(name: "joining routes", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 16u64) { mut t =>
+        provide { RoutingEnv } { joining_routes(t.pick(4), t.pick(4), t.pick(2), t.pick(2) == 1) ?? false }
     }
 }

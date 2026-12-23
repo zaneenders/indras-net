@@ -32,10 +32,11 @@ priv struct ObjectOperation {
     version: str,
 }
 
-priv fn object_operation(root: str, key: str, id: RequestID, sha256: str, copies: u64) -> ObjectOperation {
+priv fn object_operation(root: str, key: str, id: RequestID, sha256: str, copies: u64) -> ObjectOperation fails { ObjectError } {
     let token: Vec<str> = match id {
         .Id(value) => ["id", value.clone()],
         .Session { name, sequence } => ["session", name.clone(), "$sequence"],
+        .Consume(_) => fail .InvalidRecord,
     }
     let identity: Vec<str> = [root.clone(), key.clone(), std.json.encode(token), sha256.clone(), "$copies"]
     let version = file_digest(std.json.encode(identity))

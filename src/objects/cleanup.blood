@@ -9,7 +9,7 @@ priv fn retire_object(root: str, item: ObjectPlacement, mut batch: StoreBatch) {
 }
 
 priv fn release_object(root: str, item: ObjectPlacement)
-    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    needs { Store, Blobs } fails { ObjectError } {
     let path = "${root}work/r/${item.ref.version}"
     let blocked: Option<OwnedBlobError> = .None
     for r in item.locations {
@@ -19,15 +19,15 @@ priv fn release_object(root: str, item: ObjectPlacement)
     let batch = StoreBatch.new()
     batch.require(path, .Some(StoredValue.text(std.json.encode(item))))
     batch.delete(path)
-    try { object_commit(batch, object_id()?)? } catch {
+    try { object_commit(batch, .Consume(path.clone()))? } catch {
         ObjectError.Conflict => { return },
         _ => ?,
     }
 }
 
 priv fn object_delete(root: str, key: str, id: RequestID)
-    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
-    let op = object_operation(root, key, id, "", 0)
+    needs { Store, Blobs } fails { ObjectError } {
+    let op = object_operation(root, key, id, "", 0)?
     let rows = object_snapshot(op)?
     let done = StoredValue.text("done/${op.version}")
     if rows.receipt == .Some(done.clone()) { return }
@@ -44,14 +44,14 @@ priv fn object_delete(root: str, key: str, id: RequestID)
 }
 
 priv fn expire_object(root: str, row: StateEntry, before: u64)
-    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    needs { Store, Blobs } fails { ObjectError } {
     let intent = decode_intent(row.value)?
     if intent.started_ms >= before { return }
     let batch = StoreBatch.new()
     batch.require(row.key, .Some(row.value.clone()))
     batch.delete(row.key)
     retire_object(root, intent.placement, mut batch)
-    try { object_commit(batch, object_id()?)? } catch {
+    try { object_commit(batch, .Consume(row.key.clone()))? } catch {
         ObjectError.Conflict => { return },
         _ => ?,
     }
@@ -67,7 +67,7 @@ priv fn valid_work_key(base: str, path: str) -> bool {
 
 // Resume by key because every successful cleanup changes the Store generation.
 priv fn object_sweep(root: str, after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep
-    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    needs { Store, Blobs } fails { ObjectError } {
     let base = "${root}work/"
     let lower = base.clone()
     if after is .Some(cursor) {

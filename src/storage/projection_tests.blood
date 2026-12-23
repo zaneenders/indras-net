@@ -176,7 +176,7 @@ test "kv: a lost projection rebuilds the checkpoint, archived jobs, and a concur
             let n = fixture_node(c)
             assert recover(mut n)?.ok && n.applied == CHECKPOINT_INTERVAL + 1
             assert ReplicaStore.query(n, ["store", "get", "a"]).body == "$body!"
-            // A missing index entry must never become a new Raft checkpoint.
+            // Recovery rebuilds the missing index before another checkpoint.
             let snap = Snapshot {
                 base: Base {
                     promotions: Map.new(),
@@ -185,7 +185,9 @@ test "kv: a lost projection rebuilds the checkpoint, archived jobs, and a concur
                 }, state: n.state.clone(),
             }
             ReplicaStore.pin(n.applied)?
-            assert (try prepare(c, move snap)).is_err()
+            let _ = prepare(c, move snap)?
+            let rebuilt = decode_checkpoint(std.sys.Fs.read(staged(c))?)?
+            assert rebuilt.state.data.read("z0").is_some()
             ReplicaStore.pin(n.applied)?
             ReplicaStore.unpin()
         }
@@ -545,6 +547,82 @@ test "kv: maximum keys page across a NUL boundary and oversized batches leave no
             let args: Vec<str> = ["store", "scan", "", "c", "1", std.json.encode(cursor)]
             let next = std.json.decode<StatePage>(ReplicaStore.query(n, args).body)?
             assert next.entries.len() == 1 && next.entries[0].key == "b" && next.nextCursor.is_none()
+        }
+    }
+}
+
+test "kv: a missing payload is rebuilt before evaluating an absent-key condition" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "fault", "")?
+        let path = "${c.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, ["store", "put", "key", "saved", "--request-id", "write"])?.ok
+        }
+        {
+            let db = replica_database(path, false)?
+            defer kv.KvDb.close_quiet(move db)
+            db.delete("Dkey")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            assert ReplicaStore.query(n, ["store", "get", "key"]).body == "saved"
+            raft_elect(mut n.raft)
+            let edit = StoreBatch.new()
+            edit.require("key", .None)
+            edit.put("key", StoredValue.text("replaced"))
+            assert disk_submit(mut n, batch_command(edit, .Id("edit")))?.body == "Condition failed"
+        }
+        provide { MemoryReplica } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            assert ReplicaStore.query(n, ["store", "get", "key"]).body == "saved"
+        }
+    }
+}
+
+test "kv: missing session fences are recovered after checkpoint and receipt eviction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "lost-session", "")?
+        let path = "${c.directory}/state.kv"
+        let first: Vec<str> = ["store", "put", "key", "first", "--session", "writer", "--sequence", "1"]
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, first)?.ok
+            assert disk_submit(mut n, ["store", "put", "key", "second", "--session", "writer", "--sequence", "2"])?.ok
+            for i in 0..RECEIPT_LIMIT {
+                let args: Vec<str> = ["store", "put", "other", "pad", "--session", "pad", "--sequence", "${i + 1}"]
+                assert raft_submit(mut n.raft, std.json.encode(args)) > 0
+            }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            checkpoint(mut n)?
+        }
+        {
+            let db = replica_database(path, false)?
+            defer kv.KvDb.close_quiet(move db)
+            db.delete("Swriter")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, first)?.body == "Sequence already processed"
+            assert ReplicaStore.query(n, ["store", "get", "key"]).body == "second"
+        }
+        provide { MemoryReplica } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            assert ReplicaStore.query(n, ["store", "get", "key"]).body == "second"
         }
     }
 }

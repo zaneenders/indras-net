@@ -1,0 +1,195 @@
+namespace indra
+
+// Cut immediately before publication, after the replica identity is durable.
+priv layer InterruptConfig(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn link_os(source: std.path.OsPath, target: std.path.OsPath) fails { std.sys.IoError } {
+        if target.eq_bytes(path) { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+        std.sys.Fs.link_os(source, target)?
+    }
+    ..
+}
+
+@tag("regression")
+test "initialization: embedded resumes the original identity after an interrupted first open" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let config = EmbeddedConfig {
+            store: "test", name: "one", peer: "127.0.0.1:7001", directory: dir.join("one")?,
+        }
+        let path = dir.join("one/node.json")?
+        provide { InterruptConfig(path) } {
+            assert (try probe_embedded(config)) is .Err(.Io { kind: .Denied, .. })
+        }
+        assert !std.sys.Fs.exists(path)?
+        let head = std.json.decode<Disk>(std.sys.Fs.read_text(dir.join("one/replica/raft.json")?)?)?
+        let prior = std.json.decode<Head>(head.head)?
+        let changed = EmbeddedConfig { name: "two", ..config.clone() }
+        assert (try probe_embedded(changed)).is_err()
+        assert !std.sys.Fs.exists(path)?
+        provide { Embedded(config) } {
+            assert Cluster.status()?.replica_id == prior.peer
+            let _ = Store.put("key", StoredValue.text("value"), .Id("write"))?
+        }
+        provide { Embedded(config) } {
+            assert Cluster.status()?.replica_id == prior.peer
+            assert Store.value("key")? == .Some(StoredValue.text("value"))
+        }
+    }
+}
+
+@tag("regression")
+test "initialization: CLI rejects a foreign head even with a matching pending request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let path = dir.join("node.json")?
+        let head = dir.join("replica/raft.json")?
+        let args: Vec<str> = ["init", "--store-id", "local", "--replica-directory", dir.join("replica")?]
+        provide { InterruptConfig(path) } {
+            let attempt: Option<Reply> = try initialize(path, args)
+            assert attempt.is_none()
+        }
+        let prior = std.sys.Fs.read_text(head)?
+        assert !std.sys.Fs.exists(path)?
+        let alternate = dir.join("copy.json")?
+        let wrong_path: Option<Reply> = try initialize(alternate, args)
+        assert wrong_path.is_none() && !std.sys.Fs.exists(alternate)?
+        let foreign = discovery_fixture("7001", false)
+        let other = encode_head(foreign, replica_raft(foreign), new_journal())
+        durable(head, other)?
+        let rejected: Option<Reply> = try initialize(path, args)
+        assert rejected.is_none()
+        assert !std.sys.Fs.exists(path)? && std.sys.Fs.read_text(head)? == other
+        durable(head, prior)?
+        assert initialize(path, args)?.ok
+        assert std.sys.Fs.read_text(head)? == prior
+        assert !initialize(path, args)?.ok
+    }
+}
+
+test "initialization: an alias of a replica file cannot occupy the configuration path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let replica = dir.join("replica")?
+        std.sys.Fs.make_dir_all(replica)?
+        std.sys.Fs.symlink(replica, dir.join("alias")?)?
+        let args: Vec<str> = ["init", "--store-id", "local", "--replica-directory", replica]
+        for name in ["init.pending", "raft.json"] {
+            let attempt: Option<Reply> = try initialize(dir.join("alias/$name")?, args)
+            assert attempt.is_none()
+            assert !std.sys.Fs.exists(dir.join("replica/raft.json")?)?
+            assert !std.sys.Fs.exists(dir.join("replica/init.pending")?)?
+        }
+        assert initialize(dir.join("node.json")?, args)?.ok
+    }
+}
+
+test "initialization: a joining CLI keeps its assigned replica and checks the bootstrap identity on retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let bind = std.sys.SocketAddr.localhost(0)
+        let listener = std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let peer = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let id = Identity { store: "local", cluster: file_digest("original"), genesis: peer.clone() }
+        let path = dir.join("node.json")?
+        let head = dir.join("replica/raft.json")?
+        let args: Vec<str> = ["init", "--store-id", "local", "--replica-directory", dir.join("replica")?,
+            "--port", "2", "--replica-startup", "join", "--bootstrap-node", peer]
+        provide { BootstrapPeer(listener, id), InterruptConfig(path) } {
+            let attempt: Option<Reply> = try initialize(path, args)
+            assert attempt.is_none()
+        }
+        let original = std.sys.Fs.read_text(head)?
+        let other = Identity { cluster: file_digest("other"), ..id.clone() }
+        provide { BootstrapPeer(listener, other) } {
+            let rejected: Option<Reply> = try initialize(path, args)
+            assert rejected.is_none() && !std.sys.Fs.exists(path)?
+        }
+        provide { BootstrapPeer(listener, id) } {
+            let result = initialize(path, args)?
+            assert result.ok
+            let config = std.json.decode<Config>(result.body)?
+            assert config.cluster == id.cluster && config.replica != id.cluster
+            assert encode_head(config, replica_raft(config), new_journal()) == original
+        }
+    }
+}
+
+priv layer CliInitCuts(path: str, args: Vec<str>, head: str): std.sim.CutSweepTarget
+    needs { ReplicaStore, std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock, std.sim.Disk } {
+    let published: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+
+    fn setup() { published.set(false) }
+
+    fn run() fails { std.sys.IoError } {
+        let reply = try { initialize(path, args)? } catch {
+            std.os.Errno { .. } => fail std.sys.IoError { kind: .Invalid, path: path.clone() },
+            _ => ?,
+        }
+        if !reply.ok { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+        published.set(true)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let prior: Option<str> = if std.sys.Fs.exists(head)? { .Some(std.sys.Fs.read_text(head) ?? "") } else { .None }
+        if !std.sys.Fs.exists(path)? {
+            if published.get() { return false }
+            if !(initialize(path, args) ?? failure("retry failed")).ok { return false }
+        }
+        std.sim.Disk.crash(0)
+        let raw = std.sys.Fs.read_text(path) ?? ""
+        let .Ok(saved) = try std.json.decode<Config>(raw) else { return false }
+        if prior is .Some(data) && data != encode_head(saved, replica_raft(saved), new_journal()) { return false }
+        let n = fixture_node(saved)
+        let restored = recover(mut n) ?? failure("invalid journal")
+        restored.ok && n.raft.id == replica_id(saved) && n.raft.commit == 0
+    }
+}
+
+test "initialization: CLI can resume after power loss at every publication step" {
+    let args: Vec<str> = ["init", "--store-id", "local", "--replica-directory", "/local/state/replica"]
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom,
+        CliInitCuts("/config/one/node.json", args, "/local/state/replica/raft.json") } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.passed()
+    }
+}
+
+priv layer EmbeddedInitCuts(config: EmbeddedConfig): std.sim.CutSweepTarget
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sim.Disk } {
+    fn setup() {}
+
+    fn run() fails { std.sys.IoError } {
+        try { probe_embedded(config)? } catch {
+            EmbeddedError.Io { kind, path } => fail std.sys.IoError { kind, path },
+            _ => fail std.sys.IoError { kind: .Invalid, path: config.directory.clone() },
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let path = std.path.join(config.directory, "node.json")
+        let prior: Option<str> = if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read_text(path) ?? "") } else { .None }
+        if (try probe_embedded(config)).is_err() { return false }
+        let saved = std.sys.Fs.read_text(path) ?? ""
+        if saved.is_empty() || (prior is .Some(raw) && saved != raw) { return false }
+        std.sim.Disk.crash(0)
+        (try probe_embedded(config)).is_ok() && (std.sys.Fs.read_text(path) ?? "") == saved
+    }
+}
+
+test "initialization: embedded survives power loss throughout its first open" {
+    let config = EmbeddedConfig { store: "local", name: "one", peer: "127.0.0.1:7001", directory: "/node" }
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimRandom, std.sys.Clock.Fixed,
+        EmbeddedInitCuts(config) } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.passed()
+    }
+}

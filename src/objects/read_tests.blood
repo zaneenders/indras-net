@@ -1,0 +1,108 @@
+namespace indra
+
+// Publish at a chosen chunk boundary after get has selected its placement.
+// Empty objects use an info call instead of reading a chunk.
+priv layer ChangeDuringRead(source: Option<str>, changes: u64, offset: u64): Blobs
+    needs { Store, Blobs, std.sys.Fs, std.sys.Clock } {
+    let reads: Mutex<u64> = Mutex.new(0u64)
+
+    fn storage_peers() -> Vec<str> fails { StateError } { Blobs.storage_peers()? }
+    fn catalog_request(args: Vec<str>) -> Reply { Blobs.catalog_request(args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        if (args[2] == "read" && args[4] == "$offset") || (args[2] == "info" && offset == 0) {
+            let i = reads.with { mut n => n += 1; n }
+            if i <= changes {
+                let changed = try {
+                    let root = object_root("media")?
+                    if source is .Some(path) {
+                        let _ = object_put(root, "photo", path, 1, .Id("replace-$i"))?
+                    } else { object_delete(root, object_key("photo")?, .Id("delete"))? }
+                }
+                assert changed.is_ok()
+            }
+        }
+        Blobs.blob_request(host, args)
+    }
+}
+
+test "objects: replacement during the second chunk restarts with a clean download" {
+    provide { std.sys.Host, Memory(), ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("photo")?
+        let output = dir.join("out")?
+        std.sys.write_text(source, std.text.repeat("a", FILE_CHUNK + 1))?
+        let first = Objects.put("photo", source, 1, .Id("first"))?
+        std.sys.write_text(source, "new")?
+        let saved = provide { ChangeDuringRead(.Some(source.clone()), 1, FILE_CHUNK), ObjectStore("media") } {
+            Objects.get("photo", output, FILE_CHUNK + 1)?
+        }
+        assert saved != first && Objects.head("photo")? == .Some(saved)
+        assert std.sys.Fs.read_text(output)? == "new"
+    }
+}
+
+test "objects: refresh checks the byte limit and recognizes deletion" {
+    provide { std.sys.Host, Memory(), ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("photo")?
+        let output = dir.join("out")?
+        std.sys.write_text(source, "")?
+        let _ = Objects.put("photo", source, 1, .Id("first"))?
+        std.sys.write_text(source, "new")?
+        provide { ChangeDuringRead(.Some(source.clone()), 1, 0), ObjectStore("media") } {
+            assert (try Objects.get("photo", output, 0)) is .Err(.TooLarge)
+        }
+        provide { ChangeDuringRead(.None, 1, 0), ObjectStore("media") } {
+            assert (try Objects.get("photo", output, 3)) is .Err(.NotFound)
+        }
+        assert !std.sys.Fs.exists(output)?
+    }
+}
+
+test "objects: an unchanged publication preserves released and local file errors" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimRandom, std.sys.Clock.Fixed,
+        Memory(), ObjectStore("media") } {
+        std.sys.write_text("/src", "one")?
+        let first = Objects.put("photo", "/src", 1, .Id("first"))?
+        let .Some(item) = object_current(object_root("media")?, object_key("photo")?)? else { assert false; return }
+        Blobs.owned_release(item.locations[0])?
+        assert (try Objects.get("photo", "/out", 3)) is .Err(.Blob(.Released))
+        assert !std.sys.Fs.exists("/out")? && Objects.head("photo")? == .Some(first)
+        assert (try Objects.get("photo", "/src", 3)) is .Err(.Blob(.Local { kind: .Exists, .. }))
+        assert std.sys.Fs.read_text("/src")? == "one"
+    }
+}
+
+priv fn read_overwrites(changes: u64, old: u64, size: u64, budget: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError, ObjectError, std.sys.IoError, std.Malformed } {
+    provide { Memory(), ObjectStore("media") } {
+        std.sys.write_text("/src", std.text.repeat("a", old))?
+        let first = Objects.put("photo", "/src", 1, .Id("first"))?
+        let body = std.text.repeat("b", size)
+        std.sys.write_text("/src", body)?
+        let result = provide { ChangeDuringRead(.Some("/src"), changes, 0), ObjectStore("media") } {
+            try Objects.get("photo", "/out", budget)
+        }
+        if old > budget || (changes > 0 && size > budget) {
+            return result is .Err(.TooLarge) && !std.sys.Fs.exists("/out")?
+        }
+        if changes >= OBJECT_READ_ATTEMPTS {
+            return result is .Err(.Superseded) && !std.sys.Fs.exists("/out")?
+        }
+        let .Ok(saved) = result else { return false }
+        let expected = if changes == 0 { std.text.repeat("a", old) } else { body }
+        (saved == first) == (changes == 0) && Objects.head("photo")? == .Some(saved) &&
+            std.sys.Fs.read_text("/out")? == expected
+    }
+}
+
+test "verification: object reads bound repeated overwrites and respect every publication size" (seed: u64) {
+    let trials = 8u64
+    verify.property(name: "object reads", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimRandom, std.sys.Clock.Fixed } {
+            read_overwrites(t.pick(5), t.pick(8), t.pick(8), t.pick(10)) ?? false
+        }
+    }
+}

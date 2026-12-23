@@ -8,6 +8,7 @@ priv struct ProjectionHead {
     revision: u64, generation: u64, pending: Option<PendingMembership>,
     front: u64, receipts: u64, receipt_bytes: u64, archived: u64,
     leases: u64, active: u64, rows: u64, terminal: u64,
+    sessions: u64, limits: u64, catalog: u64,
 }
 
 @derive(std.Json)
@@ -53,6 +54,7 @@ priv fn projection_head(n: Node, prefix: str, rows: u64, terminal: u64, archived
         revision: s.revision, generation: s.data_generation, pending: s.pending_change.clone(),
         front: s.receipt_front, receipts: s.receipts.len(), receipt_bytes: s.receipt_bytes, archived,
         leases: s.leases, active: active_count(s), rows, terminal,
+        sessions: s.sessions.len(), limits: s.queue_limits.len(), catalog: s.catalog.len(),
     }
 }
 

@@ -18,6 +18,7 @@ pub enum ObjectError {
 }
 
 pub const OBJECT_MAX_COPIES: u64 = 16
+priv const OBJECT_READ_ATTEMPTS: u64 = 3
 
 pub struct ObjectSweep {
     pub next: Option<str>,
@@ -48,20 +49,31 @@ pub layer ObjectStore(namespace_id: str): Objects
         .None
     }
     fn get(key: str, output: str, max_bytes: u64) -> ObjectRef fails { ObjectError } {
-        let .Some(item) = object_current(root, object_key(key)?)? else { fail .NotFound }
-        if item.ref.byte_count > max_bytes { fail .TooLarge }
-        let last = OwnedBlobError.Missing
-        for location in item.locations {
-            let result = try Blobs.owned_get(location, output, { _ => true })
-            match result {
-                .Ok(_) => { return item.ref.clone() },
-                .Err(error) => {
-                    if error is .Local { .. } { fail .Blob(error.clone()) }
-                    last = error.clone()
-                },
+        let name = object_key(key)?
+        let .Some(item) = object_current(root, name)? else { fail .NotFound }
+        for _ in 0..OBJECT_READ_ATTEMPTS {
+            if item.ref.byte_count > max_bytes { fail .TooLarge }
+            let last = OwnedBlobError.Missing
+            let released = false
+            for location in item.locations {
+                let result = try Blobs.owned_get(location, output, { _ => true })
+                match move result {
+                    .Ok(_) => { return item.ref.clone() },
+                    .Err(error) => {
+                        if error is .Local { .. } { fail .Blob(move error) }
+                        if error is .Released { released = true }
+                        last = move error
+                    },
+                }
             }
+            // Replacement can retire all copies during a download. Restart
+            // only for a new publication, using a fresh staging file.
+            if !released { fail .Blob(move last) }
+            let .Some(next) = object_current(root, name)? else { fail .NotFound }
+            if next.ref.version == item.ref.version { fail .Blob(move last) }
+            item = move next
         }
-        fail .Blob(move last)
+        fail .Superseded
     }
     fn delete(key: str, id: RequestID) fails { ObjectError } {
         object_delete(root, object_key(key)?, id)?

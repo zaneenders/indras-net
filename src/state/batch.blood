@@ -76,6 +76,21 @@ priv fn command_batch(args: Vec<str>) -> Option<StoreBatch> {
     .None
 }
 
+// A successful consume must invalidate its own exact precondition. Reject
+// batches that recreate the row, enqueue jobs, or only test for absence.
+priv fn consumes_row(batch: StoreBatch, key: str) -> bool {
+    if !batch.jobs.is_empty() || !batch.conditions.any({ row =>
+        row.key == key && row.value.is_some() && !row.document
+    }) { return false }
+    let deleted = false
+    for row in batch.writes {
+        if row.key != key { continue }
+        if row.value.is_some() { return false }
+        deleted = true
+    }
+    deleted
+}
+
 priv fn write_batch(mut s: State, batch: StoreBatch, receipt: str, image: [u8]) -> Reply fails { ValueUnavailable } {
     for condition in batch.conditions {
         if condition_failure(s.data, condition, image)? is .Some(reason) { return failure(reason) }

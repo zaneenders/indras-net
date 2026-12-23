@@ -2,12 +2,35 @@ namespace indra
 
 pub fn routed(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
     let current = peer.clone()
+    let visited = Set.new<str>()
+    let alternatives: Vec<str> = []
     let response = rpc(scope_id, peer, args)
     for _ in 0..3 {
-        if response.ok || !response.body.starts_with("redirect ") { break }
-        let target = response.body.split(" ")
-        if target.len() != 2 || !valid_peer(target[1]) { break }
-        current = target[1].clone()
+        if response.ok { break }
+        let redirect = response.body.starts_with("redirect ")
+        // These peers rejected the request before proposing it. Keep other
+        // routes available without retrying an ambiguous RPC failure.
+        if !redirect && !response.body.starts_with("no active Raft peer") &&
+            !response.body.starts_with("leader unknown") { break }
+        let _ = visited.insert(current.clone())
+        if redirect {
+            let targets = response.body.split(" ")
+            // Prefer the most recent redirect, retaining earlier alternatives
+            // if a joining peer points back to its own seed.
+            for i in 1..targets.len() {
+                let target = targets[targets.len() - i]
+                if valid_contact(target) { alternatives.push(target.clone()) }
+            }
+        }
+        loop {
+            let .Some(next) = alternatives.try_pop() else {
+                if !redirect { return response }
+                return failure("no active Raft peer, redirect cycle")
+            }
+            if visited.contains(next) { continue }
+            current = move next
+            break
+        }
         response = rpc(scope_id, current, args)
     }
     if !response.ok && response.body == CHANGE_PENDING && args.len() >= 2 && args[0] == "store" &&

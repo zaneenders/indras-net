@@ -167,6 +167,14 @@ priv fn apply_write(mut s: State, args: Vec<str>, batch: Option<StoreBatch>, arr
     -> Reply fails { ValueUnavailable } {
     let n = args.len()
     if n < 4 { return failure("Expected --request-id ID") }
+    if n == 5 && args[0] == "store" && args[1] == "batch" && args[3] == "--consume" {
+        let .Some(edit) = batch else { return failure("Invalid batch") }
+        if !consumes_row(edit, args[4]) { return failure("Invalid consumption") }
+        let prior = s.revision
+        errdefer { s.revision = prior }
+        s.revision = prior + 1
+        return write_batch(mut s, edit, "consumed", image)?
+    }
     let (end, sequenced) = request_suffix(args)
     let id = args[end - 1].clone()
     let cut = end - 2

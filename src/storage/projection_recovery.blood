@@ -92,7 +92,7 @@ priv fn load_numbers(db: kv.KvDb, prefix: str) -> Map<str, u64> needs { std.sys.
     values
 }
 
-priv fn restore_control(mut db: kv.KvDb, move head: ProjectionHead) -> State needs { std.sys.Fs } fails { kv.Error } {
+priv fn restore_control(mut db: kv.KvDb, head: ProjectionHead) -> State needs { std.sys.Fs } fails { kv.Error } {
     if head.front >= RECEIPT_LIMIT || head.receipts > RECEIPT_LIMIT ||
         head.generation > head.revision || head.revision > head.index { fail .Corrupt }
     let s = new_state()
@@ -102,6 +102,8 @@ priv fn restore_control(mut db: kv.KvDb, move head: ProjectionHead) -> State nee
     s.queue_limits = load_numbers(db, "L")?
     s.sessions = load_numbers(db, "S")?
     s.catalog = load_numbers(db, "C")?
+    if s.sessions.len() != head.sessions || s.queue_limits.len() != head.limits ||
+        s.catalog.len() != head.catalog { fail .Corrupt }
     s.receipt_front = head.front
     s.receipt_ids = Vec.filled(if head.front == 0 { head.receipts } else { RECEIPT_LIMIT }, "")
     let valid = true
@@ -133,7 +135,7 @@ priv fn restore_control(mut db: kv.KvDb, move head: ProjectionHead) -> State nee
         }
         s.jobs.save(move job)
     }
-    s.pending_change = move head.pending
+    s.pending_change = head.pending.clone()
     if !valid_job_counts(s) { fail .Corrupt }
     move s
 }
@@ -185,22 +187,39 @@ priv fn valid_projection_index(mut db: kv.KvDb, lower: str, upper: str, expected
     }
 }
 
+// Compare the two ordered key streams without retaining the rows. A count
+// alone misses a missing payload paired with an unrelated extra key.
+priv fn projection_keys(db: kv.KvDb, prefix: str) -> (u64, str) needs { std.sys.Fs } fails { kv.Error } {
+    let hash = std.crypto.Sha256.new()
+    let page = db.scan_prefix_each(prefix) { key, _ =>
+        hash.update("${key.len}:")
+        hash.update(key[1..key.len])
+    }?
+    (page.rows, std.enc.hex_32(hash.finish()))
+}
+
 priv fn resume_projection(mut store: ReplicaDb, mut n: Node) -> bool needs { std.sys.Fs } fails { kv.Error } {
     let .Some(bytes) = store.db.get("H")? else { return false }
-    let head = disk_decode<ProjectionHead>(bytes)?
+    let .Ok(head) = try disk_decode<ProjectionHead>(bytes) else { return false }
     if !projection_matches(head, n) { return false }
+    let index = projection_keys(store.db, "K")?
+    if index.0 != head.rows || projection_keys(store.db, "D")? != index { return false }
     if !valid_projection_index(mut store.db, "T", "U", head.terminal)? ||
         !valid_projection_index(mut store.db, "F", "G", head.archived)? { return false }
-    activate_projection(mut store, mut n, move head)?
+    try { activate_projection(mut store, mut n, move head)? } catch {
+        kv.Error.Corrupt => return false,
+        _ => ?,
+    }
     true
 }
 
 priv fn activate_projection(mut store: ReplicaDb, mut n: Node, move head: ProjectionHead)
     needs { std.sys.Fs } fails { kv.Error } {
+    let control = restore_control(mut store.db, head)?
     store.rows = head.rows
     store.terminal = head.terminal
     store.base = head.base
-    store.prefix = head.prefix.clone()
+    store.prefix = move head.prefix
     store.index = head.index
     store.front = head.front
     store.count = head.receipts
@@ -210,7 +229,7 @@ priv fn activate_projection(mut store: ReplicaDb, mut n: Node, move head: Projec
     store.session = ""
     store.limit = ""
     store.catalog = .None
-    n.state = restore_control(mut store.db, move head)?
+    n.state = move control
     n.applied = store.index
 }
 

@@ -1,0 +1,139 @@
+namespace indra
+
+test "objects: publication, retirement and expiry keep session history bounded" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let config = EmbeddedConfig {
+            store: "test", name: "one", peer: "127.0.0.1:7001", directory: tmp.join("one")?,
+        }
+        let source = tmp.join("input")?
+        std.sys.write_text(source, "data")?
+        provide { Embedded(config), ObjectStore("media") } {
+            for i in 1..=10 {
+                let id = RequestID.Session { name: "photos", sequence: i }
+                let saved = Objects.put("photo", source, 1, id)?
+                assert Objects.put("photo", source, 1, id)? == saved
+            }
+            let next = RequestID.Session { name: "photos", sequence: 11 }
+            provide { BlockOwned("commit"), ObjectStore("media") } {
+                assert (try Objects.put("photo", source, 1, next)).is_err()
+            }
+            assert Objects.sweep(.None, 10, std.u64.MAX)?.deferred == 0
+            assert (try Objects.put("photo", source, 1, next)) is .Err(.Superseded)
+            Objects.delete("photo", .Session { name: "photos", sequence: 12 })?
+        }
+        let db = open_local(config)?
+        defer close_local(move db)
+        db.with { local =>
+            let s = local.node.state.clone()
+            assert s.sessions.lookup("photos") == .Some(12) && s.receipts.len() == 12
+            // Only the latest object receipt survives the delete. Turn
+            // over the entire request ring to expose any ordinary IDs.
+            assert s.data.rows.len() == 1
+            for i in 1..=RECEIPT_LIMIT {
+                assert apply(mut s, ["store", "put", "pad", "value", "--session", "pad", "--sequence", "$i"]).ok
+            }
+            assert s.archive.is_empty()
+        }
+    }
+}
+
+test "objects: replay publishes a checkpointed upload once with or without the KV projection" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimRandom, std.sys.Clock.Fixed } {
+        let config = EmbeddedConfig { store: "test", name: "one", peer: "127.0.0.1:7001", directory: "/one" }
+        let id = RequestID.Session { name: "photos", sequence: 1 }
+        std.sys.write_text("/source", "data")?
+        provide { Embedded(config), BlockOwned("commit"), ObjectStore("media") } {
+            assert (try Objects.put("photo", "/source", 1, id)) is .Err(.Blob(.Unavailable(_)))
+        }
+        let c = std.json.decode<Config>(std.sys.Fs.read_text("/one/node.json")?)?
+        let path = "${c.directory}/state.kv"
+        let op = object_operation(object_root("media")?, object_key("photo")?, id, file_digest("data"), 1)?
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            assert ReplicaStore.query(n, ["store", "get", op.pending.clone()]).ok
+            raft_elect(mut n.raft)
+            for _ in n.raft.commit..CHECKPOINT_INTERVAL { assert raft_submit(mut n.raft, "") > 0 }
+            persist(mut n)?
+            let _ = replay(mut n)?
+            checkpoint(mut n)?
+            assert n.raft.base.index == CHECKPOINT_INTERVAL
+        }
+        let saved = provide { Embedded(config), ObjectStore("media") } {
+            Objects.put("photo", "/source", 1, id)?
+        }
+        for lost in [false, true] {
+            if lost { std.sys.Fs.remove_tree(path)? }
+            provide { DiskReplica(path) } {
+                let n = fixture_node(c)
+                assert recover(mut n)?.ok
+                let row = ReplicaStore.query(n, ["store", "get", op.current.clone()])
+                assert row.ok && std.json.decode<ObjectPlacement>(row.body)?.ref == saved
+                assert !ReplicaStore.query(n, ["store", "get", op.pending.clone()]).ok
+                assert ReplicaStore.query(n, ["store", "get", op.receipt.clone()]).body == "done/${saved.version}"
+                assert n.state.sessions.lookup("photos") == .Some(1) && n.state.receipts.len() == 1
+            }
+        }
+    }
+}
+
+test "objects: consuming a work row requires an exact match and deletion without jobs" {
+    let s = new_state()
+    assert apply(mut s, ["store", "put", "work", "one", "--request-id", "--consume"]).ok
+    let id = RequestID.Consume("work")
+    let batch = StoreBatch.new()
+    batch.put("published", StoredValue.text("one"))
+    batch.delete("work")
+    assert !apply(mut s, batch_command(batch, id)).ok
+    batch.require("work", .None)
+    assert !apply(mut s, batch_command(batch, id)).ok
+    batch.conditions.clear()
+    batch.require("work", .Some(StoredValue.text("one")))
+    let restore = batch.clone()
+    restore.put("work", StoredValue.text("one"))
+    assert !apply(mut s, batch_command(restore, id)).ok
+    let enqueue = batch.clone()
+    enqueue.enqueue(std.json.decode<Submission>(sample_job())?)
+    assert !apply(mut s, batch_command(enqueue, id)).ok
+    assert s.jobs.records.is_empty() && s.data.read("published").is_none()
+    let consume = batch_command(batch, id)
+    assert apply(mut s, consume).ok
+    assert !apply(mut s, consume).ok
+    assert s.data.read("work").is_none() && s.receipts.len() == 1
+}
+
+test "verification: delayed object publication never consumes a newer intent" (seed: u64) {
+    let trials = 12u64
+    verify.property(name: "consume", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
+        let s = new_state()
+        let commands: Vec<Vec<str>> = []
+        for i in 1..=8 {
+            if !apply(mut s, ["store", "put", "pending", "$i", "--session", "writer", "--sequence", "$i"]).ok {
+                return false
+            }
+            let edit = StoreBatch.new()
+            edit.require("pending", .Some(StoredValue.text("$i")))
+            edit.delete("pending")
+            edit.put("current", StoredValue.text("$i"))
+            let command = batch_command(edit, .Consume("pending"))
+            let publish = t.pick(2) == 1
+            if publish && !apply(mut s, command).ok { return false }
+            if t.pick(2) == 1 {
+                let .Ok(reloaded) = try std.json.decode<State>(std.json.encode(s)) else { return false }
+                s = move reloaded
+            }
+            if publish { commands.push(command.clone()) }
+            let generation = s.data_generation
+            if !commands.is_empty() {
+                for _ in 0..(1 + t.pick(4)) {
+                    if apply(mut s, commands[t.pick(commands.len())]).body != "Condition failed" { return false }
+                }
+            }
+            if generation != s.data_generation || s.receipts.len() != i { return false }
+            if !publish { commands.push(move command) }
+        }
+        s.archive.is_empty()
+    }
+}

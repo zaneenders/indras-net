@@ -87,3 +87,64 @@ test "verification: KV and in-memory commands agree across restarts, retries and
         }
     }
 }
+
+// Keep a valid head and remove just part of the materialized state. The
+// authoritative state is the same before and after a checkpoint.
+priv fn incomplete_projection(mut t: std.Tape) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, kv.Error } {
+    let c = discovery_fixture("7001", false)
+    create_replica(c)?
+    let path = "${c.directory}/state.kv"
+    let keys: Vec<str> = ["", "a", "a\0", "a\0b", "é"]
+    let batch = StoreBatch.new()
+    for key in keys {
+        let size = if t.pick(2) == 0 { 1 } else { INLINE_LIMIT + 1 }
+        batch.put(key, StoredValue.text(std.text.repeat("x", size)))
+    }
+    let query: Vec<str> = ["store", "scan", "", "😀", "10"]
+    let expected = ""
+    provide { DiskReplica(path) } {
+        let n = fixture_node(c)
+        if !recover(mut n)?.ok { return false }
+        raft_elect(mut n.raft)
+        if !disk_submit(mut n, batch_command(batch, .Session { name: "writer", sequence: 1 }))?.ok ||
+            !disk_submit(mut n, ["catalog", "put", "blob", "2", "--request-id", "copies"])?.ok ||
+            !disk_submit(mut n, ["jobs", "limit", "work", "3", "--request-id", "limit"])?.ok { return false }
+        let page = ReplicaStore.query(n, query)
+        if !page.ok { return false }
+        expected = page.body.clone()
+        if t.pick(2) == 1 {
+            for _ in n.applied..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+            persist(mut n)?
+            let _ = replay(mut n)?
+            checkpoint(mut n)?
+        }
+    }
+    {
+        let db = replica_database(path, false)?
+        defer kv.KvDb.close_quiet(move db)
+        let key = keys[t.pick(keys.len())]
+        let fault = t.pick(7)
+        t.show("fault", fault)
+        if fault <= 2 { db.delete("D$key")? }
+        if fault == 1 { db.put("Dextra", std.json.encode(StoredValue.text("unexpected")))? }
+        if fault == 2 || fault == 3 { db.delete("K$key")? }
+        if fault == 4 { db.delete("Swriter")? }
+        if fault == 5 { db.delete("Cblob")? }
+        if fault == 6 { db.delete("Lwork")? }
+    }
+    provide { DiskReplica(path) } {
+        let n = fixture_node(c)
+        if !recover(mut n)?.ok { return false }
+        let page = ReplicaStore.query(n, query)
+        page.ok && page.body == expected && n.state.sessions.lookup("writer") == .Some(1) &&
+            n.state.catalog.lookup("blob") == .Some(2) && n.state.queue_limits.lookup("work") == .Some(3)
+    }
+}
+
+test "verification: incomplete projections rebuild from either journal or checkpoint" (seed: u64) {
+    let trials = 4u64
+    verify.property(name: "incomplete projection", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 24u64) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } { incomplete_projection(mut t) ?? false }
+    }
+}

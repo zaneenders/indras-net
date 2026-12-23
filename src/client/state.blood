@@ -3,6 +3,8 @@ namespace indra
 pub enum RequestID {
     Id { id: str },
     Session { name: str, sequence: u64 },
+    // Internal batches can use a one-use work row as their replay fence.
+    priv Consume { key: str },
 }
 
 priv fn state_result(move response: Reply) -> str fails { StateError } {
@@ -112,6 +114,7 @@ priv fn append_request_id(id: RequestID, mut args: Vec<str>) {
     match id {
         .Id(value) => args.append_move(["--request-id", value.clone()]),
         .Session { name, sequence } => args.append_move(["--session", name.clone(), "--sequence", "$sequence"]),
+        .Consume(key) => args.append_move(["--consume", key.clone()]),
     }
 }
 

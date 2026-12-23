@@ -19,7 +19,7 @@ priv enum ObjectUpload {
 }
 
 priv fn object_put(root: str, name: str, source: str, copies: u64, id: RequestID)
-    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock } fails { ObjectError } {
     let key = object_key(name)?
     if copies == 0 || copies > OBJECT_MAX_COPIES { fail .InvalidCopies }
     let info = try { file_info(source, "")? } catch {
@@ -31,7 +31,7 @@ priv fn object_put(root: str, name: str, source: str, copies: u64, id: RequestID
 // Reserve directory identities before sending bytes. An identical retry
 // must resume those allocations even if discovery has since changed.
 priv fn reserve_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ref: ObjectRef, id: RequestID,
-    input: ObjectUpload) needs { Store, Blobs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    input: ObjectUpload) needs { Store, Blobs, std.sys.Clock } fails { ObjectError } {
     if rows.receipt.is_some() && id is .Id(_) { fail .State(.RequestConflict) }
     let previous: Option<ObjectPlacement> = .None
     if rows.pending is .Some(value) {
@@ -54,7 +54,7 @@ priv fn reserve_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ref
 }
 
 priv fn publish_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, item: ObjectPlacement)
-    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    needs { Store, Blobs } fails { ObjectError } {
     let batch = object_batch(op, rows)
     let done = StoredValue.text("done/${op.version}")
     batch.put(op.current, StoredValue.text(std.json.encode(item)))
@@ -66,7 +66,7 @@ priv fn publish_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ite
         retire_object(root, old, mut batch)
         previous = .Some(move old)
     }
-    try { object_commit(batch, object_id()?)? } catch {
+    try { object_commit(batch, .Consume(op.pending.clone()))? } catch {
         ObjectError.Conflict => {
             if object_snapshot(op)?.receipt == .Some(done) { return }
             fail .Superseded
@@ -77,8 +77,8 @@ priv fn publish_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ite
 }
 
 priv fn object_write(root: str, key: str, sha256: str, byte_count: u64, copies: u64, id: RequestID, input: ObjectUpload)
-    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
-    let op = object_operation(root, key, id, sha256, copies)
+    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock } fails { ObjectError } {
+    let op = object_operation(root, key, id, sha256, copies)?
     let ref = ObjectRef { version: op.version.clone(), sha256: sha256.clone(), byte_count, copies }
     let rows = object_snapshot(op)?
     let done = StoredValue.text("done/${op.version}")

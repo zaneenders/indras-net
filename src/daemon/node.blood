@@ -223,23 +223,26 @@ fn redirect_to_replica(n: Node) -> Reply {
     if bootstrap && !n.config.client && !candidates.contains(n.config.genesis) {
         candidates.push(n.config.genesis.clone())
     }
-    // Discovery retains old seeds across reloads. Prefer a live configured replica.
-    let discovered_peer = ""
+    // A live Raft service may itself still be joining. Offer alternatives
+    // in preference order so callers can skip peers they already visited.
+    let routes: Vec<str> = []
+    let discovered_peers: Vec<str> = []
     for member in n.discovery.members {
         if member.peer == n.config.peer || member.state != "alive" || !member.services.contains("raft") { continue }
-        if candidates.contains(member.peer) { return failure("redirect ${member.peer}") }
-        if bootstrap && discovered_peer.is_empty() { discovered_peer = member.peer.clone() }
+        if candidates.contains(member.peer) { routes.push(member.peer.clone()) }
+        else if bootstrap { discovered_peers.push(member.peer.clone()) }
     }
-    if !discovered_peer.is_empty() { return failure("redirect $discovered_peer") }
+    routes.append_move(move discovered_peers)
     for peer in candidates {
-        if peer == n.config.peer { continue }
+        if peer == n.config.peer || routes.contains(peer) { continue }
         let i = discovery_index(n.discovery, peer)
         if i < n.discovery.members.len() {
             let state = n.discovery.members[i].state
             if state == "retired" || state == "unreachable" { continue }
         }
-        return failure("redirect $peer")
+        routes.push(peer.clone())
     }
+    if !routes.is_empty() { return failure("redirect ${std.text.join(routes, " ")}") }
     failure("no active Raft peer, join a reachable replica")
 }
 
