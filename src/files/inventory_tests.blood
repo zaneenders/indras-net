@@ -1,0 +1,55 @@
+namespace indra
+
+// A single simulated peer serves both spellings of the same socket address.
+priv layer InventoryPeer(listener: std.os.Fd, peer: str, root: str, sha: str): std.sys.Net
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_from(fd, tx, from)?
+        if from + sent != tx.len() { return sent }
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let deadline = std.sys.Clock.now() + 1000000
+        let raw = read_frame(server, deadline) ?? ""
+        let .Ok(req) = try std.json.decode<Request>(raw) else { fail wire_error(.Invalid) }
+        let reply = if req.args == ["peers"] {
+            let peers: Vec<str> = [peer.clone()]
+            success(std.json.encode(peers))
+        } else if req.args == ["catalog", "get", sha.clone()] {
+            success("1")
+        } else {
+            let uploads = new_owned_transfers()
+            file_server(root, "", "", mut uploads, req.args)
+        }
+        send_frame(server, std.json.encode(reply), deadline)?
+        sent
+    }
+    ..
+}
+
+@tag("regression")
+@tag("review")
+test "blob inventory excludes the stopped node's only copy even with a zero-padded port" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        let peer = "127.0.0.1:7001"
+        let root = "/blobs"
+        let sha = file_digest("abc")
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(std.path.join(root, sha), "abc")?
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+        let listener = std.sys.Net.listen(address(peer)?, opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { InventoryPeer(listener, peer, root, sha) } {
+            for node in [peer.clone(), "127.0.0.1:07001"] {
+                let result = file_client("scope", peer, ["blob", "inventory", node.clone(), "--limit", "1"])
+                assert result.ok
+                let page = std.json.decode<BlobPage>(result.body)?
+                assert page.entries.len() == 1
+                let entry = page.entries[0]
+                assert entry.sha256 == sha && entry.target == 1 && entry.reachable == 1
+                assert entry.afterStop == 0
+                assert entry.risks == ["no reachable copies", "below target"]
+            }
+        }
+    }
+}

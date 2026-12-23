@@ -156,7 +156,8 @@ fn blob_risks(reachable: u64, target: u64) -> Vec<str> {
 }
 
 fn inventory(scope_id: str, local: str, node: str, peers: Vec<str>, a: Vec<str>) -> Reply
-    needs { std.sys.Net, std.sys.Clock } fails { std.json.Bad } {
+    needs { std.sys.Net, std.sys.Clock } fails { std.Malformed, std.json.Bad } {
+    let stopped = address(node)?
     let limit = if a.contains("--limit") { std.num.parse_u64(file_option(a, "--limit")) ?? 0 } else { 100u64 }
     if limit == 0 || limit > 100 { return failure("expected --limit 1...100") }
     let cursor = file_option(a, "--cursor")
@@ -179,7 +180,7 @@ fn inventory(scope_id: str, local: str, node: str, peers: Vec<str>, a: Vec<str>)
         for peer in peers {
             if rpc(scope_id, peer, ["files", "blob", "info", row.name.clone()]).ok {
                 reachable = reachable + 1
-                if peer != node { after = after + 1 }
+                if address(peer)? != stopped { after = after + 1 }
             }
         }
         entries.push(BlobImpact {

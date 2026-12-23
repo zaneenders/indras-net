@@ -227,7 +227,8 @@ priv fn campaign_proofs(r: Raft) -> Map<str, str> {
 }
 
 fn campaign_membership(r: Raft) -> Option<Base> {
-    if r.config_index == 0 || !r.old.is_empty() || !r.learners.is_empty() ||
+    // A learner admission leaves the voting set unchanged.
+    if r.config_index == 0 || !r.old.is_empty() ||
         !r.voters.contains(r.id) || r.initial.contains(r.id) { return .None }
     // The final entry takes effect on append. If its commit notification
     // was lost, the committed joint entry must already name this target.
@@ -249,7 +250,11 @@ fn raft_vote_allowed(r: Raft, candidate: str, last: u64, last_term: u64, members
     if raft_voter(r, candidate) { return raft_voter(r, r.id) }
     let .Some(base) = membership else { return false }
     let tip = raft_last(r)
-    if base.index <= tip || base.index > last || base.term < raft_term_at(r, tip) ||
+    // A newer committed term can supersede a longer, speculative suffix.
+    // In the same term the proof must still extend the local log.
+    let tip_term = raft_term_at(r, tip)
+    if base.index <= r.commit || base.index > last || base.term < tip_term ||
+        (base.term == tip_term && base.index <= tip) ||
         (base.index == last && base.term != last_term) || !raft_valid_base(base, r.initial, last_term) ||
         r.initial.contains(candidate) || !base.promotions.contains(candidate) { return false }
     let .Some(digest) = base.promotions.get_view(r.id) else { return false }

@@ -28,9 +28,7 @@ priv fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { Socket
 priv fn run(args: Vec<str>) -> Reply
     needs { SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
-    if args.is_empty() || args.contains("--help") { return success(usage()) }
-    if args[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
-    if args[0] == "demo" { return demo(args.contains("--check"))? }
+    if args.is_empty() { return success(usage()) }
     let home = std.sys.Env.var("HOME") ?? "."
     let path = option(args, "--config", std.sys.Env.var("INDRA_CONFIG") ?? "$home/.config/indra-blood/config.json")
     let endpoint = option(args, "--endpoint", "")
@@ -46,6 +44,9 @@ priv fn run(args: Vec<str>) -> Reply
         }
     }
     if cmd.is_empty() { return failure(usage()) }
+    if cmd[0] == "--help" || (cmd.len() == 2 && cmd[1] == "--help") { return success(usage()) }
+    if cmd[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
+    if cmd[0] == "demo" { return demo(cmd.contains("--check"))? }
     if !endpoint.is_empty() {
         let .Some(id) = identify(endpoint) else { return failure("unknown endpoint") }
         return remote(file_digest(std.json.encode(id)), endpoint, cmd)

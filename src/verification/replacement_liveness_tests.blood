@@ -1,0 +1,74 @@
+namespace indra
+
+priv fn replacement_election_succeeds(speculative_writes: u64, admit_learner: bool) -> bool fails { std.json.Bad } {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    let c = raft_new("c", ["a"])
+    let d = raft_new("d", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"], .None) > 0
+    for _ in 0..4 { raft_exchange(mut a, mut b)? }
+    assert raft_change(mut a, ["a", "b", "c"], .None) > 0
+    for _ in 0..5 {
+        raft_exchange(mut a, mut b)?
+        raft_exchange(mut a, mut c)?
+    }
+    assert a.commit == b.commit && a.commit == c.commit
+
+    // A is isolated while B and C elect B and replace C with D.
+    for _ in 0..speculative_writes { assert raft_submit(mut a, "speculative") > 0 }
+    assert raft_last(a) == a.commit + speculative_writes
+    survivor_probe(mut b, c)?
+    raft_exchange(mut b, mut c)?
+    assert b.leader == "b"
+    for _ in 0..2 { raft_exchange(mut b, mut c)? }
+    assert b.commit == raft_last(b)
+    assert raft_change(mut b, ["a", "b", "d"], .None) > 0
+    for _ in 0..5 {
+        if raft_peers(b).contains("c") { raft_exchange(mut b, mut c)? }
+        raft_exchange(mut b, mut d)?
+    }
+    let index = raft_submit(mut b, "confirmed")
+    assert index > 0
+    for _ in 0..2 { raft_exchange(mut b, mut d)? }
+    assert b.commit == index && d.commit == index && d.retired == ["c"]
+    if admit_learner {
+        assert raft_change(mut b, ["a", "b", "d", "e"], .None) > 0
+        for _ in 0..2 { raft_exchange(mut b, mut d)? }
+        assert d.commit == d.config_index && d.learners == ["e"]
+    }
+
+    // B fails. A and D restart with a majority, but A has never seen D.
+    a = raft_load(raft_save(a))?
+    d = raft_load(raft_save(d))?
+    assert !raft_voter(a, "d") && d.voters == ["a", "b", "d"] && d.old.is_empty()
+    assert a.commit < d.commit && raft_term_at(a, raft_last(a)) < raft_term_at(d, d.commit)
+    for _ in 0..40 {
+        survivor_probe(mut d, a)?
+        if d.candidate { raft_exchange(mut d, mut a)? }
+        if d.leader == "d" {
+            for _ in 0..4 { raft_exchange(mut d, mut a)? }
+            return a.commit > index && a.log[index - 1].payload == "confirmed"
+        }
+        survivor_probe(mut a, d)?
+        assert !a.candidate
+    }
+    false
+}
+
+test "replacement election: a founding voter with a shorter log elects the replacement" {
+    assert replacement_election_succeeds(0, false)?
+    assert replacement_election_succeeds(4, false)?
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a divergent suffix reaching the committed index still permits election" {
+    assert replacement_election_succeeds(5, false)?
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a pending learner admission still permits election" {
+    assert replacement_election_succeeds(0, true)?
+}

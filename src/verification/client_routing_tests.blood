@@ -1,0 +1,70 @@
+namespace indra
+
+// Dispatch each completed request synchronously so redirects use the real
+// client and daemon paths without relying on task scheduling.
+priv fn serve_routing_read(listener: std.os.Fd, node: Node) -> bool
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError } {
+    let .Ok(server) = try std.sys.Net.accept_nonblocking(listener) else { return false }
+    defer std.sys.Net.close_quiet(move server)
+    let deadline = std.sys.Clock.now() + 1000000000
+    let raw = read_frame(server, deadline) ?? ""
+    let .Ok(req) = try std.json.decode<Request>(raw) else { fail wire_error(.Invalid) }
+    if !in_cluster(node.config, req) { fail wire_error(.Invalid) }
+    let replica = node.clone()
+    let reply = handle(mut replica, req.args) ?? failure("read handler failed")
+    send_frame(server, std.json.encode(reply), deadline)?
+    true
+}
+
+priv layer RoutingPeers(first: std.os.Fd, second: std.os.Fd, third: std.os.Fd, leader: Node, joining: Node, client: Node):
+    std.sys.Net needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let count = std.sys.Net.send_from(fd, tx, from)?
+        if from + count == tx.len() && !serve_routing_read(first, leader)? &&
+            !serve_routing_read(second, joining)? && !serve_routing_read(third, client)? {
+            fail wire_error(.Invalid)
+        }
+        count
+    }
+    ..
+}
+
+@tag("regression")
+@tag("review")
+test "routing: a joining replica cannot mask a reachable leader after seed reload" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let leader = fixture_node(discovery_fixture("7001", false))
+        let joining = fixture_node(discovery_fixture("7002", false))
+        let config = discovery_fixture("7003", true)
+        config.seeds = [joining.config.peer.clone(), leader.config.peer.clone()]
+        let client = fixture_node(config)
+        create_replica(leader.config)?
+        raft_elect(mut leader.raft)
+        assert handle(mut leader, ["store", "put", "key", "saved", "--request-id", "write"])?.ok
+        assert share_gossip(mut client.discovery, mut joining.discovery, 0)
+        assert share_gossip(mut client.discovery, mut leader.discovery, 0)
+        // Removing a seed leaves its live SWIM record in the discovery roster.
+        client.config_path = "/client.json"
+        config.seeds = [leader.config.peer.clone()]
+        durable(client.config_path, std.json.encode(config))?
+        assert reload(mut client).ok && client.config.seeds == config.seeds
+
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 2 }
+        let first = std.sys.Net.listen(address(leader.config.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(address(joining.config.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move second)
+        let third = std.sys.Net.listen(address(client.config.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move third)
+        let query: Vec<str> = ["store", "get", "key"]
+        let scope_id = binding(config)
+        provide { RoutingPeers(first, second, third, leader, joining, client) } {
+            assert routed(scope_id, leader.config.peer, query).body == "saved"
+            let read = routed(scope_id, client.config.peer, query)
+            assert read.body == "saved"
+            assert read.ok
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace indra
+
+// Serve each completed CLI frame synchronously against the same in-memory store.
+priv layer CliStorePeer(listener: std.os.Fd, scope_id: str): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    let store: Mutex<State> = Mutex.new(new_state())
+
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_from(fd, tx, from)?
+        if from + sent != tx.len() { return sent }
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let deadline = std.sys.Clock.now() + 1000000
+        let raw = read_frame(server, deadline) ?? ""
+        let .Ok(req) = try std.json.decode<Request>(raw) else { fail wire_error(.Invalid) }
+        if req.scope_id != scope_id { fail wire_error(.Invalid) }
+        let reply = store.with { mut state => apply(mut state, req.args) }
+        send_frame(server, std.json.encode(reply), deadline)?
+        sent
+    }
+    ..
+}
+
+@tag("regression")
+@tag("review")
+test "cli: store put saves a literal --help value and returns a write receipt" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk,
+        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets } {
+        let c = discovery_fixture("7001", false)
+        std.sim.EnvCtrl.set("INDRA_CONFIG", "/node.json")
+        durable("/node.json", std.json.encode(c))?
+        let listener = std.sys.Net.listen(address(c.peer)?, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { CliStorePeer(listener, binding(c)) } {
+            let initial = run(["store", "put", "data", "before", "--request-id", "first"])?
+            assert initial.ok && initial.body == "index=1 request_id=first"
+            let before = run(["store", "get", "data"])?
+            assert before.ok && before.body == "before"
+
+            let put = run(["store", "put", "data", "--help", "--request-id", "h"])?
+            assert put.ok
+            let get = run(["store", "get", "data"])?
+            assert get.ok && get.body == "--help"
+            assert put.body == "index=2 request_id=h"
+        }
+    }
+}

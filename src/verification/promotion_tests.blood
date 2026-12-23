@@ -282,6 +282,23 @@ test "promotion: a replacement and a voter missing its promotion can elect and c
     assert replacement_failover(0, 0, 0, 0, 0)?
 }
 
+test "promotion: a replacement proof must advance the committed prefix and outrank speculative entries" {
+    let (c, d, prior) = replacement_survivors(0, 3, 0)?
+    raft_push(mut c, d.log[prior - 1].clone())
+    let .Some(proof) = campaign_membership(d) else { assert false; return }
+    let tip = raft_last(c)
+    assert c.commit < tip && tip < proof.index && raft_term_at(c, tip) == proof.term
+    assert can_campaign(c, probe(d), false)
+
+    // A longer candidate log alone cannot establish a replacement in the same term.
+    proof.index = tip
+    assert !raft_vote_allowed(c, d.id, prior, d.term, .Some(proof.clone()))
+    proof.term += 1
+    assert raft_vote_allowed(c, d.id, prior, proof.term, .Some(proof.clone()))
+    proof.index = c.commit
+    assert !raft_vote_allowed(c, d.id, prior, proof.term, .Some(proof.clone()))
+}
+
 test "promotion: a replacement must show the shared promotion after compaction" {
     let (c, d, _) = replacement_survivors(2, 0, 3)?
     d.base = Base {

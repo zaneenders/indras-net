@@ -194,12 +194,14 @@ fn commit_group(mut n: Node, commands: Vec<Vec<str>>) -> Vec<Reply>
 
 fn redirect_to_replica(n: Node) -> Reply {
     let candidates: Vec<str> = if n.config.client { n.config.seeds.clone() } else { voter_endpoints(n.raft.voters) }
+    // Discovery retains old seeds across reloads. Prefer a live configured replica.
+    let discovered_peer = ""
     for member in n.discovery.members {
-        if member.peer != n.config.peer && member.state == "alive" && member.services.contains("raft") &&
-            (n.config.client || candidates.contains(member.peer)) {
-            return failure("redirect ${member.peer}")
-        }
+        if member.peer == n.config.peer || member.state != "alive" || !member.services.contains("raft") { continue }
+        if candidates.contains(member.peer) { return failure("redirect ${member.peer}") }
+        if n.config.client && discovered_peer.is_empty() { discovered_peer = member.peer.clone() }
     }
+    if !discovered_peer.is_empty() { return failure("redirect $discovered_peer") }
     for peer in candidates {
         if peer == n.config.peer { continue }
         let i = discovery_index(n.discovery, peer)
