@@ -1,0 +1,381 @@
+namespace indra
+
+fn swim_trio() -> (Discovery, Discovery, Discovery) {
+    let a = discovery_new(discovery_fixture("7001", false))
+    let b = discovery_new(discovery_fixture("7002", true))
+    let c = discovery_new(discovery_fixture("7003", true))
+    assert share_gossip(mut a, mut b, 0)
+    assert share_gossip(mut a, mut c, 0)
+    assert share_gossip(mut b, mut a, 0)
+    assert share_gossip(mut c, mut a, 0)
+    assert a.members.len() == 3 && b.members.len() == 3 && c.members.len() == 3
+    a.priority = 1
+    (move a, move b, move c)
+}
+
+test "SWIM: one-way loss is recovered by a helper's direct probe" {
+    let (a, b, c) = swim_trio()
+    let direct = swim_step(mut a, [], 0)
+    assert direct.len() == 1 && direct[0].ping.to == b.members[0].peer
+    assert swim_step(mut a, [], SWIM_TIMEOUT - 1).is_empty()
+    let via = swim_step(mut a, [], SWIM_TIMEOUT)
+    assert via.len() == 1 && via[0].ping.to == c.members[0].peer
+    assert a.members[1].state == "alive" && a.suspicions.is_empty()
+    let .Relay { requester, call } = swim_receive(mut c, via[0].ping, SWIM_TIMEOUT, true) else {
+        assert false; return
+    }
+    assert requester == a.members[0].peer && call.ping.to == b.members[0].peer
+    assert call.ping.target == call.ping.to && call.ping.sequence == direct[0].ping.sequence
+    let .Respond { reply } = swim_receive(mut b, call.ping, SWIM_TIMEOUT + 1, false) else { assert false; return }
+    let witness = swim_relay_result(mut c, call, reply, SWIM_TIMEOUT + 2)
+    assert witness.is_some()
+    let forwarded = swim_reply(mut c, call.ping.sequence, requester, call.ping.target, move witness)
+    swim_result(mut a, via[0], forwarded, SWIM_TIMEOUT + 3)
+    assert a.active.is_none() && a.members[1].state == "alive"
+    assert a.stats.probes == 1 && a.stats.indirect == 1 && a.stats.indirect_acks == 1
+    assert a.stats.direct_acks == 0 && a.stats.missed == 0 && c.stats.relays == 1
+    assert swim_step(mut a, [], direct[0].deadline).is_empty()
+    assert a.suspicions.is_empty()
+}
+
+test "SWIM: a helper NACK cannot vouch for a target or suppress a late direct ACK" {
+    let (a, b, c) = swim_trio()
+    let direct = swim_step(mut a, [], 0)
+    let .Respond { reply } = swim_receive(mut b, direct[0].ping, 0, true) else { assert false; return }
+    let via = swim_step(mut a, [], SWIM_TIMEOUT)
+    let ping = via[0].ping
+    let nack = swim_reply(mut c, ping.sequence, a.members[0].peer, ping.target, .None)
+    swim_result(mut a, via[0], nack, SWIM_TIMEOUT + 1)
+    swim_result(mut a, via[0], nack, SWIM_TIMEOUT + 2)
+    let .Some(round) = a.active else { assert false; return }
+    assert round.nacks == [c.members[0].peer.clone()] && a.stats.indirect_acks == 0
+    swim_result(mut a, direct[0], reply, direct[0].deadline - 1)
+    assert a.stats.direct_acks == 1 && a.active.is_none() && a.suspicions.is_empty()
+    swim_result(mut a, direct[0], reply, direct[0].deadline - 1)
+    assert a.stats.direct_acks == 1
+}
+
+test "SWIM: validate the responder, sequence, recipient, target and updates before merging" {
+    let (a, b, c) = swim_trio()
+    let direct = swim_step(mut a, [], 0)
+    let .Respond { reply } = swim_receive(mut b, direct[0].ping, 1, true) else { assert false; return }
+    let original = discovery_status(a)
+    for fault in 0..7 {
+        let ack = std.json.decode<SwimAck>(reply.body)?
+        ack.gossip.sender.name = "mutated"
+        ack.gossip.sender.incarnation = 3
+        if fault == 0 { ack.sequence = 0 }
+        if fault == 1 { ack.to = b.members[0].peer.clone() }
+        if fault == 2 { ack.target = c.members[0].peer.clone() }
+        if fault == 3 { ack.gossip.sender.peer = c.members[0].peer.clone() }
+        if fault == 4 { ack.witness = .Some(c.members[0].clone()) }
+        if fault == 5 { ack.gossip.updates.push(ack.gossip.updates[0].clone()) }
+        if fault == 6 { ack.gossip.updates[0].member.state = "unknown" }
+        swim_result(mut a, direct[0], success(std.json.encode(ack)), 2)
+        assert a.active.is_some() && discovery_status(a) == original
+    }
+    let via = swim_step(mut a, [], SWIM_TIMEOUT)
+    let wrong = swim_reply(mut c, 1, a.members[0].peer, b.members[0].peer, .Some(c.members[0].clone()))
+    swim_result(mut a, via[0], wrong, SWIM_TIMEOUT + 1)
+    assert a.active.is_some()
+    swim_result(mut a, direct[0], reply, direct[0].deadline)
+    assert a.active.is_some()
+    let _ = swim_step(mut a, [], direct[0].deadline)
+    assert a.members[1].state == "suspect"
+    let wake = a.next_probe
+    let next = swim_step(mut a, [], wake)
+    assert next[0].ping.sequence != direct[0].ping.sequence
+    swim_result(mut a, direct[0], reply, wake + 1)
+    assert a.active.is_some() && a.stats.direct_acks == 0
+}
+
+test "SWIM: relays reject unknown, recursive, retired and over-capacity targets" {
+    let (a, b, c) = swim_trio()
+    let helper = c.members[0].peer.clone()
+    let target = b.members[0].peer.clone()
+    let indirect = swim_ping(mut a, 1, helper, target)
+    let forward = swim_ping(mut a, 2, helper, a.members[0].peer)
+    let cold = discovery_new(discovery_fixture("7003", true))
+    let .Respond { reply: unknown } = swim_receive(mut cold, indirect, 0, true) else { assert false; return }
+    assert !unknown.ok && discovery_index(cold, target) == cold.members.len()
+    let .Respond { reply: full } = swim_receive(mut c, indirect, 0, false) else { assert false; return }
+    let .Respond { reply: looped } = swim_receive(mut c, forward, 0, true) else { assert false; return }
+    let i = discovery_index(c, target)
+    c.members[i].state = "retired"
+    let .Respond { reply: retired } = swim_receive(mut c, indirect, 0, true) else { assert false; return }
+    assert !full.ok && !looped.ok && !retired.ok && c.stats.relays == 0
+}
+
+test "SWIM: independent suspicions accelerate expiry and forwarded duplicates never renew it" {
+    let (a, b, c) = swim_trio()
+    miss_probe(mut a, 1, 0)
+    let start = 4 * SWIM_TIMEOUT
+    let until = a.suspicions.get(1)?.deadline
+    let i = discovery_index(c, b.members[0].peer)
+    assert share_gossip(mut c, mut a, start)
+    assert c.suspicions.get(i)?.observers == [a.members[0].peer.clone()]
+    assert share_gossip(mut a, mut c, start + 1)
+    assert a.suspicions.get(1)?.deadline == until
+    miss_probe(mut c, i, start + 2)
+    assert share_gossip(mut a, mut c, 2 * start + 2)
+    let reduced = a.suspicions.get(1)?.deadline
+    assert reduced < until && a.suspicions.get(1)?.observers.len() == 2
+    assert share_gossip(mut a, mut c, reduced - 1)
+    assert a.suspicions.get(1)?.deadline == reduced
+    swim_expire(mut a, reduced)
+    assert a.members[1].state == "unreachable" && a.suspicions.is_empty()
+}
+
+test "SWIM: refutation cancels timers and an earlier probe cannot suspect a newer incarnation" {
+    let (a, b, c) = swim_trio()
+    miss_probe(mut a, 1, 0)
+    let old = a.clone()
+    let until = a.suspicions.get(1)?.deadline
+    let next = a.next_probe
+    let pending = swim_step(mut a, [], next)
+    assert pending[0].ping.to == b.members[0].peer
+    assert share_gossip(mut b, mut a, next)
+    assert b.members[0].incarnation == 2 && b.stats.refutations == 1
+    assert share_gossip(mut c, mut b, next)
+    assert share_gossip(mut a, mut c, next)
+    assert a.members[1].incarnation == 2 && a.members[1].state == "alive" && a.suspicions.is_empty()
+    let _ = swim_step(mut a, [], pending[0].deadline)
+    assert share_gossip(mut b, mut old, until)
+    swim_expire(mut a, until)
+    assert a.members[1].state == "alive" && b.members[0].incarnation == 2
+}
+
+test "SWIM: health backoff is bounded and successful probes restore normal cadence" {
+    let (a, b, _) = swim_trio()
+    let now = 0u64
+    for _ in 0..6 {
+        miss_probe(mut a, 1, now)
+        now = a.next_probe
+    }
+    assert a.stats.health == SWIM_MAX_HEALTH && swim_timeout(a) == SWIM_TIMEOUT * (1 + SWIM_MAX_HEALTH)
+    for i in 0..SWIM_MAX_HEALTH {
+        let health = SWIM_MAX_HEALTH - i
+        a.priority = 1
+        let calls = swim_step(mut a, [], now)
+        assert calls[0].deadline == now + 4 * SWIM_TIMEOUT * (1 + health)
+        assert a.next_probe >= now + SWIM_PERIOD * (1 + health)
+        let .Respond { reply } = swim_receive(mut b, calls[0].ping, now, true) else { assert false; return }
+        swim_result(mut a, calls[0], reply, now + 1)
+        assert a.stats.health == health - 1
+        now = a.next_probe
+    }
+    assert a.stats.health == 0 && a.members[1].state == "alive"
+}
+
+test "SWIM: a delayed observer still asks helpers before suspecting a healthy target" {
+    let (a, b, c) = swim_trio()
+    let calls = swim_step(mut a, [], 0)
+    let wake = calls[0].deadline + 500000000
+    let via = swim_step(mut a, [], wake)
+    assert via.len() == 1 && via[0].deadline > wake && a.stats.health == 1
+    assert a.members[1].state == "alive" && a.stats.missed == 0
+    let .Relay { requester, call } = swim_receive(mut c, via[0].ping, wake, true) else { assert false; return }
+    let .Respond { reply } = swim_receive(mut b, call.ping, wake + 1, false) else { assert false; return }
+    let obs = swim_relay_result(mut c, call, reply, wake + 2)
+    let answer = swim_reply(mut c, call.ping.sequence, requester, call.ping.target, move obs)
+    swim_result(mut a, via[0], answer, wake + 3)
+    assert a.active.is_none() && a.stats.indirect_acks == 1 && a.stats.health == 0
+}
+
+test "SWIM: shuffled rounds cover every eligible peer and sample distinct live helpers" {
+    let d = discovery_new(discovery_fixture("7001", false))
+    for n in 2..=32 {
+        let other = discovery_new(discovery_fixture("${7000 + n}", true))
+        assert share_gossip(mut d, mut other, 0)
+    }
+    d.members[6].state = "retired"
+    d.members[9].state = "unreachable"
+    d.members[12].state = "suspect"
+    let previous: Vec<u64> = []
+    let helpers = Set.new<str>()
+    for _ in 0..4 {
+        let seen: Vec<u64> = []
+        for _ in 0..30 {
+            let i = swim_next(mut d)
+            assert i != 0 && i != 6 && !seen.contains(i)
+            seen.push(i)
+            let cohort = swim_helpers(mut d, i)
+            assert cohort.len() == SWIM_HELPERS
+            let unique = Set.new<str>()
+            for peer in cohort {
+                let j = discovery_index(d, peer)
+                assert j > 0 && j != i && d.members[j].state == "alive"
+                assert unique.insert(peer.clone())
+                let _ = helpers.insert(peer.clone())
+            }
+        }
+        assert seen != previous
+        previous = move seen
+    }
+    assert helpers.len() > SWIM_HELPERS
+}
+
+test "SWIM: bounded retransmission and rotating gossip repair a late join at capacity" {
+    let a = discovery_new(discovery_fixture("7001", false))
+    let late = discovery_new(discovery_fixture("7002", true))
+    for i in 1..DISCOVERY_LIMIT {
+        let other = discovery_new(discovery_fixture("${7001 + i}", true))
+        assert share_gossip(mut a, mut other, 0)
+    }
+    assert a.members.len() == DISCOVERY_LIMIT && a.rumors.len() == DISCOVERY_LIMIT - 1
+    assert !discovery_rpc(mut a, ["join", "127.0.0.1:9000"]).ok
+    a.members[10].state = "unreachable"
+    assert discovery_rpc(mut a, ["retire", a.members[10].peer.clone()]).ok
+    let retired = a.members[10].peer.clone()
+    let peer = late.members[0].peer.clone()
+    // Drop every transmission until all rumors are exhausted.
+    for _ in 0..(6 * DISCOVERY_LIMIT) {
+        let packet = swim_gossip(mut a, peer, peer)
+        assert packet.updates.len() <= SWIM_UPDATES
+        if a.rumors.is_empty() { break }
+    }
+    assert a.rumors.is_empty() && late.members.len() == 2
+    for turn in 0..DISCOVERY_LIMIT {
+        let packet = swim_gossip(mut a, peer, peer)
+        assert packet.updates.len() <= 2 && valid_swim_gossip(late, packet)
+        swim_merge(mut late, packet, turn)
+    }
+    assert late.members.len() == DISCOVERY_LIMIT
+    assert late.members[discovery_index(late, retired)].state == "retired"
+    assert discovered(late).len() == DISCOVERY_LIMIT - 2
+    let extra = discovery_new(discovery_fixture("9001", true))
+    assert !share_gossip(mut late, mut extra, 0)
+    assert late.members.len() == DISCOVERY_LIMIT
+}
+
+test "SWIM: a near-overflow suspicion cannot poison a node's outgoing identity" {
+    let (a, b, _) = swim_trio()
+    let msg = swim_ping(mut b, 1, a.members[0].peer, a.members[0].peer)
+    let me = a.members[0].clone()
+    me.incarnation = std.u64.MAX - 2
+    me.state = "suspect"
+    msg.gossip.updates = [SwimUpdate { member: move me, observer: b.members[0].peer.clone() }]
+    let _ = swim_receive(mut a, msg, 0, true)
+    let outgoing = swim_gossip(mut a, b.members[0].peer, b.members[0].peer)
+    assert valid_swim_gossip(b, outgoing)
+    assert a.members[0].state == "alive"
+}
+
+test "SWIM: ongoing changes cannot starve the repair of quiet members" {
+    let a = discovery_new(discovery_fixture("7001", false))
+    let late = discovery_new(discovery_fixture("7002", true))
+    for i in 1..32 {
+        let peer = discovery_new(discovery_fixture("${7001 + i}", true))
+        assert share_gossip(mut a, mut peer, 0)
+    }
+    a.rumors.clear()
+    for turn in 0..32 {
+        for i in 2..10 {
+            a.members[i].incarnation = a.members[i].incarnation + 1
+            announce(mut a, i)
+        }
+        assert share_gossip(mut late, mut a, turn)
+    }
+    assert late.members.len() == a.members.len()
+    assert discovered(late).len() == 31
+}
+
+test "SWIM: an explicit join prioritizes its peer once and retirement cancels the pending round" {
+    let (a, b, c) = swim_trio()
+    assert discovery_rpc(mut a, ["join", c.members[0].peer.clone()]).ok
+    assert swim_next(mut a) == 2 && swim_next(mut a) == 1
+    miss_probe(mut a, 1, 0)
+    let now = 4000000000u64
+    let calls = swim_step(mut a, [], now)
+    assert a.members[1].state == "unreachable" && calls[0].ping.target == b.members[0].peer
+    let .Respond { reply } = swim_receive(mut b, calls[0].ping, now, true) else { assert false; return }
+    assert discovery_rpc(mut a, ["retire", b.members[0].peer.clone()]).ok
+    assert swim_step(mut a, [], now + 1).is_empty() && a.active.is_none()
+    swim_result(mut a, calls[0], reply, now + 2)
+    assert a.stats.direct_acks == 0 && a.members[1].state == "retired"
+    assert swim_next(mut a) == 2
+}
+
+test "SWIM: retirement gossip cannot override a healthy peer or shorten its suspicion" {
+    let (a, b, c) = swim_trio()
+    let peer = b.members[0].peer.clone()
+    let i = discovery_index(c, peer)
+    miss_probe(mut a, 1, 0)
+    swim_expire(mut a, 4000000000)
+    assert discovery_rpc(mut a, ["retire", peer.clone()]).ok
+    c.contacts_dirty = false
+    assert share_gossip(mut c, mut b, 4000000001)
+    assert share_gossip(mut c, mut a, 4000000002)
+    assert c.members[i].state == "alive" && !c.contacts_dirty
+    miss_probe(mut c, i, 4000000003)
+    let deadline = c.suspicions.get(i)?.deadline
+    assert share_gossip(mut c, mut a, deadline - 1)
+    assert c.members[i].state == "suspect" && !c.contacts_dirty
+    assert c.suspicions.get(i)?.deadline == deadline
+    swim_expire(mut c, deadline)
+    assert c.members[i].state == "unreachable"
+    assert share_gossip(mut c, mut a, deadline + 1)
+    assert c.members[i].state == "retired" && c.contacts_dirty
+}
+
+test "SWIM: a delayed retirement cannot retire a newer incarnation even after a second outage" {
+    let (a, b, c) = swim_trio()
+    let peer = b.members[0].peer.clone()
+    let i = discovery_index(c, peer)
+    miss_probe(mut a, 1, 0)
+    swim_expire(mut a, 4000000000)
+    assert discovery_rpc(mut a, ["retire", peer.clone()]).ok
+    b.members[0].incarnation = 7
+    assert share_gossip(mut c, mut b, 4000000001)
+    assert share_gossip(mut c, mut a, 4000000002)
+    assert c.members[i].state == "alive" && c.members[i].incarnation == 7
+    miss_probe(mut c, i, 4000000003)
+    swim_expire(mut c, 8000000000)
+    assert share_gossip(mut c, mut a, 8000000001)
+    assert c.members[i].state == "unreachable" && c.members[i].incarnation == 7
+    assert share_gossip(mut b, mut c, 8000000002)
+    assert share_gossip(mut c, mut b, 8000000003)
+    assert c.members[i].state == "alive" && c.members[i].incarnation == 8
+}
+
+test "SWIM: configured seeds block local and gossiped retirement until removed" {
+    let (a, b, c) = swim_trio()
+    let seed = b.members[0].peer.clone()
+    let other = a.members[0].peer.clone()
+    let i = discovery_index(c, seed)
+    let j = discovery_index(c, other)
+    assert discovery_configure(mut c, [seed.clone()])
+    miss_probe(mut a, 1, 0)
+    swim_expire(mut a, 4000000000)
+    assert discovery_rpc(mut a, ["retire", seed.clone()]).ok
+    miss_probe(mut c, i, 0)
+    swim_expire(mut c, 4000000000)
+    assert share_gossip(mut c, mut a, 4000000001)
+    assert c.members[i].state == "unreachable"
+    miss_probe(mut c, j, 4000000002)
+    swim_expire(mut c, 8000000000)
+    assert !discovery_rpc(mut c, ["retire", other.clone(), seed.clone()]).ok
+    assert c.members[i].state == "unreachable" && c.members[j].state == "unreachable"
+    assert discovery_configure(mut c, [])
+    assert share_gossip(mut c, mut a, 8000000001)
+    assert c.members[i].state == "retired"
+    assert discovery_rpc(mut c, ["retire", seed.clone()]).ok
+}
+
+test "SWIM: joins, members and observers reject wildcard contacts before merging" {
+    let (a, b, c) = swim_trio()
+    let wildcard = "0.0.0.0:7004"
+    let before = discovery_status(c)
+    assert !discovery_rpc(mut c, ["join", wildcard.clone()]).ok
+    let change = SwimUpdate { member: b.members[0].clone(), observer: wildcard.clone() }
+    change.member.state = "suspect"
+    let ping = swim_ping(mut a, 1, c.members[0].peer, c.members[0].peer)
+    ping.gossip.updates = [move change]
+    let .Respond { reply: observer } = swim_receive(mut c, ping, 1, true) else { assert false; return }
+    assert !observer.ok
+    ping.gossip.updates[0].member.peer = wildcard.clone()
+    ping.gossip.updates[0].member.state = "retired"
+    ping.gossip.updates[0].observer = ""
+    let .Respond { reply: retired } = swim_receive(mut c, ping, 2, true) else { assert false; return }
+    assert !retired.ok && discovery_status(c) == before
+}

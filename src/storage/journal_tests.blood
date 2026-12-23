@@ -50,7 +50,7 @@ test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas
         assert c.raft.commit == 256 && c.state.leases == 1
         assert recover(mut c)?.ok
         assert c.raft.commit == 256 && c.state.leases == 1
-        assert raft_change(mut b.raft, [replica_id(config), replica_id(other)]) > 0
+        assert raft_change(mut b.raft, [replica_id(config), replica_id(other)], .None) > 0
         b.raft.prefix.insert(replica_id(other), 256)
         for _ in 0..3 { raft_exchange(mut b.raft, mut c.raft)? }
         assert b.raft.commit == 261
@@ -234,6 +234,32 @@ test "a well-encoded snapshot with contradictory membership cannot replace durab
     }
 }
 
+test "a stable snapshot cannot strand an unfinished membership request" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        let b = discovery_fixture("7002", false)
+        let .Some(request) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "add"])
+            else { assert false; return }
+        let base = Base { index: 10, term: 2, voters: [replica_id(c)], retired: [] }
+        let state = new_state()
+        state.pending_change = .Some(PendingMembership { key: move request.key, target: [replica_id(c), replica_id(b)] })
+        let data = std.json.encode(Snapshot { base: base.clone(), state })
+        let chunk = SnapshotChunk {
+            leader: "leader", term: 2, index: base.index, digest: file_digest(data),
+            offset: 0, total: data.len(), data: std.enc.base64_str(data, .Standard),
+        }
+        assert !receive_snapshot(mut n, chunk)?.ok
+        assert n.raft.commit == 0 && n.state.pending_change.is_none()
+        assert !std.sys.Fs.exists(segment_path(c, base.index, 0))?
+        // Bypass the receiver to exercise recovery from a checksummed but
+        // inconsistent local checkpoint.
+        install(mut n, base, data)?
+        assert recover(mut n)?.body == "wrong checkpoint"
+    }
+}
+
 test "missing replica head cannot bootstrap and an unpublished segment is ignored" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
@@ -311,7 +337,7 @@ test "background checkpoint retains concurrent writes and membership entries acr
         let _ = replay(mut n)?
         let .Some(snap) = capture(n) else { assert false; return }
         let _ = raft_submit(mut n.raft, std.json.encode(order_request("late", "camera")))
-        let _ = raft_change(mut n.raft, [replica_id(c), "127.0.0.1:30001"])
+        let _ = raft_change(mut n.raft, [replica_id(c), "127.0.0.1:30001"], .None)
         persist(mut n)?
         let _ = replay(mut n)?
         let prepared = prepare(c, snap)?

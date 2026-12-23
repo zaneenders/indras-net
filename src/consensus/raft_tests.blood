@@ -24,6 +24,22 @@ test "Raft bootstrap and restart retain data and clear leadership" {
     assert restored.commit == 3
 }
 
+test "Raft rejects invalid reservations and request IDs on ordinary entries" {
+    let r = raft_new("a", ["a"])
+    raft_elect(mut r)
+    let before = raft_save(r)
+    for key in [
+        ChangeKey { id: "", command: "command" },
+        ChangeKey { id: "session:s:1", command: "command" },
+        ChangeKey { id: "valid", command: "" },
+    ] {
+        assert raft_change(mut r, ["a", "b"], .Some(key.clone())) == 0
+        assert raft_save(r) == before
+    }
+    r.log[0].change = .Some(ChangeKey { id: "one", command: "command" })
+    assert (try raft_load(raft_save(r))).is_err()
+}
+
 test "Raft quorum, election and overwrite an isolated leader's speculative suffix" {
     let initial: Vec<str> = ["a", "b", "c"]
     let a = raft_new("a", initial)
@@ -114,10 +130,10 @@ test "Raft joint configuration requires both majorities until stable" {
     raft_elect(mut a)
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut b)?
-    assert raft_change(mut a, []) == 0
-    assert raft_change(mut a, ["a", "a"]) == 0
-    assert raft_change(mut a, ["a", "d", "e"]) == 2
-    assert raft_change(mut a, ["a", "b"]) == 0
+    assert raft_change(mut a, [], .None) == 0
+    assert raft_change(mut a, ["a", "a"], .None) == 0
+    assert raft_change(mut a, ["a", "d", "e"], .None) == 2
+    assert raft_change(mut a, ["a", "b"], .None) == 0
     assert raft_submit(mut a, "busy") == 0
     raft_exchange(mut a, mut b)?
     assert a.commit == 2
@@ -192,7 +208,7 @@ test "Raft cannot restore a different founding quorum or a retired checkpoint vo
 test "Raft adding a missing learner times out without requiring its vote" {
     let a = raft_new("a", ["a"])
     raft_elect(mut a)
-    assert raft_change(mut a, ["a", "b"]) == 2
+    assert raft_change(mut a, ["a", "b"], .None) == 2
     let restored = raft_load(raft_save(a))?
     assert restored.learners.contains("b")
     for _ in 0..20 { raft_tick(mut a) }
@@ -206,10 +222,10 @@ test "Raft leader removal finalizes under new majority then steps down" {
     let a = raft_new("a", ["a"])
     let b = raft_new("b", ["a"])
     raft_elect(mut a)
-    assert raft_change(mut a, ["a", "b"]) == 2
+    assert raft_change(mut a, ["a", "b"], .None) == 2
     for _ in 0..3 { raft_exchange(mut a, mut b)? }
     assert a.commit == 4
-    assert raft_change(mut a, ["b"]) == 5
+    assert raft_change(mut a, ["b"], .None) == 5
     raft_exchange(mut a, mut b)?
     assert a.leader == "a"
     raft_exchange(mut a, mut b)?
@@ -222,7 +238,7 @@ test "Raft leader removal finalizes under new majority then steps down" {
     assert b.retired.contains("a")
     let restored = raft_load(raft_save(b))?
     assert restored.retired.contains("a")
-    assert raft_change(mut b, ["a", "b"]) == 0
+    assert raft_change(mut b, ["a", "b"], .None) == 0
 }
 
 test "Raft rejects impossible replication progress before counting a read quorum" {
@@ -310,7 +326,7 @@ test "Raft committed prefixes resist conflicting requests and stale acknowledgme
     let stale = raft_receive(mut b, raft_request(a, "b"))?
     let request = RaftRequest {
         id: "c", term: 3, election: false, prev: 1, prev_term: 1, commit: 2,
-        entries: [RaftEntry { term: 3, payload: "replaced", voters: [], old: [], target: [] }],
+        entries: [RaftEntry { term: 3, payload: "replaced", voters: [], old: [], target: [], change: .None }],
     }
     let response = raft_receive(mut b, std.json.encode(request))?
     assert !std.json.decode<RaftReply>(response)?.success
@@ -329,7 +345,7 @@ test "Raft restored joint elections need a quorum in both configurations" {
     raft_elect(mut a)
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut b)?
-    assert raft_change(mut a, ["a", "d"]) == 2
+    assert raft_change(mut a, ["a", "d"], .None) == 2
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut d)?
     assert d.learners.contains("d") && !can_campaign(d, probe(a), false)
@@ -359,7 +375,7 @@ test "Raft restored joint elections need a quorum in both configurations" {
 test "writes can commit while a learner is unavailable" {
     let a = raft_new("a", ["a"])
     raft_elect(mut a)
-    assert raft_change(mut a, ["a", "b"]) > 0
+    assert raft_change(mut a, ["a", "b"], .None) > 0
     assert raft_submit(mut a, "available") == 3
     assert a.commit == 3
     let b = raft_new("b", ["a"])

@@ -1,0 +1,94 @@
+namespace indra
+
+enum SwimAnswer {
+    Respond { reply: Reply },
+    Relay { requester: str, call: SwimCall },
+}
+
+fn swim_reply(mut d: Discovery, sequence: u64, peer: str, target: str, move witness: Option<Member>) -> Reply {
+    let ack = SwimAck {
+        sequence, to: peer.clone(), target: target.clone(),
+        gossip: swim_gossip(mut d, peer, target), witness: move witness,
+    }
+    success(std.json.encode(ack))
+}
+
+fn swim_receive(mut d: Discovery, ping: SwimPing, now: u64, can_relay: bool) -> SwimAnswer {
+    if ping.sequence == 0 || ping.to != d.members[0].peer || !valid_swim_gossip(d, ping.gossip) {
+        return .Respond { reply: failure("invalid SWIM ping") }
+    }
+    let sender = ping.gossip.sender.peer
+    let relay = ping.to != ping.target
+    if relay {
+        // Require an independently known destination before considering
+        // the request's gossip. Never relay to the requester or to ourselves.
+        let i = discovery_index(d, ping.target)
+        if !can_relay || sender == ping.target || i == d.members.len() || d.members[i].state == "retired" {
+            return .Respond { reply: failure("SWIM relay unavailable") }
+        }
+    }
+    swim_merge(mut d, ping.gossip, now)
+    if !relay {
+        return .Respond { reply: swim_reply(mut d, ping.sequence, sender, ping.target, .None) }
+    }
+    let i = discovery_index(d, ping.target)
+    if d.members[i].state == "retired" {
+        return .Respond { reply: failure("peer retired") }
+    }
+    d.stats.relays = d.stats.relays + 1
+    let outgoing = swim_ping(mut d, ping.sequence, ping.target, ping.target)
+    .Relay {
+        requester: sender.clone(),
+        call: SwimCall { ping: move outgoing, deadline: now.saturating_add(swim_timeout(d)) },
+    }
+}
+
+fn swim_decode_ack(d: Discovery, ping: SwimPing, reply: Reply) -> Option<SwimAck> {
+    if !reply.ok { return .None }
+    let .Ok(ack) = try std.json.decode<SwimAck>(reply.body) else { return .None }
+    if ack.to != d.members[0].peer || ack.target != ping.target || ack.sequence != ping.sequence ||
+        ack.gossip.sender.peer != ping.to || !valid_swim_gossip(d, ack.gossip) { return .None }
+    if ack.witness is .Some(m) {
+        if ping.to == ping.target || m.peer != ping.target || m.state != "alive" || !valid_swim_member(m) {
+            return .None
+        }
+    }
+    .Some(move ack)
+}
+
+// A helper passes back only a matching direct response from the target.
+// Its own cached opinion of that target cannot satisfy an indirect probe.
+fn swim_relay_result(mut d: Discovery, call: SwimCall, reply: Reply, now: u64) -> Option<Member> {
+    if now >= call.deadline || call.ping.to != call.ping.target { return .None }
+    let .Some(ack) = swim_decode_ack(d, call.ping, reply) else { return .None }
+    swim_merge(mut d, ack.gossip, now)
+    .Some(move ack.gossip.sender)
+}
+
+fn swim_result(mut d: Discovery, call: SwimCall, reply: Reply, now: u64) {
+    let ping = call.ping
+    let .Some(round) = d.active else { return }
+    let indirect = ping.to != ping.target
+    if ping.sequence != d.stats.probes || now >= round.deadline || ping.target != d.members[round.target].peer ||
+        (indirect && (!round.helpers.contains(ping.to) || round.nacks.contains(ping.to))) { return }
+    let .Some(ack) = swim_decode_ack(d, ping, reply) else { return }
+    if indirect && ack.witness.is_none() {
+        let .Some(r) = std.mem.replace(mut d.active, .None) else { return }
+        r.nacks.push(ping.to.clone())
+        d.active = .Some(move r)
+        swim_merge(mut d, ack.gossip, now)
+        return
+    }
+    let target = round.target
+    let observed = if ack.witness is .Some(w) { w.clone() } else { ack.gossip.sender.clone() }
+    if observed.incarnation < d.members[target].incarnation || d.members[target].state == "retired" { return }
+    swim_merge(mut d, ack.gossip, now)
+    if indirect {
+        swim_learn(mut d, observed, "", now)
+        d.stats.indirect_acks = d.stats.indirect_acks + 1
+    } else {
+        d.stats.direct_acks = d.stats.direct_acks + 1
+    }
+    d.active = .None
+    if d.stats.health > 0 { d.stats.health = d.stats.health - 1 }
+}

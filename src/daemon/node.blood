@@ -53,12 +53,13 @@ fn status(n: Node) -> Reply needs { std.sys.Clock } {
     }))
 }
 
-
 fn apply_next(mut n: Node) -> Reply fails { std.json.Bad } {
-    let entry = n.raft.log[n.applied - n.raft.base.index].payload.clone()
+    let entry = n.raft.log[n.applied - n.raft.base.index]
     let result = success("ok")
-    if !entry.is_empty() {
-        let args = std.json.decode<Vec<str>>(entry)?
+    if !entry.voters.is_empty() {
+        apply_membership(mut n.state, entry)?
+    } else if !entry.payload.is_empty() {
+        let args = std.json.decode<Vec<str>>(entry.payload)?
         n.state.revision = n.applied
         result = apply(mut n.state, args)
     }
@@ -75,29 +76,6 @@ fn replay(mut n: Node) -> Reply fails { std.json.Bad } {
 fn reset_election(mut n: Node) needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
     let bytes = std.sys.Random.bytes(1)?
     n.election = std.sys.Clock.now() + 900000000 + bytes[0].to_u64() * 4000000
-}
-
-
-fn membership(mut r: Raft, scope_id: str, args: Vec<str>) -> u64 needs { std.sys.Net, std.sys.Clock } {
-    if args.len() < 3 || !valid_peer(args[2]) { return 0 }
-    let add = args[1] == "add-node"
-    let retiring = if add { option(args, "--replace", "") } else { args[2].clone() }
-    let remove = voter_at(r, retiring)
-    if !retiring.is_empty() && remove.is_empty() { return 0 }
-    if add && args[2] != retiring && !voter_at(r, args[2]).is_empty() { return 0 }
-    let voters: Vec<str> = []
-    for peer in r.voters {
-        if peer != remove { voters.push(peer.clone()) }
-    }
-    if add {
-        if args[2] == replica_endpoint(r.id) { return 0 }
-        let reply = exchange(scope_id, args[2], ["replica"], 500000000) ?? failure("offline")
-        let parts = reply.body.split("@")
-        if !reply.ok || parts.len() != 2 || parts[0] != args[2] || !file_id(parts[1]) ||
-            reply.body == remove { return 0 }
-        voters.push(move reply.body)
-    }
-    raft_change(mut r, voters)
 }
 
 fn transact(mut n: Node, args: Vec<str>) -> Reply
@@ -127,12 +105,7 @@ fn transact(mut n: Node, args: Vec<str>) -> Reply
         let responses = commit_group(mut n, [move data])?
         return responses[0].clone()
     }
-    let index = membership(mut n.raft, binding(n.config), args)
-    if index == 0 { return failure("invalid or pending membership change") }
-    persist(mut n)?
-    let entry = n.raft.log[n.raft.config_index - n.raft.base.index - 1]
-    let target = if entry.target.is_empty() { entry.voters.clone() } else { entry.target.clone() }
-    success(std.json.encode(Change { term: n.raft.term, index, target }))
+    membership(mut n, args)?
 }
 
 fn commit_group(mut n: Node, commands: Vec<str>) -> Vec<Reply>
@@ -164,7 +137,7 @@ fn commit_group(mut n: Node, commands: Vec<str>) -> Vec<Reply>
 }
 
 fn redirect_to_replica(n: Node) -> Reply {
-    let candidates: Vec<str> = if n.config.client { [n.config.seed.clone()] } else { voter_endpoints(n.raft.voters) }
+    let candidates: Vec<str> = if n.config.client { n.config.seeds.clone() } else { voter_endpoints(n.raft.voters) }
     for member in n.discovery.members {
         if member.peer != n.config.peer && member.state == "alive" && member.services.contains("raft") &&
             (n.config.client || candidates.contains(member.peer)) {
@@ -213,23 +186,31 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
         let _ = replay(mut n)?
         return success(answer)
     }
+    // The initiating leader may have removed itself. Poll its applied
+    // receipt directly even when it can no longer accept a proposal.
+    if args[0] == "membership-result" {
+        let .Some(request) = parse_change(args) else { return failure("invalid membership query") }
+        return change_result(n, request.key) ?? failure(CHANGE_UNCONFIRMED)
+    }
     if args[0] == "reload" { return reload(mut n) }
     if args[0] == "discovery" || args[0] == "join" || args[0] == "retire" {
-        if args[0] == "discovery" { return discovery_rpc(mut n.discovery, n.config, args) }
+        if args[0] == "discovery" { return discovery_rpc(mut n.discovery, args) }
         let previous = n.discovery.clone()
-        let result = discovery_rpc(mut n.discovery, n.config, args)
+        let result = discovery_rpc(mut n.discovery, args)
         if result.ok && (try save_members(n)).is_err() {
             n.discovery = move previous
             return failure("could not persist contacts")
         }
+        if result.ok { n.discovery.contacts_dirty = false }
         return result
     }
     if args[0] == "peers" { return success(std.json.encode(peers(n))) }
     if args[0] == "status" || args[0] == "health" || args[0] == "services" ||
         (args[0] == "store" && (args.get(1) ?? "") == "status") { return status(n) }
     if args[0] != "store" && args[0] != "jobs" && args[0] != "catalog" { return failure("unknown command") }
-    // Removed replicas stop receiving heartbeats but may still be a client's seed.
-    if n.config.client || (n.raft.leader.is_empty() && n.raft.config_index > 0 && !raft_voter(n.raft, n.raft.id)) {
+    // An outgoing voter can stop receiving heartbeats at the joint entry.
+    // With no known leader, route requests to the surviving voters.
+    if n.config.client || (n.raft.leader.is_empty() && n.raft.config_index > 0 && !n.raft.voters.contains(n.raft.id)) {
         return redirect_to_replica(n)
     }
     if args[0] == "store" && args.len() == 3 && args[1] == "transfer" {

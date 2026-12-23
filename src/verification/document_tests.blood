@@ -1,0 +1,84 @@
+namespace indra
+
+test "document conditions compare nested dictionaries and preserve array order and scalar types" {
+    let s = new_state()
+    let original = r#"{"x":[{"a":null,"b":true},2],"y":9007199254740993}"#
+    assert apply(mut s, ["store", "put", "doc", original.clone(), "--json", "--request-id", "put"]).ok
+    let batch = StoreBatch {
+        conditions: [StoreRow { key: "doc", value: .Some(original.clone()), document: true }],
+        writes: [StoreRow { key: "accepted", value: .Some("yes"), document: false }],
+        jobs: [std.json.decode<Submission>(sample_job())?],
+    }
+    let different = [
+        r#"{"x":[2,{"a":null,"b":true}],"y":9007199254740993}"#,
+        r#"{"x":[{"a":null,"b":1},2],"y":9007199254740993}"#,
+        r#"{"x":[{"b":true},2],"y":9007199254740993}"#,
+        r#"{"x":[{"a":null,"b":true}],"y":9007199254740993}"#,
+        r#"{"x":[{"b":true,"c":null},2],"y":9007199254740993}"#,
+        r#"{"x":[{"a":null,"b":true},2],"y":9007199254740992}"#,
+    ]
+    for i in 0..different.len() {
+        batch.conditions[0].value = .Some(different[i].clone())
+        let reply = apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "negative-$i"])
+        assert !reply.ok && reply.body == "Condition failed"
+        assert !apply(mut s, ["store", "get", "accepted"]).ok && !s.jobs.contains("j")
+    }
+    batch.conditions[0].value = .Some(r#"{"y":9007199254740993,"x":[{"b":true,"\u0061":null},2]}"#)
+    let cmd: Vec<str> = ["store", "batch", std.json.encode(batch), "--request-id", "success"]
+    let accepted = apply(mut s, cmd)
+    assert accepted.ok && s.jobs.contains("j")
+    let restored = std.json.decode<State>(std.json.encode(s))?
+    assert apply(mut restored, cmd).body == accepted.body
+    assert apply(mut restored, ["store", "get", "accepted"]).body == "yes"
+    assert restored.queue_depths.get("pack")? == 1
+}
+
+test "document conditions validate types and retain every duplicate occurrence" {
+    let s = new_state()
+    let raw = r#"{"b":1,"a":2,"b":3}"#
+    let row = StoreRow { key: "doc", value: .Some(raw), document: true }
+    let batch = StoreBatch { conditions: [], writes: [row.clone()], jobs: [] }
+    assert write_batch(mut s, std.json.encode(batch), "created").ok
+    batch.writes = []
+    batch.conditions = [row.clone()]
+    batch.conditions[0].document = false
+    assert !write_batch(mut s, std.json.encode(batch), "wrong type").ok
+    batch.conditions[0].document = true
+    for bad in ["[]", "{"] {
+        batch.conditions[0].value = .Some(bad.clone())
+        assert write_batch(mut s, std.json.encode(batch), "invalid").body == "Invalid condition"
+    }
+    for changed in [r#"{"a":2,"b":3}"#, r#"{"a":2,"b":3,"b":1}"#] {
+        batch.conditions[0].value = .Some(changed.clone())
+        assert !write_batch(mut s, std.json.encode(batch), "different").ok
+    }
+    batch.conditions[0].value = .Some(r#"{"a":2,"b":1,"b":3}"#)
+    assert write_batch(mut s, std.json.encode(batch), "reordered").ok
+}
+
+test "verification: document conditions accept key permutations and reject changed values" (seed: u64) {
+    verify.property(name: "document equality", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+        let fields: Vec<str> = []
+        let n = 2 + t.pick(15)
+        for i in 0..n {
+            fields.push("\"key-$i\":[${t.pick(1000)},null]")
+        }
+        let value = "{\"items\":[{${std.text.join(fields, ",")}}]}"
+        let s = new_state()
+        if !apply(mut s, ["store", "put", "doc", value, "--json", "--request-id", "put"]).ok { return false }
+        for i in 1..n { fields.swap(i, t.pick(i + 1)) }
+        let batch = StoreBatch {
+            conditions: [StoreRow { key: "doc", value: .None, document: true }],
+            writes: [StoreRow { key: "result", value: .Some("changed"), document: false }], jobs: [],
+        }
+        let changed = t.pick(n)
+        let saved = fields[changed].clone()
+        for attempt in 0..2 {
+            fields[changed] = if attempt == 0 { saved.replace("null", "false") } else { saved.clone() }
+            batch.conditions[0].value = .Some("{\"items\":[{${std.text.join(fields, ",")}}]}")
+            let reply = apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "batch-$attempt"])
+            if reply.ok != (attempt == 1) || s.data.read("result").is_some() != reply.ok { return false }
+        }
+        true
+    }
+}

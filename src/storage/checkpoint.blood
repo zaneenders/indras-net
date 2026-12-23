@@ -6,7 +6,7 @@ struct Prepared { base: Base, data: str, digest: str }
 
 fn capture(n: Node) -> Option<Snapshot> {
     if n.raft.log.len() < CHECKPOINT_INTERVAL || n.applied != raft_last(n.raft) ||
-        !n.raft.old.is_empty() || !n.raft.learners.is_empty() { return .None }
+        !n.raft.old.is_empty() || !n.raft.learners.is_empty() || n.state.pending_change.is_some() { return .None }
     let base = Base {
         index: n.applied, term: raft_term_at(n.raft, n.applied),
         voters: n.raft.voters.clone(), retired: n.raft.retired.clone(),

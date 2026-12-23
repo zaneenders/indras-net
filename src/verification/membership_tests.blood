@@ -4,7 +4,7 @@ test "admission waits until the learner has every entry before the joint configu
     let a = raft_new("a", ["a"])
     let b = raft_new("b", ["a"])
     raft_elect(mut a)
-    assert raft_change(mut a, ["a", "b"]) == 2
+    assert raft_change(mut a, ["a", "b"], .None) == 2
     for i in 0..72 { assert raft_submit(mut a, "write-$i") == i + 3 }
     raft_exchange(mut a, mut b)?
     assert raft_last(b) == 64 && a.commit == 74
@@ -23,7 +23,7 @@ test "crash: a lost joint append can be recovered before the first two-voter ele
         let b = fixture_node(target)
         let voters: Vec<str> = [a.raft.id.clone(), b.raft.id.clone()]
         raft_elect(mut a.raft)
-        assert raft_change(mut a.raft, voters) == 2
+        assert raft_change(mut a.raft, voters, .None) == 2
         assert raft_submit(mut a.raft, std.json.encode(order_request("prior", "books"))) == 3
         persist(mut a)?
         raft_exchange(mut a.raft, mut b.raft)?
@@ -73,7 +73,7 @@ test "crash: a successor can recover the final configuration from an outgoing le
     raft_elect(mut a)
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut b)?
-    assert raft_change(mut a, ["b"]) == 2
+    assert raft_change(mut a, ["b"], .None) == 2
     raft_exchange(mut a, mut b)?
     a = raft_load(raft_save(a))?
     b = raft_load(raft_save(b))?
@@ -110,7 +110,7 @@ test "exhaustive: all joint quorum subsets after restart for votes and commits" 
     raft_elect(mut a)
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut b)?
-    assert raft_change(mut a, ["a", "d", "e"]) == 2
+    assert raft_change(mut a, ["a", "d", "e"], .None) == 2
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut d)?
     raft_exchange(mut a, mut e)?

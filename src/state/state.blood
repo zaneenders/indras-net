@@ -7,6 +7,9 @@ const RECEIPT_BYTES: u64 = 16777216
 struct Receipt { command: str, reply: Reply }
 
 @derive(std.Json)
+struct PendingMembership { key: ChangeKey, target: Vec<str> }
+
+@derive(std.Json)
 pub struct State {
     data: Page,
     catalog: Map<str, u64>,
@@ -16,6 +19,7 @@ pub struct State {
     queue_limits: Map<str, u64>,
     queue_leases: Map<str, u64>,
     receipts: Map<str, Receipt>,
+    pending_change: Option<PendingMembership>,
     receipt_ids: Vec<str>,
     receipt_front: u64,
     receipt_bytes: u64,
@@ -30,7 +34,7 @@ pub fn new_state() -> State {
         jobs: JobStore.new(),
         queue_depths: Map.new(),
         sessions: Map.new(), queue_limits: Map.new(), queue_leases: Map.new(),
-        receipts: Map.new(),
+        receipts: Map.new(), pending_change: .None,
         receipt_ids: [], receipt_front: 0, receipt_bytes: 0,
         leases: 0,
         revision: 0,
@@ -134,12 +138,23 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     let operation = args.slice(0, cut)
     if end < n { operation.push("--json") }
     let command = std.json.encode(operation)
-    if s.receipts.get_view(id) is .Some(saved) {
-        if saved.command != command { return failure("Request ID already used for a different command") }
-        return saved.reply.clone()
-    }
+    if s.pending_change is .Some(pending) && pending.key.id == id { return failure(REQUEST_CONFLICT) }
+    if saved_result(s, id, command) is .Some(reply) { return move reply }
     s.revision = s.revision + 1
     let reply = write_state(mut s, operation, id)
+    save_result(mut s, id, move command, move reply)
+}
+
+const REQUEST_CONFLICT: str = "Request ID already used for a different command"
+
+fn saved_result(s: State, id: str, command: str) -> Option<Reply> {
+    let .Some(saved) = s.receipts.get_view(id) else { return .None }
+    if saved.command != command { return .Some(failure(REQUEST_CONFLICT)) }
+    .Some(saved.reply.clone())
+}
+
+// Ordinary writes and membership changes share a bounded receipt namespace.
+fn save_result(mut s: State, id: str, move command: str, move reply: Reply) -> Reply {
     let cost = id.len() + command.len() + reply.body.len()
     while s.receipts.len() > 0 && (s.receipts.len() >= RECEIPT_LIMIT || s.receipt_bytes + cost > RECEIPT_BYTES) {
         let key = std.mem.replace(mut s.receipt_ids[s.receipt_front], "")
@@ -151,6 +166,6 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     if tail == s.receipt_ids.len() { s.receipt_ids.push(id.clone()) }
     else { s.receipt_ids[tail] = id.clone() }
     s.receipt_bytes = s.receipt_bytes + cost
-    s.receipts.insert(id.clone(), Receipt { command, reply: reply.clone() })
-    reply
+    s.receipts.insert(id.clone(), Receipt { command: move command, reply: reply.clone() })
+    move reply
 }

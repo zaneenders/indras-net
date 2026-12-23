@@ -1,0 +1,209 @@
+namespace indra
+
+priv fn acknowledge_change(mut r: Raft, id: str, index: u64) fails { std.json.Bad } {
+    let ack = RaftReply { id: id.clone(), term: r.term, election: index == 0, success: true, through: index }
+    raft_reply(mut r, id, std.json.encode(ack))?
+}
+
+// Choose any nonempty proper subset and send duplicate acknowledgements
+// in different orders. Count both quorums independently of Raft's match map.
+priv fn drop_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.IoError } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let voters: Vec<str> = []
+        let survivors: Vec<str> = []
+        let removed: Vec<str> = []
+        let delivery: Vec<u64> = []
+        let count = 3 + t.pick(6)
+        let mask = 1 + t.pick((1u64 << count) - 2)
+        for i in 0..count {
+            let id = replica_id(discovery_fixture("${7001 + i}", false))
+            voters.push(id.clone())
+            if mask & (1u64 << i) == 0 { survivors.push(id.clone()) } else { removed.push(id.clone()) }
+            if i > 0 { delivery.push(i) }
+        }
+        n.raft = raft_new(replica_id(c), voters)
+        raft_elect(mut n.raft)
+        for i in delivery { acknowledge_change(mut n.raft, voters[i], 0)? }
+        for i in delivery { acknowledge_change(mut n.raft, voters[i], 1)? }
+        let _ = replay(mut n)?
+        if n.applied != 1 { return false }
+        create_replica(c)?
+        let args: Vec<str> = ["store", "drop-node", "--request-id", "drop"]
+        for id in removed { args.push(replica_endpoint(id)) }
+        let invalid = args.clone()
+        invalid.push(if t.pick(2) == 0 { args[4].clone() } else { "127.0.0.1:9000" })
+        if membership(mut n, invalid)?.ok || raft_last(n.raft) != 1 { return false }
+        if membership(mut n, args)?.body != CHANGE_PENDING { return false }
+        for i in 4..args.len() { args.swap(i, 4 + t.pick(i - 3)) }
+        if membership(mut n, args)?.body != CHANGE_PENDING || raft_last(n.raft) != 2 ||
+            n.raft.old != voters || n.raft.voters != survivors { return false }
+        for i in 1..delivery.len() { delivery.swap(i, t.pick(i + 1)) }
+        let old = 1u64
+        let new = if survivors.contains(n.raft.id) { 1u64 } else { 0u64 }
+        for i in delivery {
+            old = old + 1
+            if survivors.contains(voters[i]) { new = new + 1 }
+            let joint = old > count / 2 && new > survivors.len() / 2
+            for _ in 0..(1 + t.pick(3)) {
+                acknowledge_change(mut n.raft, voters[i], 2)?
+                let _ = replay(mut n)?
+                if (n.raft.commit >= 2) != joint || n.state.receipts.contains("drop") != (n.raft.commit == 3) {
+                    return false
+                }
+            }
+        }
+        for i in delivery {
+            if survivors.contains(voters[i]) { acknowledge_change(mut n.raft, voters[i], 3)? }
+        }
+        let _ = replay(mut n)?
+        if n.raft.commit != 3 || n.raft.retired != removed || n.state.pending_change.is_some() { return false }
+        let result = membership(mut n, args)?
+        if !result.ok || std.json.decode<Vec<str>>(result.body)? != voter_endpoints(survivors) { return false }
+        let other: Vec<str> = ["store", "add-node", "127.0.0.1:9000", "--request-id", "drop"]
+        membership(mut n, other)?.body == REQUEST_CONFLICT && raft_last(n.raft) == 3
+    }
+}
+
+test "verification: multi-voter removal commits once under reordered duplicate replies" (seed: u64) {
+    verify.property(name: "atomic voter removal", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
+        drop_schedule(mut t) ?? false
+    }
+}
+
+// A reservation has to survive the same crashes as the learner's entry.
+// Complete or abort admission, then lose the response and retry after a
+// further configuration change. The first reply must remain unchanged.
+priv fn receipt_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv } {
+        let c = discovery_fixture("7001", false)
+        let b = discovery_fixture("7002", false)
+        let other = replica_raft(b)
+        let n = fixture_node(c)
+        create_replica(c)?
+        raft_elect(mut n.raft)
+        let id = "admit-${t.pick(1024)}"
+        let add: Vec<str> = ["store", "add-node", b.peer.clone(), "--request-id", id.clone()]
+        let conflict: Vec<str> = ["store", "drop-node", b.peer.clone(), "--request-id", id.clone()]
+        let write: Vec<str> = ["store", "put", "x", "invalid", "--request-id", id.clone()]
+        let .Some(request) = parse_change(add) else { return false }
+        let .Some(voters) = change_target(n.raft, request, other.id) else { return false }
+        if raft_change(mut n.raft, voters, .Some(request.key.clone())) != 2 { return false }
+        for step in 0..(1 + t.pick(5)) {
+            persist(mut n)?
+            if t.pick(2) == 0 {
+                std.sim.Disk.crash(0)
+                if !recover(mut n)?.ok { return false }
+                raft_elect(mut n.raft)
+            }
+            let _ = replay(mut n)?
+            let end = raft_last(n.raft)
+            if membership(mut n, add)?.body != CHANGE_PENDING || membership(mut n, conflict)?.body != REQUEST_CONFLICT ||
+                raft_last(n.raft) != end || !n.state.receipts.is_empty() { return false }
+            if raft_submit(mut n.raft, std.json.encode(write)) == 0 || replay(mut n)?.body != REQUEST_CONFLICT ||
+                n.state.data.read("x").is_some() { return false }
+        }
+        let admit = t.pick(2) == 1
+        if admit {
+            for _ in 0..t.pick(4) {
+                let msg = raft_request(n.raft, other.id)
+                let _ = raft_receive(mut other, msg)?
+            }
+            for _ in 0..6 {
+                raft_exchange(mut n.raft, mut other)?
+                let _ = replay(mut n)?
+                if n.state.receipts.contains(id) { break }
+                if membership(mut n, add)?.body != CHANGE_PENDING { return false }
+            }
+            if n.raft.voters != voters || !n.state.receipts.contains(id) { return false }
+            let remove: Vec<str> = ["store", "drop-node", b.peer.clone(), "--request-id", "remove"]
+            if membership(mut n, remove)?.body != CHANGE_PENDING { return false }
+            raft_exchange(mut n.raft, mut other)?
+        } else {
+            for _ in 0..20 { raft_tick(mut n.raft) }
+        }
+        persist(mut n)?
+        std.sim.Disk.crash(0)
+        if !recover(mut n)?.ok || n.state.pending_change.is_some() || n.raft.voters != [replica_id(c)] { return false }
+        raft_elect(mut n.raft)
+        let last = raft_last(n.raft)
+        let expected = if admit { std.json.encode(voter_endpoints(voters)) } else { "membership change aborted" }
+        for _ in 0..(1 + t.pick(4)) {
+            let result = membership(mut n, add)?
+            if result.ok != admit || result.body != expected || membership(mut n, conflict)?.body != REQUEST_CONFLICT ||
+                apply(mut n.state, write).body != REQUEST_CONFLICT || raft_last(n.raft) != last { return false }
+        }
+        n.state.data.read("x").is_none() && n.state.receipts.len() == (if admit { 2u64 } else { 1u64 })
+    }
+}
+
+test "verification: membership receipts survive lost replies, admission timeouts and restarts" (seed: u64) {
+    verify.property(name: "membership receipts", seed: seed, trials: 6u64, shrink_replays: 64u64) { mut t =>
+        receipt_schedule(mut t) ?? false
+    }
+}
+
+priv layer AdmissionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    let published: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+
+    fn setup() fails { std.sys.IoError } {
+        published.set(false)
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let b = discovery_fixture("7002", false)
+        let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "admit"])
+            else { fail wire_error(.Invalid) }
+        let voters: Vec<str> = [replica_id(c), replica_id(b)]
+        if raft_change(mut n.raft, voters, .Some(move req.key)) != 2 { fail wire_error(.Invalid) }
+        persist(mut n)?
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: true,
+        })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        let other = replica_raft(discovery_fixture("7002", false))
+        if !(recover(mut n) ?? failure("recovery")).ok { fail wire_error(.Invalid) }
+        raft_elect(mut n.raft)
+        persist(mut n)?
+        for _ in 0..5 {
+            if (try raft_exchange(mut n.raft, mut other)).is_err() { fail wire_error(.Invalid) }
+            persist(mut n)?
+            if (try replay(mut n)).is_err() { fail wire_error(.Invalid) }
+            if n.state.receipts.contains("admit") { published.set(true); return }
+        }
+        fail wire_error(.Invalid)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        if !(recover(mut n) ?? failure("recovery")).ok { return false }
+        let b = discovery_fixture("7002", false)
+        let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "admit"])
+            else { return false }
+        let .Some(reply) = change_result(n, req.key) else { return false }
+        // The new term's no-op precedes the joint and stable entries.
+        if n.raft.commit < 5 {
+            return !published.get() && n.state.pending_change.is_some() && n.state.receipts.is_empty() &&
+                !reply.ok && reply.body == CHANGE_PENDING
+        }
+        let endpoints: Vec<str> = [n.config.peer.clone(), b.peer.clone()]
+        n.raft.commit == 5 && n.raft.voters == [replica_id(n.config), replica_id(b)] &&
+            n.state.pending_change.is_none() && n.state.receipts.len() == 1 &&
+            reply.ok && reply.body == std.json.encode(endpoints)
+    }
+}
+
+test "membership publication: every WAL crash preserves the reservation or the committed receipt" {
+    provide { std.sim.SimDisk, std.sys.SimFs, AdmissionCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0 && sweep.passed()
+    }
+}

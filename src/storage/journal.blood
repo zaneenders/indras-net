@@ -17,6 +17,12 @@ struct Delta { previous: str, keep: u64, entries: Vec<RaftEntry> }
 @derive(std.Json)
 struct Snapshot { base: Base, state: State }
 
+// A checkpoint represents stable voters. An unfinished change needs its
+// opening log entry to reconstruct the learner or joint configuration.
+fn valid_snapshot(snap: Snapshot, index: u64, initial: Vec<str>, term: u64) -> bool {
+    snap.base.index == index && snap.state.pending_change.is_none() && raft_valid_base(snap.base, initial, term)
+}
+
 struct OutgoingSnapshot {
     term: u64, index: u64, data: str, digest: str, offsets: Map<str, u64>,
 }
@@ -133,7 +139,7 @@ fn recover(mut n: Node) -> Reply needs { std.sys.Fs }
     if head.base > 0 {
         let data = std.sys.Fs.read_text(segment_path(n.config, head.base, 0))?
         let snap = std.json.decode<Snapshot>(data)?
-        if snap.base.index != head.base { return failure("wrong checkpoint") }
+        if !valid_snapshot(snap, head.base, r.initial, head.term) { return failure("wrong checkpoint") }
         r.base = move snap.base
         n.state = move snap.state
         n.journal.digest = file_digest(data)

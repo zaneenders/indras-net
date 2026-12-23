@@ -1,0 +1,182 @@
+namespace indra
+
+test "membership validates all endpoints and flags before changing the log" {
+    let a = "127.0.0.1:7001"
+    let b = "127.0.0.1:7002"
+    let c = "127.0.0.1:7003"
+    let malformed: Vec<str> = [
+        "store drop-node $a",
+        "store drop-node $a $b --request-id",
+        "store drop-node $a $a --request-id one",
+        "store drop-node $a invalid --request-id one",
+        "store drop-node $a --replace $b --request-id one",
+        "store add-node $a $b --request-id one",
+        "store add-node $a --replace $b --replace $c --request-id one",
+        "store add-node $a --request-id one --request-id two",
+        "store add-node $a --request-id session:reserved:1",
+        "store add-node $a --request-id one --unknown",
+    ]
+    for invalid in malformed { assert parse_change(invalid.split(" ")).is_none() }
+    assert parse_change(["store", "drop-node", a.clone(), "--request-id", ""]).is_none()
+    let old = "$b@${file_digest("old")}"
+    let fresh = "$b@${file_digest("new")}"
+    let voters: Vec<str> = [a.clone(), old.clone()]
+    let r = raft_new(a, voters)
+    for invalid in ["$a $b", "$a $c", "$c $b"] {
+        let cmd = "store drop-node $invalid --request-id remove"
+        let .Some(request) = parse_change(cmd.split(" ")) else { assert false; return }
+        assert change_target(r, request, "").is_none()
+    }
+    let .Some(replace) = parse_change(["store", "add-node", b.clone(), "--replace", b, "--request-id", "swap"])
+        else { assert false; return }
+    assert change_target(r, replace, old).is_none()
+    assert change_target(r, replace, "$c@${file_digest("wrong")}").is_none()
+    assert change_target(r, replace, fresh) == .Some([a, fresh.clone()])
+}
+
+test "membership cannot reuse the request ID of a committed or in-flight write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv } {
+        let a = fixture_node(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", false))
+        let all: Vec<str> = [a.raft.id.clone(), b.raft.id.clone()]
+        a.raft = raft_new(replica_id(a.config), all)
+        b.raft = raft_new(replica_id(b.config), all)
+        raft_elect(mut a.raft)
+        raft_exchange(mut a.raft, mut b.raft)?
+        raft_exchange(mut a.raft, mut b.raft)?
+        let write: Vec<str> = ["store", "put", "x", "value", "--request-id", "taken"]
+        let remove: Vec<str> = ["store", "drop-node", b.config.peer.clone(), "--request-id", "taken"]
+        assert raft_submit(mut a.raft, std.json.encode(write)) == 2 && a.raft.commit == 1
+        let uncommitted = raft_save(a.raft)
+        assert membership(mut a, remove)?.body.starts_with("waiting for earlier entries")
+        assert raft_save(a.raft) == uncommitted
+        raft_exchange(mut a.raft, mut b.raft)?
+        let committed = raft_save(a.raft)
+        assert membership(mut a, remove)?.body == REQUEST_CONFLICT
+        assert raft_save(a.raft) == committed && a.state.receipts.len() == 1
+        assert apply(mut a.state, write).body == "index=2 request_id=taken"
+    }
+}
+
+test "membership reservation outlives a full turnover of the write receipt ring" {
+    let n = fixture_node(discovery_fixture("7001", false))
+    raft_elect(mut n.raft)
+    let b = discovery_fixture("7002", false)
+    let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "held"])
+        else { assert false; return }
+    let voters: Vec<str> = [n.raft.id.clone(), replica_id(b)]
+    assert raft_change(mut n.raft, voters, .Some(req.key.clone())) == 2
+    let _ = replay(mut n)?
+    for i in 0..=RECEIPT_LIMIT {
+        assert apply(mut n.state, ["store", "put", "x", "value", "--request-id", "other-$i"]).ok
+    }
+    assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-0")
+    let .Some(reply) = change_result(n, req.key) else { assert false; return }
+    assert !reply.ok && reply.body == CHANGE_PENDING
+    assert apply(mut n.state, ["store", "delete", "x", "--request-id", "held"]).body == REQUEST_CONFLICT
+    assert n.state.data.read("x").is_some()
+    for _ in 0..20 { raft_tick(mut n.raft) }
+    let _ = replay(mut n)?
+    let .Some(done) = change_result(n, req.key) else { assert false; return }
+    assert !done.ok && done.body == "membership change aborted"
+    assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-1")
+}
+
+test "membership reserves its ID during admission, survives timeout and replays after compaction" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let b = discovery_fixture("7002", false)
+        let add: Vec<str> = ["store", "add-node", b.peer.clone(), "--request-id", "reserve"]
+        let .Some(request) = parse_change(add) else { assert false; return }
+        let .Some(voters) = change_target(n.raft, request, replica_id(b)) else { assert false; return }
+        assert raft_change(mut n.raft, voters, .Some(request.key.clone())) == 2
+        persist(mut n)?
+        std.sim.Disk.crash(0)
+        assert recover(mut n)?.ok && n.state.pending_change.is_some()
+        raft_elect(mut n.raft)
+        let index = raft_last(n.raft)
+        assert membership(mut n, add)?.body == CHANGE_PENDING
+        let conflict: Vec<str> = ["store", "drop-node", c.peer.clone(), "--request-id", "reserve"]
+        assert membership(mut n, conflict)?.body == REQUEST_CONFLICT
+        assert raft_last(n.raft) == index
+        let write: Vec<str> = ["store", "put", "other", "value", "--request-id", "reserve"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == index + 1
+        assert replay(mut n)?.body == REQUEST_CONFLICT && n.state.data.read("other").is_none()
+        for i in 0..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        let _ = replay(mut n)?
+        assert capture(n).is_none()
+        for _ in 0..20 { raft_tick(mut n.raft) }
+        persist(mut n)?
+        let _ = replay(mut n)?
+        assert n.state.pending_change.is_none() && n.raft.voters == [replica_id(c)]
+        let .Some(snapshot) = capture(n) else { assert false; return }
+        let prepared = prepare(c, snapshot)?
+        publish(mut n, move prepared)?
+        std.sim.Disk.crash(0)
+        assert recover(mut n)?.ok && n.raft.log.is_empty()
+        raft_elect(mut n.raft)
+        let retry = membership(mut n, add)?
+        assert !retry.ok && retry.body == "membership change aborted"
+        assert n.raft.log.len() == 1 && n.raft.learners.is_empty()
+        assert membership(mut n, conflict)?.body == REQUEST_CONFLICT
+        assert apply(mut n.state, write).body == REQUEST_CONFLICT
+    }
+}
+
+test "membership atomically removes two voters and replays through the surviving leader" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let a = fixture_node(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", false))
+        let c = fixture_node(discovery_fixture("7003", false))
+        let all: Vec<str> = [a.raft.id.clone(), b.raft.id.clone(), c.raft.id.clone()]
+        a.raft = raft_new(replica_id(a.config), all)
+        b.raft = raft_new(replica_id(b.config), all)
+        c.raft = raft_new(replica_id(c.config), all)
+        create_replica(a.config)?
+        raft_elect(mut a.raft)
+        raft_exchange(mut a.raft, mut b.raft)?
+        raft_exchange(mut a.raft, mut b.raft)?
+        raft_exchange(mut a.raft, mut c.raft)?
+        let _ = replay(mut a)?
+        let before = raft_save(a.raft)
+        let drop: Vec<str> = ["store", "drop-node", a.config.peer.clone(), b.config.peer.clone(), "--request-id", "drop"]
+        let retry: Vec<str> = ["store", "drop-node", "--request-id", "drop", b.config.peer.clone(), a.config.peer.clone()]
+        let invalid = drop.clone()
+        invalid[3] = "127.0.0.1:7004"
+        assert !handle(mut a, invalid)?.ok && raft_save(a.raft) == before
+        assert handle(mut a, drop)?.body == CHANGE_PENDING
+        assert handle(mut a, retry)?.body == CHANGE_PENDING
+        assert handle(mut a, invalid)?.body == REQUEST_CONFLICT
+        assert a.raft.log.len() == 2 && a.raft.old == all && a.raft.voters == [c.raft.id.clone()]
+        // An old majority without the surviving voter cannot commit.
+        raft_exchange(mut a.raft, mut b.raft)?
+        assert a.raft.commit == 1 && a.state.receipts.is_empty()
+        raft_exchange(mut a.raft, mut c.raft)?
+        let _ = replay(mut a)?
+        assert a.raft.commit == 2 && a.state.pending_change.is_some() && a.state.receipts.is_empty()
+        raft_exchange(mut a.raft, mut c.raft)?
+        let _ = replay(mut a)?
+        let poll = drop.clone()
+        poll[0] = "membership-result"
+        let result = handle(mut a, poll)?
+        assert result.ok && std.json.decode<Vec<str>>(result.body)? == [c.config.peer.clone()]
+        assert a.raft.leader.is_empty() && a.raft.retired == all.slice(0, 2)
+        // B received only the joint entry. C restarts without the last commit notice.
+        b.raft = raft_load(raft_save(b.raft))?
+        assert handle(mut b, retry)?.body == "redirect ${c.config.peer}"
+        c.raft = raft_load(raft_save(c.raft))?
+        raft_elect(mut c.raft)
+        let _ = replay(mut c)?
+        let last = raft_last(c.raft)
+        let repeated = handle(mut c, retry)?
+        assert repeated.ok && repeated.body == result.body && c.state.receipts.len() == 1
+        assert handle(mut c, invalid)?.body == REQUEST_CONFLICT
+        assert raft_last(c.raft) == last && c.raft.retired == all.slice(0, 2)
+    }
+}

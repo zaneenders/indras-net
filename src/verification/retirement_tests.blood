@@ -1,0 +1,66 @@
+namespace indra
+
+// One observer loses the target while another still reaches it. Deliver
+// duplicate retirements directly and through a relay on both sides of expiry.
+priv fn retirement_schedule(mut t: std.Tape) -> bool {
+    let (origin, target, observer) = swim_trio()
+    let peer = target.members[0].peer.clone()
+    let index = discovery_index(observer, peer)
+    let retired_at = 1 + t.pick(8)
+    let seen = if t.pick(2) == 0 { retired_at } else { 1 + t.pick(8) }
+    let protected = t.pick(4) == 0
+    if protected && !discovery_configure(mut observer, [peer.clone()]) { return false }
+    target.members[0].incarnation = retired_at
+    if !share_gossip(mut origin, mut target, 0) { return false }
+    miss_probe(mut origin, 1, 0)
+    let now = 4000000000u64
+    swim_expire(mut origin, now)
+    if !discovery_rpc(mut origin, ["retire", peer.clone()]).ok { return false }
+    let relay = discovery_new(discovery_fixture("7004", true))
+    if !share_gossip(mut relay, mut origin, now) { return false }
+    let other = discovery_index(relay, peer)
+    if other == relay.members.len() || relay.members[other].state != "retired" { return false }
+    let receiver = observer.members[0].peer.clone()
+    let direct = swim_gossip(mut origin, receiver, receiver)
+    let forwarded = swim_gossip(mut relay, receiver, receiver)
+    target.members[0].incarnation = seen
+    if !share_gossip(mut observer, mut target, now) { return false }
+    // Vary the first arrival. The recipient may already be suspicious
+    // or unreachable when it hears about the retirement for the first time.
+    let first = t.pick(3)
+    for phase in 0..3 {
+        if phase == 1 {
+            miss_probe(mut observer, index, now)
+            now = now + 4 * SWIM_TIMEOUT
+        }
+        if phase == 2 {
+            now = now + 4000000000
+            swim_expire(mut observer, now)
+        }
+        if phase < first { continue }
+        let eligible = phase == 2 && !protected && seen <= retired_at
+        let expected = if eligible { "retired" } else if phase == 2 { "unreachable" }
+            else if phase == 1 { "suspect" } else { "alive" }
+        for _ in 0..(1 + t.pick(4)) {
+            now = now + t.pick(1000000)
+            let packet = if t.pick(2) == 0 { direct } else { forwarded }
+            if !valid_swim_gossip(observer, packet) { return false }
+            swim_merge(mut observer, packet, now)
+            let m = observer.members[index]
+            if m.state != expected || m.incarnation != (if eligible { retired_at } else { seen }) {
+                return false
+            }
+        }
+    }
+    target.members[0].incarnation = std.num.max(seen, retired_at) + 1
+    let accepted = share_gossip(mut observer, mut target, now + 1)
+    if !protected && seen <= retired_at { return !accepted && observer.members[index].state == "retired" }
+    accepted && observer.members[index].state == "alive" &&
+        observer.members[index].incarnation == target.members[0].incarnation
+}
+
+test "verification: SWIM retirement respects local reachability and incarnation under replay" (seed: u64) {
+    verify.property(name: "SWIM retirement", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+        retirement_schedule(mut t)
+    }
+}

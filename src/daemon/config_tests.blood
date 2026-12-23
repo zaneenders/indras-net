@@ -1,0 +1,123 @@
+namespace indra
+
+test "configuration: init and reload replace seeds, while timing changes require restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let path = tmp.join("node.json")?
+        let args: Vec<str> = ["init", "--store-id", "local", "--replica-directory", tmp.join("raft")?,
+            "--seed", "127.0.0.1:8001", "--seed", "127.0.0.1:8002",
+            "--probe-interval-milliseconds", "1500", "--request-timeout-milliseconds", "250"]
+        assert initialize(path, args)?.ok
+        let saved = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+        assert saved.seeds == ["127.0.0.1:8001", "127.0.0.1:8002"]
+        let n = fixture_node(saved)
+        n.config_path = path.clone()
+        assert n.discovery.period_ns == 1500000000 && swim_timeout(n.discovery) == 250000000
+        let edit: Vec<str> = ["configure", "--name", "renamed", "--seed", "127.0.0.1:8003",
+            "--seed", "127.0.0.1:8004"]
+        assert configure(path, mut saved, edit)?.body == "saved, run indra reload to apply"
+        assert reload(mut n).ok
+        assert n.config.seeds == ["127.0.0.1:8003", "127.0.0.1:8004"]
+        assert n.discovery.seeds == n.config.seeds && n.discovery.members[0].name == "renamed"
+        assert n.discovery.members[0].incarnation == 2
+        let calls = swim_step(mut n.discovery, [], 0)
+        assert calls.len() == 1 && calls[0].ping.to == "127.0.0.1:8003"
+        assert calls[0].deadline == 1000000000
+        assert n.discovery.next_probe >= 1500000000 && n.discovery.next_probe < 1950000000
+        assert configure(path, mut saved, edit)?.body == "no changes"
+        assert configure(path, mut saved, ["configure", "--clear-seeds"])?.ok
+        assert reload(mut n).ok && n.config.seeds.is_empty() && n.discovery.seeds.is_empty()
+        assert n.discovery.members[0].incarnation == 2
+        let cold: Vec<str> = ["configure", "--name", "restart-me", "--seed", "127.0.0.1:8005",
+            "--probe-interval-milliseconds", "100", "--request-timeout-milliseconds", "30"]
+        assert configure(path, mut saved, cold)?.body == "saved, restart daemon to apply"
+        assert !reload(mut n).ok && n.config.name == "renamed" && n.discovery.seeds.is_empty()
+        let fresh = discovery_new(std.json.decode<Config>(std.sys.Fs.read_text(path)?)?)
+        assert fresh.seeds == ["127.0.0.1:8005"] && fresh.members.len() == 2
+        assert fresh.period_ns == 100000000 && swim_timeout(fresh) == 30000000
+    }
+}
+
+test "configuration: invalid edits and failed publication leave memory and disk unchanged" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7002", true)
+        let path = "/node.json"
+        let before = std.json.encode(c)
+        durable(path, before)?
+        let bad: Vec<Vec<str>> = [
+            ["configure"], ["configure", "--name", "lost", "--unknown", "arg"],
+            ["configure", "--seed", "127.0.0.1:7002"], ["configure", "--seed", "0.0.0.0:7331"],
+            ["configure", "--clear-seeds", "--seed", "127.0.0.1:7331"],
+            ["configure", "--seed", "127.0.0.1:7331", "--seed", "127.0.0.1:7331"],
+            ["configure", "--seed", "--name", "lost"], ["configure", "--disable-blob", "extra"],
+            ["configure", "--disable-blob", "--blob-directory", "/other"],
+            ["configure", "--setu-directory", "/other", "--disable-setu"],
+            ["configure", "--name", "one", "--name", "two"], ["configure", "--port", "9000"],
+            ["configure", "--probe-interval-milliseconds", "99"],
+            ["configure", "--probe-interval-milliseconds", "3600001"],
+            ["configure", "--request-timeout-milliseconds", "0"],
+            ["configure", "--request-timeout-milliseconds", "30001"],
+            ["configure", "--probe-interval-milliseconds", "18446744073709551616"],
+        ]
+        for args in bad {
+            assert !configure(path, mut c, args)?.ok
+            assert std.json.encode(c) == before && std.sys.Fs.read_text(path)? == before
+        }
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 1, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+        })
+        assert (try configure(path, mut c, ["configure", "--clear-seeds"])).is_err()
+        assert std.json.encode(c) == before && std.sys.Fs.read_text(path)? == before
+    }
+}
+
+test "configuration: corrupt and unavailable contact files keep only configured seeds" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7002", true)
+        c.seeds.push("127.0.0.1:7003")
+        let n = fixture_node(c)
+        n.config_path = "/node.json"
+        let path = "/node.json.contacts"
+        let before = discovery_status(n.discovery)
+        let contacts = Contacts { scope_id: binding(c), replica: replica_id(c),
+            seeds: ["127.0.0.1:7004", "broken endpoint"], retired: [] }
+        for raw in ["{", "{}", std.json.encode(contacts)] {
+            durable(path, raw)?
+            restore_members(mut n)
+            assert discovery_status(n.discovery) == before
+        }
+        std.sys.Fs.write(path, [255u8, 254u8])?
+        restore_members(mut n)
+        assert discovery_status(n.discovery) == before
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        restore_members(mut n)
+        assert discovery_status(n.discovery) == before && n.discovery.seeds == c.seeds
+        let calls = swim_step(mut n.discovery, [], 0)
+        assert calls.len() == 1 && calls[0].ping.to == c.seeds[0]
+    }
+}
+
+test "configuration: clearing seeds retains explicit joins and learned addresses across restarts" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7002", true)
+        c.seeds.push("127.0.0.1:7003")
+        let n = fixture_node(c)
+        n.config_path = "/client.json"
+        let original = discovery_new(discovery_fixture("7001", false))
+        assert share_gossip(mut n.discovery, mut original, 1) && n.discovery.contacts_dirty
+        assert discovery_rpc(mut n.discovery, ["join", "127.0.0.1:7004"]).ok
+        assert configure(n.config_path, mut c, ["configure", "--clear-seeds"])?.ok
+        assert reload(mut n).ok
+        for _ in 0..2 {
+            save_members(n)?
+            n.discovery = discovery_new(c)
+            restore_members(mut n)
+            assert n.discovery.members.len() == 3
+            assert n.discovery.members[1].peer == "127.0.0.1:7001"
+            assert n.discovery.members[2].peer == "127.0.0.1:7004"
+        }
+    }
+}

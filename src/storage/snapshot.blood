@@ -138,7 +138,7 @@ fn receive_snapshot(mut n: Node, chunk: SnapshotChunk) -> Reply needs { std.sys.
     if file_digest(n.journal.incoming.view_of()) != chunk.digest { return snapshot_ack(n, 0, false) }
     let .Ok(data) = try n.journal.incoming.to_str() else { return failure("invalid snapshot text") }
     let .Ok(snap) = try std.json.decode<Snapshot>(data) else { return failure("invalid snapshot state") }
-    if snap.base.index != chunk.index || !raft_valid_base(snap.base, n.raft.initial, chunk.term) {
+    if !valid_snapshot(snap, chunk.index, n.raft.initial, chunk.term) {
         return failure("invalid snapshot prefix")
     }
     install(mut n, snap.base, data)?

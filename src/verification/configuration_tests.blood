@@ -1,0 +1,123 @@
+namespace indra
+
+priv fn configuration_edits(mut t: std.Tape) -> bool fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let path = "/config.json"
+        let saved = discovery_fixture("7002", true)
+        durable(path, std.json.encode(saved))?
+        let running = fixture_node(saved)
+        running.config_path = path.clone()
+        for step in 0..8 {
+            let op = t.pick(8)
+            let args: Vec<str> = ["configure"]
+            let expected = saved.clone()
+            let peer = "127.0.0.1:${8000 + 10 * step}"
+            if op == 0 {
+                expected.seeds = []
+                args.push("--clear-seeds")
+            } else if op == 1 || op == 2 {
+                expected.seeds = []
+                let count = 1 + t.pick(5)
+                for i in 0..count {
+                    let seed = "127.0.0.1:${8000 + 10 * step + i}"
+                    args.push("--seed")
+                    args.push(seed.clone())
+                    expected.seeds.push(move seed)
+                }
+            } else if op == 3 {
+                expected.name = "client-$step"
+                args.push("--name")
+                args.push(expected.name.clone())
+            } else if op == 4 {
+                expected.probe_interval_ms = 100 + t.pick(3599901)
+                expected.request_timeout_ms = 1 + t.pick(30000)
+                args.push("--probe-interval-milliseconds")
+                args.push("${expected.probe_interval_ms}")
+                args.push("--request-timeout-milliseconds")
+                args.push("${expected.request_timeout_ms}")
+            } else {
+                // A valid first edit must not leak through a rejected last one.
+                args = ["configure", "--seed", peer.clone()]
+                if op == 5 { args.push("--clear-seeds") }
+                else if op == 6 { args.push("--seed"); args.push(peer.clone()) }
+                else { args.push("--invalid-$step"); args.push("1") }
+            }
+            let reply = configure(path, mut saved, args)?
+            let raw = std.sys.Fs.read_text(path)?
+            if reply.ok != (op < 5) || raw != std.json.encode(expected) || raw != std.json.encode(saved) {
+                return false
+            }
+            let restart = running.config.probe_interval_ms != expected.probe_interval_ms ||
+                running.config.request_timeout_ms != expected.request_timeout_ms
+            if reload(mut running).ok == restart { return false }
+            if restart {
+                running = fixture_node(std.json.decode<Config>(raw)?)
+                running.config_path = path.clone()
+            }
+            if running.discovery.seeds != expected.seeds || running.discovery.members[0].name != expected.name ||
+                running.discovery.period_ns != expected.probe_interval_ms * 1000000 ||
+                swim_timeout(running.discovery) != expected.request_timeout_ms * 1000000 { return false }
+            for seed in expected.seeds {
+                if discovery_index(running.discovery, seed) == running.discovery.members.len() { return false }
+            }
+        }
+    }
+    true
+}
+
+test "verification: configuration changes survive reload or restart and invalid edits are atomic" (seed: u64) {
+    verify.property(name: "node configuration", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
+        configuration_edits(mut t) ?? false
+    }
+}
+
+priv fn contact_recovery(mut t: std.Tape) -> bool fails { std.sys.IoError } {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7002", true)
+        c.seeds.push("127.0.0.1:7003")
+        let saved = Contacts { scope_id: binding(c), replica: replica_id(c), seeds: [], retired: [] }
+        let count = 1 + t.pick(8)
+        for i in 0..count {
+            saved.seeds.push("127.0.0.1:${8000 + i}")
+            saved.retired.push(Member {
+                peer: "127.0.0.1:${9000 + i}", name: "old-$i", services: ["control"],
+                incarnation: 1 + t.pick(100), state: "retired",
+            })
+        }
+        let fault = t.pick(10)
+        let index = t.pick(count)
+        if fault == 1 { saved.seeds.push("invalid") }
+        if fault == 2 { saved.seeds.push(c.peer.clone()) }
+        if fault == 3 { saved.seeds.push(saved.seeds[index].clone()) }
+        if fault == 4 { saved.retired[index].peer = saved.seeds[0].clone() }
+        if fault == 5 { saved.retired.push(saved.retired[index].clone()) }
+        if fault == 6 { saved.retired[index].state = "alive" }
+        if fault == 7 { saved.retired[index].services = [] }
+        if fault == 8 { saved.scope_id = file_digest("other") }
+        if fault == 9 { saved.replica = replica_id(discovery_fixture("7004", true)) }
+        durable("/client.json.contacts", std.json.encode(saved))?
+        std.sim.Disk.crash(0)
+        let n = fixture_node(c)
+        n.config_path = "/client.json"
+        let original = discovery_status(n.discovery)
+        restore_members(mut n)
+        if fault != 0 {
+            return discovery_status(n.discovery) == original && n.discovery.rumors.is_empty() &&
+                n.discovery.seeds == c.seeds && n.discovery.order.len() == c.seeds.len()
+        }
+        if n.discovery.members.len() != 3 + 2 * count { return false }
+        for i in 0..count {
+            let learned = n.discovery.members[3 + i]
+            let retired = n.discovery.members[3 + count + i]
+            if learned.peer != saved.seeds[i] || learned.state != "new" || learned.incarnation != 0 ||
+                retired != saved.retired[i] { return false }
+        }
+    }
+    true
+}
+
+test "verification: contact recovery accepts a complete history or falls back to configured seeds" (seed: u64) {
+    verify.property(name: "discovery contacts", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+        contact_recovery(mut t) ?? false
+    }
+}

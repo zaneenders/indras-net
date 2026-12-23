@@ -46,7 +46,7 @@ test "crash: snapshot installation retains a matching suffix and discards a dive
             b.raft.term = 2
             if name == "divergent" { b.raft.log[CHECKPOINT_INTERVAL - 1].term = 2 }
             let entry = RaftEntry {
-                term: 2, payload: std.json.encode(order_request("later", "books")), voters: [], old: [], target: [],
+                term: 2, payload: std.json.encode(order_request("later", "books")), voters: [], old: [], target: [], change: .None,
             }
             raft_push(mut b.raft, entry.clone())
             persist(mut b)?
@@ -153,7 +153,7 @@ test "checkpoint: admission snapshot supersedes a learner's pending local checkp
         let _ = raft_submit(mut a.raft, std.json.encode(order_request("prior", "books")))
         for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut a.raft, "") }
         let voters: Vec<str> = [replica_id(source), replica_id(target)]
-        assert raft_change(mut a.raft, voters) == CHECKPOINT_INTERVAL + 1
+        assert raft_change(mut a.raft, voters, .None) == CHECKPOINT_INTERVAL + 1
         while b.raft.commit < CHECKPOINT_INTERVAL {
             let before = b.raft.commit
             raft_exchange(mut a.raft, mut b.raft)?

@@ -1,0 +1,93 @@
+namespace indra
+
+priv fn member_number(nodes: Vec<Discovery>, peer: str) -> u64 {
+    for i in 0..nodes.len() {
+        if nodes[i].members[0].peer == peer { return i }
+    }
+    nodes.len()
+}
+
+// Deliver via the production state machines. Lose requests, acknowledgements
+// and helper responses independently of an isolated peer's broken links.
+priv fn deliver_swim(mut nodes: Vec<Discovery>, from: u64, call: SwimCall, isolated: u64, loss: u64, now: u64) -> bool {
+    let peer = member_number(nodes, call.ping.to)
+    let target = member_number(nodes, call.ping.target)
+    if peer == nodes.len() || target == nodes.len() || peer == from || target == from { return false }
+    if from == isolated || peer == isolated || loss == 1 { return true }
+    let response = match move swim_receive(mut nodes[peer], call.ping, now, true) {
+        .Respond { reply } => reply,
+        .Relay { requester, call: forwarded } => {
+            if peer == target || forwarded.ping.to != forwarded.ping.target { return false }
+            let witness: Option<Member> = .None
+            if target != isolated && loss != 2 {
+                let .Respond { reply } = swim_receive(mut nodes[target], forwarded.ping, now, false) else {
+                    return false
+                }
+                if loss != 3 { witness = swim_relay_result(mut nodes[peer], forwarded, reply, now) }
+            }
+            swim_reply(mut nodes[peer], call.ping.sequence, requester, call.ping.target, move witness)
+        }
+    }
+    if loss == 4 { return true }
+    swim_result(mut nodes[from], call, response, now)
+    if loss == 5 { swim_result(mut nodes[from], call, response, now) }
+    true
+}
+
+priv fn swim_converges(mut t: std.Tape) -> bool {
+    let nodes: Vec<Discovery> = []
+    for i in 0..4 { nodes.push(discovery_new(discovery_fixture("${7001 + i}", i > 1))) }
+    for i in 0..nodes.len() {
+        for j in 0..nodes.len() {
+            if i == j { continue }
+            let member = nodes[j].members[0].clone()
+            swim_learn(mut nodes[i], member, "", 0)
+        }
+    }
+    let lost = t.pick(nodes.len())
+    let isolated = lost
+    let restart = t.pick(2) == 1
+    for step in 0..600 {
+        let now = step * 50000000
+        if step == 180 {
+            let peer = nodes[lost].members[0].peer.clone()
+            for i in 0..nodes.len() {
+                if i == lost { continue }
+                let j = discovery_index(nodes[i], peer)
+                if nodes[i].members[j].state != "unreachable" { return false }
+            }
+            if restart {
+                let c = discovery_fixture("${7001 + lost}", lost > 1)
+                c.name = "restarted"
+                nodes[lost] = discovery_new(c)
+            }
+            isolated = nodes.len()
+        }
+        let first = t.pick(nodes.len())
+        for offset in 0..nodes.len() {
+            let i = (first + offset) % nodes.len()
+            let calls = swim_step(mut nodes[i], [], now)
+            if calls.len() > SWIM_HELPERS { return false }
+            for call in calls {
+                let loss = if step < 260 { t.pick(12) } else { 0 }
+                if !deliver_swim(mut nodes, i, call, isolated, loss, now) { return false }
+            }
+            if nodes[i].members[0].state != "alive" || nodes[i].stats.health > SWIM_MAX_HEALTH { return false }
+        }
+    }
+    for d in nodes {
+        if d.members.len() != nodes.len() || !d.suspicions.is_empty() { return false }
+        for m in d.members {
+            let j = member_number(nodes, m.peer)
+            if j >= nodes.len() || m.state != "alive" || m.incarnation != nodes[j].members[0].incarnation ||
+                m.name != nodes[j].members[0].name || m.services != nodes[j].members[0].services { return false }
+        }
+    }
+    true
+}
+
+test "verification: SWIM detects an isolated member and converges after loss, duplicates and restart" (seed: u64) {
+    verify.property(name: "SWIM healing", seed: seed, trials: 3u64, shrink_replays: 24u64) { mut t =>
+        swim_converges(mut t)
+    }
+}

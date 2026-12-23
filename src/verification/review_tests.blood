@@ -118,8 +118,8 @@ test "review: client retains the reachable seed after the genesis node leaves" {
         let c = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
         let n = fixture_node(c)
         n.config_path = path.clone()
-        restore_members(mut n)?
-        assert c.client && c.seed == seed && c.genesis == id.genesis && c.cluster == id.cluster
+        restore_members(mut n)
+        assert c.client && c.seeds == [seed.clone()] && c.genesis == id.genesis && c.cluster == id.cluster
         assert discovery_index(n.discovery, seed) < n.discovery.members.len()
     }
 }

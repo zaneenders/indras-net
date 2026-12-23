@@ -110,7 +110,7 @@ fn joint_cases(initial: Vec<str>, target: Vec<str>) -> (u64, str) fails { std.js
     assert raft_submit(mut start.nodes[0], "acknowledged") == 2
     joint_round(mut start, 0, 8)?
     assert start.nodes[0].commit == 2
-    assert raft_change(mut start.nodes[0], target) == 3
+    assert raft_change(mut start.nodes[0], target, .None) == 3
     let seen = Set.new<str>()
     // Three rounds with two links and three outcomes per link. After a
     // total restart, identical durable states have identical continuations.

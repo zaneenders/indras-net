@@ -1,0 +1,186 @@
+namespace indra
+
+priv fn serve_swim_frame(mut n: Node, listener: std.os.Fd, mut io: SwimSockets, mut out: ReplyQueue)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
+    let queue = std.sync.Channel.new<FileWork>(1)
+    defer std.sync.Channel.close_drain(move queue) { move work =>
+        match move work { .Request { fd, .. } => std.sys.Net.close_quiet(move fd) }
+    }
+    let commands: Vec<str> = []
+    let clients = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    let data = try { read_frame(fd, std.sys.Clock.now() + SWIM_TIMEOUT)? } catch {
+        e => { std.sys.Net.close_quiet(move fd); fail e }
+    }
+    process(mut n, move fd, data, queue, mut commands, mut clients, mut out, mut io)?
+    if !clients.is_empty_linear() || !commands.is_empty() { fail wire_error(.Invalid) }
+}
+
+test "SWIM: the daemon relays around a stalled direct stream and closes both paths" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimDisk, std.sys.SimFs, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let a = fixture_node(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", true))
+        let c = fixture_node(discovery_fixture("7003", true))
+        let (da, db, dc) = swim_trio()
+        a.discovery = move da
+        b.discovery = move db
+        c.discovery = move dc
+        let voters = a.raft.voters.clone()
+        let ia = open_swim(a.config)?
+        defer close_swim(move ia)
+        let ib = open_swim(b.config)?
+        defer close_swim(move ib)
+        let ic = open_swim(c.config)?
+        defer close_swim(move ic)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 }
+        let target = std.sys.Net.listen(address(b.config.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move target)
+        let helper = std.sys.Net.listen(address(c.config.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move helper)
+        swim_tick(mut a, mut ia, mut out)
+        swim_tick(mut a, mut ia, mut out)
+        let stalled = std.sys.Net.accept_nonblocking(target)?
+        defer std.sys.Net.close_quiet(move stalled)
+        assert std.sys.Net.readable(stalled)? > 0 && ia.pending.len() == 1
+        std.sim.ClockCtrl.advance(SWIM_TIMEOUT)
+        swim_tick(mut a, mut ia, mut out)
+        swim_tick(mut a, mut ia, mut out)
+        assert ia.pending.len() == 2
+        serve_swim_frame(mut c, helper, mut ic, mut out)?
+        assert ic.relays == 1 && ic.pending.len() == 1
+        poll_swim(mut c.discovery, mut ic, mut out, std.sys.Clock.now())
+        serve_swim_frame(mut b, target, mut ib, mut out)?
+        poll_swim(mut c.discovery, mut ic, mut out, std.sys.Clock.now())
+        assert ic.relays == 0 && ic.pending.is_empty_linear()
+        for _ in 0..2 { swim_tick(mut a, mut ia, mut out) }
+        assert a.discovery.stats.indirect_acks == 1 && a.discovery.active.is_none()
+        assert a.discovery.suspicions.is_empty() && a.discovery.members[1].state == "alive"
+        assert a.raft.voters == voters && a.raft.commit == 0
+        assert ia.pending.is_empty_linear() && out.frames.is_empty_linear()
+        assert std.sim.NetCtrl.open_socket_count() == 3 && std.sim.ClockCtrl.sleeps() == 0
+    }
+}
+
+test "SWIM: nonblocking connect honours readiness and the original round deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimDisk, std.sys.SimFs } {
+        let n = fixture_node(discovery_fixture("7002", true))
+        let io = open_swim(n.config)?
+        defer close_swim(move io)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+        let server = std.sys.Net.listen(address(n.config.seeds[0])?, opts)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {
+            short_io: false, eagain_one_in: 0, reset_one_in: 0, base_delay_ns: 10000000,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+        })
+        swim_tick(mut n, mut io, mut out)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        swim_tick(mut n, mut io, mut out)
+        assert io.pending.len() == 1 && std.sys.Clock.now() == 0
+        std.sim.ClockCtrl.advance(10000000)
+        swim_tick(mut n, mut io, mut out)
+        let accepted = std.sys.Net.accept_nonblocking(server)?
+        defer std.sys.Net.close_quiet(move accepted)
+        assert std.sys.Net.readable(accepted)? > 0
+        std.sim.ClockCtrl.advance(4 * SWIM_TIMEOUT - 10000000)
+        swim_tick(mut n, mut io, mut out)
+        assert io.pending.is_empty_linear() && n.discovery.active.is_none()
+        assert n.discovery.members[1].state == "suspect" && std.sim.ClockCtrl.sleeps() == 0
+        assert std.sim.NetCtrl.open_socket_count() == 2
+    }
+}
+
+test "SWIM: relay capacity is bounded and shutdown releases all retained descriptors" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let (a, b, c) = swim_trio()
+        let ic = open_swim(discovery_fixture("7003", true))?
+        errdefer close_swim(move ic)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 }
+        let target = std.sys.Net.listen(address(b.members[0].peer)?, opts)?
+        defer std.sys.Net.close_quiet(move target)
+        let addr = address(c.members[0].peer)?
+        let helper = std.sys.Net.listen(addr, opts)?
+        defer std.sys.Net.close_quiet(move helper)
+        let peers = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move peers) { move fd => std.sys.Net.close_quiet(move fd) }
+        for i in 0..=SWIM_RELAY_LIMIT {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let ping = swim_ping(mut a, i + 1, c.members[0].peer, b.members[0].peer)
+            let incoming = std.sys.Net.accept_nonblocking(helper)?
+            swim_request(mut c, mut ic, mut out, move incoming, ["swim", std.json.encode(ping)])
+            if i == SWIM_RELAY_LIMIT {
+                let rejected = std.json.decode<Reply>(read_frame(client, SWIM_TIMEOUT)?)?
+                assert !rejected.ok
+            } else {
+                peers.push_linear(std.sys.Net.accept_nonblocking(target)?)
+            }
+        }
+        assert ic.relays == SWIM_RELAY_LIMIT && ic.pending.len() == SWIM_RELAY_LIMIT
+        close_swim(move ic)
+        assert std.sim.NetCtrl.open_socket_count() == SWIM_RELAY_LIMIT + 2
+        assert std.sim.ClockCtrl.sleeps() == 0
+    }
+}
+
+test "SWIM: retry a failed contact sync and recover learned retirements without old health" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimDisk, std.sys.SimFs } {
+        let (a, b, c) = swim_trio()
+        let n = fixture_node(discovery_fixture("7003", true))
+        n.discovery = move c
+        n.config_path = "/test/client.json"
+        std.sys.Fs.make_dir_all("/test")?
+        let io = open_swim(n.config)?
+        defer close_swim(move io)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let peer = b.members[0].peer.clone()
+        miss_probe(mut a, 1, 0)
+        swim_expire(mut a, 4000000000)
+        let offline = a.clone()
+        let i = discovery_index(n.discovery, peer)
+        miss_probe(mut n.discovery, i, 0)
+        swim_expire(mut n.discovery, 4000000000)
+        n.discovery.contacts_dirty = false
+        assert discovery_rpc(mut a, ["retire", peer.clone()]).ok
+        std.sim.ClockCtrl.advance(4000000000)
+        assert share_gossip(mut n.discovery, mut a, std.sys.Clock.now())
+        assert n.discovery.contacts_dirty && n.discovery.members[i].state == "retired"
+        let disk = std.sim.SimFsFaults {
+            eio_at: 0, space: 1, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+        }
+        std.sim.Disk.faults(disk)
+        swim_tick(mut n, mut io, mut out)
+        assert n.discovery.contacts_dirty && !std.sys.Fs.exists("/test/client.json.contacts")?
+        disk.space = 0
+        std.sim.Disk.faults(disk)
+        std.sim.ClockCtrl.advance(SWIM_PERIOD - 1)
+        swim_tick(mut n, mut io, mut out)
+        assert n.discovery.contacts_dirty
+        std.sim.ClockCtrl.advance(1)
+        swim_tick(mut n, mut io, mut out)
+        assert !n.discovery.contacts_dirty
+        std.sim.Disk.crash(0)
+        let reboot = fixture_node(n.config)
+        reboot.config_path = n.config_path.clone()
+        restore_members(mut reboot)
+        assert reboot.discovery.members[discovery_index(reboot.discovery, peer)].state == "retired"
+        assert reboot.discovery.members[1].state == "new" && reboot.discovery.suspicions.is_empty()
+        assert reboot.discovery.stats.health == 0 && reboot.discovery.active.is_none()
+        assert !share_gossip(mut reboot.discovery, mut b, 0)
+        assert share_gossip(mut offline, mut reboot.discovery, 5000000000)
+        assert offline.members[1].state == "retired" && offline.members[1].incarnation == 1
+    }
+}

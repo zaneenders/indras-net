@@ -1,0 +1,158 @@
+namespace indra
+
+const SWIM_UPDATES: u64 = 8
+const SWIM_NAME_BYTES: u64 = 1024
+const SWIM_MAX_INCARNATION: u64 = std.u64.MAX - 2
+
+// Keep the original observer on a suspicion. Forwarding one report through
+// several peers does not make those peers independent witnesses.
+@derive(std.Json)
+struct SwimUpdate { member: Member, observer: str }
+
+@derive(std.Json)
+struct SwimGossip { sender: Member, updates: Vec<SwimUpdate> }
+
+@derive(Copy)
+struct Rumor { index: u64, left: u64 }
+
+fn swim_rank(state: str) -> u64 {
+    if state == "alive" { return 1 }
+    if state == "suspect" { return 2 }
+    if state == "unreachable" { return 3 }
+    if state == "retired" { return 4 }
+    0
+}
+
+fn valid_swim_member(m: Member) -> bool {
+    if !valid_contact(m.peer) || swim_rank(m.state) == 0 ||
+        m.name.len() > SWIM_NAME_BYTES || m.incarnation > SWIM_MAX_INCARNATION { return false }
+    if m.incarnation == 0 { return m.state == "retired" && m.name.is_empty() && m.services.is_empty() }
+    if m.name.is_empty() || m.services.len() > 4 || !m.services.contains("control") { return false }
+    for service in m.services {
+        if service != "control" && service != "raft" && service != "blob" && service != "setu" { return false }
+    }
+    true
+}
+
+fn valid_swim_gossip(d: Discovery, gossip: SwimGossip) -> bool {
+    let sender = gossip.sender
+    if sender.peer == d.members[0].peer || sender.state != "alive" || !valid_swim_member(sender) ||
+        gossip.updates.len() > SWIM_UPDATES { return false }
+    let i = discovery_index(d, sender.peer)
+    if i == d.members.len() {
+        if i == DISCOVERY_LIMIT { return false }
+    } else if d.members[i].state == "retired" { return false }
+    let seen = Set.new<str>()
+    for change in gossip.updates {
+        let m = change.member
+        if m.peer == sender.peer || !valid_swim_member(m) || !seen.insert(m.peer.clone()) { return false }
+        if m.state == "suspect" {
+            if change.observer == m.peer || !valid_contact(change.observer) { return false }
+        } else if !change.observer.is_empty() { return false }
+    }
+    true
+}
+
+fn announce(mut d: Discovery, i: u64) {
+    // The sender always carries its own current record.
+    if i == 0 || (d.members[i].incarnation == 0 && d.members[i].state != "retired") { return }
+    for j in 0..d.rumors.len() {
+        if d.rumors[j].index == i {
+            let _ = d.rumors.try_remove(j)
+            break
+        }
+    }
+    let transmissions = 0u64
+    let n = d.members.len()
+    while n > 0 {
+        transmissions = transmissions + 3
+        n = n / 2
+    }
+    d.rumors.insert(0, Rumor { index: i, left: transmissions }) ?? ()
+}
+
+fn gossip_add(d: Discovery, mut updates: Vec<SwimUpdate>, i: u64) -> bool {
+    if i == 0 || i >= d.members.len() || updates.len() == SWIM_UPDATES { return false }
+    let m = d.members[i]
+    if m.incarnation == 0 && m.state != "retired" { return false }
+    for u in updates { if u.member.peer == m.peer { return false } }
+    let observer = ""
+    if m.state == "suspect" {
+        let .Some(s) = d.suspicions.get_view(i) else { return false }
+        observer = s.observers[0].clone()
+    }
+    updates.push(SwimUpdate { member: m.clone(), observer })
+    true
+}
+
+fn swim_gossip(mut d: Discovery, peer: str, target: str) -> SwimGossip {
+    let updates: Vec<SwimUpdate> = []
+    // Show the recipient our view of itself first, so it can refute a
+    // suspicion or reclaim its endpoint after restart. Include relay targets.
+    let _ = gossip_add(d, mut updates, discovery_index(d, peer))
+    if target != peer { let _ = gossip_add(d, mut updates, discovery_index(d, target)) }
+    let count = d.rumors.len()
+    for _ in 0..count {
+        // Preserve a slot for repair even under continuous churn.
+        if updates.len() + 1 >= SWIM_UPDATES { break }
+        let .Some(item) = d.rumors.try_remove(0) else { break }
+        let _ = gossip_add(d, mut updates, item.index)
+        if item.left > 1 { d.rumors.push(Rumor { index: item.index, left: item.left - 1 }) }
+    }
+    // One rotating record repairs missed updates and seeds late joiners
+    // even after the normal retransmission budget has been exhausted.
+    if updates.len() < SWIM_UPDATES && d.members.len() > 2 {
+        let cursor = d.repair.get_cloned(peer) ?? 1
+        for _ in 1..d.members.len() {
+            let i = cursor
+            cursor = if cursor + 1 == d.members.len() { 1 } else { cursor + 1 }
+            if gossip_add(d, mut updates, i) { break }
+        }
+        d.repair.insert(peer.clone(), cursor)
+    }
+    SwimGossip { sender: d.members[0].clone(), updates: move updates }
+}
+
+// An incarnation belongs to its owner. A partitioned observer can retire
+// a peer that is still reachable here. Reconsider its periodic announcement
+// only once our own suspicion expires. Accepted retirements are final.
+fn swim_learn(mut d: Discovery, m: Member, observer: str, now: u64) {
+    let i = discovery_index(d, m.peer)
+    if i == 0 {
+        let me = d.members[0]
+        let stale = m.name != me.name || m.services != me.services
+        if m.state != "retired" && m.incarnation < SWIM_MAX_INCARNATION && m.incarnation >= me.incarnation &&
+            (m.incarnation > me.incarnation || m.state != "alive" || stale) {
+            d.members[0].incarnation = m.incarnation + 1
+            if m.state != "alive" {
+                d.stats.refutations = d.stats.refutations + 1
+                swim_slow(mut d)
+            }
+        }
+        return
+    }
+    if m.state == "retired" && d.seeds.contains(m.peer) { return }
+    if i == d.members.len() {
+        if i == DISCOVERY_LIMIT { return }
+        discovery_seed(mut d, m.peer)
+    }
+    let current = d.members[i]
+    if current.state == "retired" || m.incarnation < current.incarnation { return }
+    if m.state == "retired" && current.state != "new" && current.state != "unreachable" { return }
+    if m.incarnation == current.incarnation && swim_rank(m.state) <= swim_rank(current.state) {
+        if m.state == "suspect" && current.state == "suspect" {
+            swim_confirm(mut d, i, observer)
+        }
+        return
+    }
+    let _ = d.suspicions.remove(i)
+    if m.state == "retired" || current.incarnation == 0 { d.contacts_dirty = true }
+    d.members[i] = m.clone()
+    if m.state == "suspect" { swim_suspect(mut d, i, observer, now) }
+    announce(mut d, i)
+}
+
+fn swim_merge(mut d: Discovery, gossip: SwimGossip, now: u64) {
+    swim_learn(mut d, gossip.sender, "", now)
+    for change in gossip.updates { swim_learn(mut d, change.member, change.observer, now) }
+}

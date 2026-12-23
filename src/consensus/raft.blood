@@ -1,5 +1,15 @@
 namespace indra
 
+// The opening entry reserves a client request for the entire transition,
+// including learner catch-up, joint consensus and a possible timeout.
+@derive(std.Json, Eq)
+struct ChangeKey { id: str, command: str }
+
+fn valid_change_key(key: ChangeKey) -> bool {
+    !key.id.is_empty() && !key.id.starts_with("session:") && !key.command.is_empty() &&
+        key.command.len() + key.id.len() <= 4194304
+}
+
 // Index 0 is the sentinel before the first entry. A joint entry installs both
 // majorities immediately, including on a follower that has yet to commit it.
 @derive(std.Json, Eq)
@@ -9,6 +19,7 @@ pub struct RaftEntry {
     voters: Vec<str>,
     old: Vec<str>,
     target: Vec<str>,
+    change: Option<ChangeKey>,
 }
 
 @derive(std.Json)
@@ -111,6 +122,9 @@ fn raft_valid_base(base: Base, initial: Vec<str>, term: u64) -> bool {
 
 fn raft_valid_entry(entry: RaftEntry, low: u64, high: u64) -> bool {
     if entry.term == 0 || entry.term < low || entry.term > high { return false }
+    if entry.change is .Some(key) {
+        if !valid_change_key(key) || (entry.old.is_empty() && entry.target.is_empty()) { return false }
+    }
     if entry.voters.is_empty() { return entry.old.is_empty() && entry.target.is_empty() }
     entry.payload.is_empty() && raft_valid_voters(entry.voters)
         && (entry.old.is_empty() || raft_valid_voters(entry.old))
@@ -264,13 +278,13 @@ fn raft_advance(mut r: Raft) {
         }
         let target = r.log[r.config_index - r.base.index - 1].target.clone()
         raft_push(mut r, RaftEntry {
-            term: r.term, payload: "", voters: move target, old: r.voters.clone(), target: [],
+            term: r.term, payload: "", voters: move target, old: r.voters.clone(), target: [], change: .None,
         })
         raft_config(mut r)
         return
     }
     if !r.old.is_empty() {
-        raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [] })
+        raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [], change: .None })
         r.config_index = raft_last(r)
         r.old = []
         if raft_quorum(r, r.config_index) { raft_commit(mut r, r.config_index) }
@@ -288,7 +302,7 @@ fn raft_try_lead(mut r: Raft) {
         r.prefix.insert(peer.clone(), raft_last(r))
     }
     // Commit an entry in this term before relying on inherited log entries.
-    raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: [], old: [], target: [] })
+    raft_push(mut r, RaftEntry { term: r.term, payload: "", voters: [], old: [], target: [], change: .None })
     raft_advance(mut r)
 }
 
@@ -304,12 +318,13 @@ const MAX_PENDING: u64 = 256
 
 pub fn raft_submit(mut r: Raft, payload: str) -> u64 {
     if raft_last(r) - r.commit >= MAX_PENDING || r.leader != r.id || !r.old.is_empty() || r.config_index > r.commit { return 0 }
-    raft_push(mut r, RaftEntry { term: r.term, payload: payload.clone(), voters: [], old: [], target: [] })
+    raft_push(mut r, RaftEntry { term: r.term, payload: payload.clone(), voters: [], old: [], target: [], change: .None })
     raft_advance(mut r)
     raft_last(r)
 }
 
-pub fn raft_change(mut r: Raft, voters: Vec<str>) -> u64 {
+pub fn raft_change(mut r: Raft, voters: Vec<str>, move change: Option<ChangeKey>) -> u64 {
+    if change is .Some(key) && !valid_change_key(key) { return 0 }
     if r.leader != r.id || !r.old.is_empty() || !r.learners.is_empty() || r.config_index > r.commit
         || !raft_valid_voters(voters) { return 0 }
     let additions = false
@@ -321,11 +336,11 @@ pub fn raft_change(mut r: Raft, voters: Vec<str>) -> u64 {
     let start = raft_last(r) + 1
     if additions {
         raft_push(mut r, RaftEntry {
-            term: r.term, payload: "", voters: r.voters.clone(), old: [], target: voters.clone(),
+            term: r.term, payload: "", voters: r.voters.clone(), old: [], target: voters.clone(), change: move change,
         })
     } else {
         raft_push(mut r, RaftEntry {
-            term: r.term, payload: "", voters: voters.clone(), old: r.voters.clone(), target: [],
+            term: r.term, payload: "", voters: voters.clone(), old: r.voters.clone(), target: [], change: move change,
         })
     }
     raft_config(mut r)
@@ -505,7 +520,7 @@ pub fn raft_tick(mut r: Raft) {
         r.waiting = r.waiting + 1
         if r.waiting == 20 {
             raft_push(mut r, RaftEntry {
-                term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [],
+                term: r.term, payload: "", voters: r.voters.clone(), old: [], target: [], change: .None,
             })
             raft_config(mut r)
             raft_advance(mut r)

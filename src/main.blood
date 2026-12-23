@@ -1,7 +1,7 @@
 namespace indra
 
 fn usage() -> str {
-    "indra demo [--check]\nindra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]\nindra daemon | config check | configure | health | status | nodes | services | monitor | ping IP:PORT\nindra store status | get KEY | put KEY VALUE --request-id ID | delete KEY --request-id ID | add-node IP:PORT | drop-node IP:PORT | transfer IP:PORT\nindra pack JOB_ID INPUT | worker [--once]\nindra jobs list --queue NAME | show ID | dead --queue NAME | cancel ID TIME_MS --request-id ID | limit QUEUE N --request-id ID\nindra blob put PATH | get DIGEST --bytes SIZE --output PATH\nindra setu list | send PATH | get NAME --output PATH\nUse --config PATH or INDRA_CONFIG to select a node, or --endpoint IP:PORT to connect directly."
+    "indra demo [--check]\nindra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]\nindra daemon | config check | configure | health | status | nodes | services | monitor | ping IP:PORT\nindra configure [--seed IP:PORT ... | --clear-seeds] [--probe-interval-milliseconds N] [--request-timeout-milliseconds N]\nindra discovery | join IP:PORT | retire IP:PORT ...\nindra store status | get KEY | put KEY VALUE --request-id ID | delete KEY --request-id ID | transfer IP:PORT\nindra store add-node IP:PORT [--replace OLD] --request-id ID\nindra store drop-node IP:PORT ... --request-id ID\nindra pack JOB_ID INPUT | worker [--once]\nindra jobs list --queue NAME | show ID | dead --queue NAME | cancel ID TIME_MS --request-id ID | limit QUEUE N --request-id ID\nindra blob put PATH | get DIGEST --bytes SIZE --output PATH\nindra setu list | send PATH | get NAME --output PATH\nUse --config PATH or INDRA_CONFIG to select a node, or --endpoint IP:PORT to connect directly."
 }
 
 fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -39,14 +39,15 @@ pub fn routed(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys
         current = target[1].clone()
         response = rpc(scope_id, current, args)
     }
-    if response.ok && args.len() >= 2 && args[0] == "store" && (args[1] == "add-node" || args[1] == "drop-node") {
-        return await_change(scope_id, current, response.body)
+    if !response.ok && response.body == CHANGE_PENDING && args.len() >= 2 && args[0] == "store" &&
+        (args[1] == "add-node" || args[1] == "drop-node") {
+        return await_change(scope_id, current, args)
     }
     response
 }
 
 fn run(args: Vec<str>) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if args.is_empty() || args.contains("--help") { return success(usage()) }
     if args[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
@@ -79,7 +80,7 @@ fn run(args: Vec<str>) -> Reply
     remote(binding(config), config.peer, cmd)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Clock, std.sys.Random }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
     let reply = try { provide { std.tasks.PoolTasks } { run(std.os.args())? } } catch {
         std.sys.IoError { kind, path } => failure("I/O error ${std.text.show(kind)} at $path"),
@@ -95,21 +96,16 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.St
     0
 }
 
-@derive(std.Json)
-struct Change { term: u64, index: u64, target: Vec<str> }
-
-fn await_change(scope_id: str, peer: str, raw: str) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    let .Ok(change) = try std.json.decode<Change>(raw) else { return failure("invalid membership response") }
-    let deadline = std.sys.Clock.now() + 10000000000
+fn await_change(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
+    let query = args.clone()
+    query[0] = "membership-result"
+    let deadline = std.sys.Clock.now().saturating_add(10000000000)
     while std.sys.Clock.now() < deadline {
         std.sys.Clock.sleep(std.time.millis(75))
-        let reply = rpc(scope_id, peer, ["status"])
-        let .Ok(node) = try std.json.decode<Status>(reply.body) else { break }
-        if node.term != change.term { break }
-        if node.stable && node.config_index >= change.index {
-            if node.voter_ids != change.target { return failure("membership change aborted") }
-            return success(std.json.encode(node.voters))
-        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { break }
+        let reply = exchange(scope_id, peer, query, deadline - now) ?? failure(CHANGE_UNCONFIRMED)
+        if reply.ok || reply.body != CHANGE_PENDING { return move reply }
     }
-    failure("membership unconfirmed, check store status")
+    failure(CHANGE_UNCONFIRMED)
 }

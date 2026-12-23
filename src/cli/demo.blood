@@ -9,7 +9,8 @@ fn demo_config(root: str, name: str, bootstrap: str) -> Config
     let c = Config {
         cluster: file_digest(root),
         replica: if bootstrap.is_empty() { file_digest(root) } else { file_digest("$root/$name") },
-        seed: if bootstrap.is_empty() { peer.clone() } else { bootstrap.clone() },
+        seeds: if bootstrap.is_empty() { [] } else { [bootstrap.clone()] },
+        probe_interval_ms: SWIM_PERIOD / 1000000, request_timeout_ms: SWIM_TIMEOUT / 1000000,
         store: root.clone(), name: name.clone(), listen: peer.clone(), peer: peer.clone(),
         genesis: if bootstrap.is_empty() { peer } else { bootstrap.clone() },
         directory: "$root/$name", blob: "$root/$name-blobs", shared: "$root/$name-shared", client: false,
@@ -57,6 +58,43 @@ fn demo_files(config: Config, root: str, b: str) -> Reply
     success("files verified")
 }
 
+fn demo_sees(observer: Config, target: Config, state: str) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5000000000
+    let scope_id = binding(observer)
+    while std.sys.Clock.now() < until {
+        let reply = exchange(scope_id, observer.peer, ["discovery"], 250000000) ?? failure("busy")
+        if reply.ok && (try std.json.decode<Vec<Member>>(reply.body)) is .Ok(members) {
+            for m in members {
+                if m.peer == target.peer && m.name == target.name && m.state == state { return true }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+fn demo_membership(leader: Config, b: str, c: str) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    let scope_id = binding(leader)
+    let a = leader.peer
+    let removed = routed(scope_id, a, ["store", "drop-node", b.clone(), c.clone(), "--request-id", "remove"])
+    if !removed.ok { return removed }
+    let .Ok(remaining) = try std.json.decode<Vec<str>>(removed.body) else { return failure("invalid removal receipt") }
+    if remaining != [a.clone()] { return failure("incomplete voter removal") }
+    let retry = routed(scope_id, a, ["store", "drop-node", c.clone(), b.clone(), "--request-id", "remove"])
+    if !retry.ok || retry.body != removed.body { return failure("lost removal receipt") }
+    let conflict = routed(scope_id, a, ["store", "put", "demo", "wrong", "--request-id", "remove"])
+    if conflict.ok || conflict.body != REQUEST_CONFLICT { return failure("membership request ID reused") }
+    // Replay an admission from before the restart and the later removals.
+    let prior = routed(scope_id, a, ["store", "add-node", b.clone(), "--request-id", "add-$b"])
+    let expected: Vec<str> = [a.clone(), b.clone()]
+    if !prior.ok || prior.body != std.json.encode(expected) { return failure("lost admission receipt") }
+    let .Ok(current) = try std.json.decode<Status>(rpc(scope_id, a, ["status"]).body) else {
+        return failure("missing final replica status")
+    }
+    if !current.stable || current.voters != remaining { return failure("retry changed membership") }
+    success("verified SWIM recovery, files, failover, retry, packing job, restart, leadership transfer and membership receipts")
+}
+
 fn demo(check: bool) -> Reply
     needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.os.Errno } {
@@ -69,7 +107,7 @@ fn demo(check: bool) -> Reply
     defer alpha.abort()
     if check {
         let wrong = file_digest("unrelated cluster")
-        for op in ["store", "files", "raft", "discovery"] {
+        for op in ["store", "files", "raft", "discovery", "swim"] {
             if rpc(wrong, a.peer, [op.clone(), "probe"]).body != "wrong cluster" {
                 return failure("cluster validation failed for $op")
             }
@@ -82,7 +120,7 @@ fn demo(check: bool) -> Reply
     let gamma = launch(root, c)?
     defer gamma.abort()
     for id in [b.peer.clone(), c.peer.clone()] {
-        let change = routed(scope_id, a.peer, ["store", "add-node", id.clone()])
+        let change = routed(scope_id, a.peer, ["store", "add-node", id.clone(), "--request-id", "add-$id"])
         if !change.ok { return change }
     }
     let cmd: Vec<str> = ["store", "put", "demo", "replicated", "--request-id", "smoke"]
@@ -98,6 +136,7 @@ fn demo(check: bool) -> Reply
     }
     let files = demo_files(a, root, b.peer)?
     if !files.ok { return files }
+    if !demo_sees(b, a, "alive") { return failure("SWIM did not discover alpha") }
     let order = pack(scope_id, b.peer, ["pack", "42", "books"])
     if !order.ok { return order }
     std.sys.Process.kill(alpha.pid().to_u64(), 9)?
@@ -116,11 +155,13 @@ fn demo(check: bool) -> Reply
         let job = routed(scope_id, c.peer, ["jobs", "show", "42"])
         let .Ok(done) = try std.json.decode<Job>(job.body) else { return failure("job missing") }
         if done.state != "succeeded" || done.attempts != 1 { return failure("job failed") }
+        if !demo_sees(b, a, "unreachable") { return failure("SWIM did not detect the stopped leader") }
         let .Ok(current) = try std.json.decode<Status>(rpc(scope_id, b.peer, ["status"]).body) else {
             return failure("missing replica status")
         }
         let restarted = launch(root, a)?
         defer restarted.abort()
+        if !demo_sees(b, a, "alive") { return failure("SWIM did not detect the leader restart") }
         for _ in 0..50 {
             std.sys.Clock.sleep(std.time.millis(100))
             let .Ok(local) = try std.json.decode<Status>(rpc(scope_id, a.peer, ["status"]).body) else { continue }
@@ -135,7 +176,7 @@ fn demo(check: bool) -> Reply
                     if leader.leader == a.peer && leader.term > current.term {
                         let verified = rpc(scope_id, a.peer, ["store", "get", "demo"])
                         if verified.ok && verified.body == "recovered" {
-                            return success("verified files, failover, retry, packing job, restart and leadership transfer")
+                            return demo_membership(a, b.peer, c.peer)
                         }
                     }
                 }

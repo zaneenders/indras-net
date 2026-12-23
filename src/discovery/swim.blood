@@ -1,0 +1,202 @@
+namespace indra
+
+const SWIM_PERIOD: u64 = 300000000
+const SWIM_TIMEOUT: u64 = 45000000
+const SWIM_HELPERS: u64 = 3
+const SWIM_MAX_HEALTH: u64 = 4
+
+@derive(std.Json, Copy)
+struct SwimStats {
+    probes: u64, direct_acks: u64, indirect: u64, indirect_acks: u64,
+    relays: u64, missed: u64, refutations: u64, health: u64,
+}
+
+struct Suspicion {
+    start: u64, minimum: u64, deadline: u64, observers: Vec<str>,
+}
+
+struct SwimRound {
+    target: u64, incarnation: u64, direct_until: u64, deadline: u64,
+    indirect: bool, helpers: Vec<str>, nacks: Vec<str>,
+}
+
+// PING goes to the target. PING-REQ goes to a distinct helper, which can
+// only issue a direct PING. The original sequence follows both hops.
+@derive(std.Json)
+struct SwimPing { sequence: u64, to: str, target: str, gossip: SwimGossip }
+
+@derive(std.Json)
+struct SwimAck {
+    sequence: u64, to: str, target: str, gossip: SwimGossip,
+    // Only a successful relay carries a target observation. A helper that
+    // could not contact the target sends an explicit negative response.
+    witness: Option<Member>,
+}
+
+struct SwimCall { ping: SwimPing, deadline: u64 }
+
+fn swim_slow(mut d: Discovery) {
+    d.stats.health = std.num.min(SWIM_MAX_HEALTH, d.stats.health + 1)
+}
+
+fn swim_timeout(d: Discovery) -> u64 { d.timeout_ns * (1 + d.stats.health) }
+
+fn swim_suspect(mut d: Discovery, i: u64, observer: str, now: u64) {
+    let scale = 1u64
+    let size = d.members.len()
+    while size >= 10 {
+        scale = scale + 1
+        size = size / 10
+    }
+    let minimum = 3 * d.period_ns * scale
+    d.suspicions.insert(i, Suspicion {
+        start: now, minimum, deadline: now.saturating_add(3 * minimum), observers: [observer.clone()],
+    })
+    d.members[i].state = "suspect"
+    d.priority = i
+}
+
+fn swim_confirm(mut d: Discovery, i: u64, observer: str) {
+    let local = d.members[0].peer
+    let added = false
+    let _ = d.suspicions.modify(i) { mut s =>
+        if s.observers.len() <= SWIM_HELPERS && !s.observers.contains(observer) {
+            if observer == local { s.observers.insert(0, observer.clone()) ?? () }
+            else { s.observers.push(observer.clone()) }
+            // Independent reports shorten the original grace period. No
+            // observation, even a repeated one, can restart its clock.
+            let remaining = SWIM_HELPERS + 1 - s.observers.len()
+            s.deadline = s.start.saturating_add(s.minimum + 2 * s.minimum * remaining / SWIM_HELPERS)
+            added = true
+        }
+    }
+    if added && observer == local { announce(mut d, i) }
+}
+
+fn swim_expire(mut d: Discovery, now: u64) {
+    if d.suspicions.is_empty() { return }
+    let expired: Vec<u64> = []
+    d.suspicions.for_each { i, s => if now >= s.deadline { expired.push(i) } }
+    for i in expired {
+        let _ = d.suspicions.remove(i)
+        d.members[i].state = "unreachable"
+        announce(mut d, i)
+    }
+}
+
+fn swim_missed(mut d: Discovery, round: SwimRound, now: u64) {
+    let i = round.target
+    let m = d.members[i]
+    if m.incarnation != round.incarnation || m.state == "retired" || m.state == "unreachable" { return }
+    d.stats.missed = d.stats.missed + 1
+    swim_slow(mut d)
+    if round.nacks.len() < round.helpers.len() { swim_slow(mut d) }
+    let observer = d.members[0].peer.clone()
+    if m.state == "suspect" {
+        swim_confirm(mut d, i, observer)
+    } else {
+        swim_suspect(mut d, i, observer, now)
+        announce(mut d, i)
+    }
+}
+
+fn swim_next(mut d: Discovery) -> u64 {
+    let priority = std.mem.replace(mut d.priority, 0)
+    if priority != 0 && d.members[priority].state != "retired" {
+        for j in 0..d.order.len() {
+            if d.order[j] == priority {
+                let _ = d.order.try_remove(j)
+                break
+            }
+        }
+        return priority
+    }
+    while !d.order.is_empty() {
+        let .Some(i) = d.order.try_pop() else { break }
+        if d.members[i].state != "retired" { return i }
+    }
+    for i in 1..d.members.len() {
+        if d.members[i].state != "retired" { d.order.push(i) }
+    }
+    d.rng.shuffle(mut d.order)
+    d.order.try_pop() ?? 0
+}
+
+fn swim_helpers(mut d: Discovery, target: u64) -> Vec<str> {
+    let peers: Vec<str> = []
+    let eligible = 0u64
+    for i in 1..d.members.len() {
+        let member = d.members[i]
+        if i == target || member.state != "alive" { continue }
+        // Reservoir sampling keeps storage proportional to the fanout.
+        eligible = eligible + 1
+        if eligible <= SWIM_HELPERS { peers.push(member.peer.clone()) }
+        else {
+            let slot = d.rng.below(eligible)
+            if slot < SWIM_HELPERS { peers[slot] = member.peer.clone() }
+        }
+    }
+    peers
+}
+
+fn swim_ping(mut d: Discovery, sequence: u64, peer: str, target: str) -> SwimPing {
+    SwimPing {
+        sequence, to: peer.clone(), target: target.clone(), gossip: swim_gossip(mut d, peer, target),
+    }
+}
+
+// One outstanding round per observer. Keep the direct socket open while
+// the helpers race, so a slightly late direct ACK can still win.
+fn swim_step(mut d: Discovery, voters: Vec<str>, now: u64) -> Vec<SwimCall> {
+    swim_expire(mut d, now)
+    let calls: Vec<SwimCall> = []
+    if d.active is .Some(active) {
+        if d.members[active.target].state == "retired" {
+            d.active = .None
+            return calls
+        }
+        if now < active.direct_until { return calls }
+        if active.indirect && now < active.deadline { return calls }
+        let .Some(round) = std.mem.replace(mut d.active, .None) else { return calls }
+        if !round.indirect {
+            let target = d.members[round.target].peer.clone()
+            round.indirect = true
+            round.helpers = swim_helpers(mut d, round.target)
+            // A busy observer can miss an entire probe window. Give its
+            // helpers time to respond before blaming the target.
+            if !round.helpers.is_empty() && now.saturating_add(swim_timeout(d)) >= round.deadline {
+                swim_slow(mut d)
+                round.deadline = now.saturating_add(3 * swim_timeout(d))
+            }
+            for peer in round.helpers {
+                let seq = d.stats.probes
+                let ping = swim_ping(mut d, seq, peer, target)
+                calls.push(SwimCall { ping: move ping, deadline: round.deadline })
+            }
+            if !calls.is_empty() { d.stats.indirect = d.stats.indirect + 1 }
+        }
+        if now < round.deadline {
+            d.active = .Some(move round)
+            return calls
+        }
+        swim_missed(mut d, round, now)
+    }
+    if now < d.next_probe { return calls }
+    for peer in voters { discovery_seed(mut d, peer) }
+    let period = (d.period_ns + d.rng.below(3 * d.period_ns / 10)) * (1 + d.stats.health)
+    d.next_probe = now.saturating_add(period)
+    let i = swim_next(mut d)
+    if i == 0 { return calls }
+    let target = d.members[i].peer.clone()
+    let timeout = swim_timeout(d)
+    let deadline = now.saturating_add(4 * timeout)
+    d.active = .Some(SwimRound {
+        target: i, incarnation: d.members[i].incarnation, direct_until: now.saturating_add(timeout),
+        deadline, indirect: false, helpers: [], nacks: [],
+    })
+    d.stats.probes = d.stats.probes + 1
+    let seq = d.stats.probes
+    let ping = swim_ping(mut d, seq, target, target)
+    calls.push(SwimCall { ping: move ping, deadline })
+    calls
+}

@@ -6,6 +6,46 @@ struct StoreRow { key: str, value: Option<str>, document: bool }
 @derive(std.Json)
 struct StoreBatch { conditions: Vec<StoreRow>, writes: Vec<StoreRow>, jobs: Vec<Submission> }
 
+// Sort indices stably so reordering fields preserves every value, including
+// the relative order of repeated occurrences of the same key.
+priv fn document_order(keys: buf<str>) -> Vec<u64> {
+    let order: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { std.text.cmp(keys.get(a), keys.get(b)) })
+    order
+}
+
+priv fn same_items(left: buf<std.json.Value>, right: buf<std.json.Value>) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() {
+        if !same_value(left.get(i), right.get(i)) { return false }
+    }
+    true
+}
+
+priv fn same_value(left: std.json.Value, right: std.json.Value) -> bool {
+    match left {
+        .Object { keys, values } => {
+            let .Object { keys: other, values: members } = right else { return false }
+            if keys == other { return same_items(values, members) }
+            if keys.len() != other.len() { return false }
+            let a = document_order(keys)
+            let b = document_order(other)
+            for i in 0..keys.len() {
+                if keys.get(a[i]) != other.get(b[i]) || !same_value(values.get(a[i]), members.get(b[i])) {
+                    return false
+                }
+            }
+            true
+        }
+        .List { items } => {
+            let .List { items: other } = right else { return false }
+            same_items(items, other)
+        }
+        _ => left == right,
+    }
+}
+
 fn write_batch(mut s: State, raw: str, receipt: str) -> Reply {
     let .Ok(batch) = try std.json.decode<StoreBatch>(raw) else {
         return failure("Invalid batch")
@@ -15,10 +55,12 @@ fn write_batch(mut s: State, raw: str, receipt: str) -> Reply {
         if condition.value is .Some(expected) {
             let .Some(v) = actual else { return failure("Condition failed") }
             if condition.document != v.document { return failure("Condition failed") }
-            if condition.document {
-                let .Some(doc) = parse_document(expected) else { return failure("Invalid condition") }
-                if v.body != doc.body { return failure("Condition failed") }
-            } else if v.body != expected { return failure("Condition failed") }
+            if v.body == expected { continue }
+            if !condition.document { return failure("Condition failed") }
+            let .Ok(doc) = try std.json.Value.parse(expected) else { return failure("Invalid condition") }
+            if !doc.is_object() { return failure("Invalid condition") }
+            let .Ok(stored) = try std.json.Value.parse(v.body) else { return failure("Condition failed") }
+            if !same_value(stored, doc) { return failure("Condition failed") }
         } else if actual.is_some() { return failure("Condition failed") }
     }
     let prepared: Vec<Option<StoredValue>> = []

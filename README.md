@@ -15,7 +15,7 @@ blood test -k "coverage:"
 blood test src/verification
 # Run microbenchmarks for updates, snapshot encoding and Raft.
 blood bench --samples 10
-# Exercise replication, file transfers, leader failure, retries, a packing job and restart.
+# Check SWIM, replication, files, failover, jobs, restart and membership retries.
 ./indra demo --check
 # Run three temporary local daemons and copy the printed export into another terminal.
 ./indra demo
@@ -46,7 +46,9 @@ blood bench --samples 10
 ./indra init --config /tmp/beta.json --store-id local --replica-directory "$HOME/.local/state/indra-blood/beta" --port 7332 --name beta --replica-startup join --bootstrap-node 127.0.0.1:7331
 ./indra daemon --config /tmp/beta.json
 # Admit the replica from a third terminal.
-./indra store add-node 127.0.0.1:7332
+./indra store add-node 127.0.0.1:7332 --request-id admit-beta
 # Start a leadership election on a caught-up voter.
 ./indra store transfer 127.0.0.1:7332
+# Remove one or more voters in a single change.
+./indra store drop-node 127.0.0.1:7332 --request-id remove-beta
 ```

@@ -3,7 +3,6 @@ namespace indra
 fn tick(mut n: Node)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
-    discover(mut n.discovery, n.config, voter_endpoints(n.raft.voters))
     if n.config.client { return }
     let now = std.sys.Clock.now()
     if now >= n.election && n.raft.leader != n.raft.id {
@@ -111,8 +110,8 @@ fn file_loop(queue: std.sync.Channel<FileWork>, config: Config)
 }
 
 fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<FileWork>,
-    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>, mut out: ReplyQueue)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>, mut out: ReplyQueue, mut swim: SwimSockets)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     let .Ok(req) = try std.json.decode<Request>(data) else {
         std.sys.Net.close_quiet(move fd)
@@ -124,6 +123,10 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
     }
     if !in_cluster(n.config, req) {
         send_reply(mut out, move fd, failure("wrong cluster"))
+        return
+    }
+    if (req.args.get(0) ?? "") == "swim" {
+        swim_request(mut n.discovery, mut swim, mut out, move fd, req.args)
         return
     }
     if !n.config.client && n.raft.leader == n.raft.id && is_write(req.args) {
@@ -147,7 +150,7 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
 }
 
 fn event_loop(mut n: Node)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     let queue = std.sync.Channel.new<FileWork>(8)
     defer std.sync.Channel.close_drain(move queue) { move work =>
@@ -171,7 +174,7 @@ fn event_loop(mut n: Node)
 
 fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.Channel<Snapshot>,
     output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
     let listener = std.sys.Net.listen(address(n.config.listen)?, opts)?
@@ -182,14 +185,17 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
     defer Vec.drain_with(move pending) { move request => discard_incoming(move request) }
     let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
     defer close_replies(move out)
+    let swim = open_swim(n.config)?
+    defer close_swim(move swim)
     let buffered = 0u64
     let started: Option<u64> = .None
     while true {
         tick(mut n)?
+        swim_tick(mut n, mut swim, mut out)
         if !n.config.client { checkpoint_step(mut n, mut started, input, output)? }
         let progress = flush_replies(mut out)
         for _ in 0..16 {
-            if pending.len() + out.frames.len() >= 64 { break }
+            if pending.len() + out.frames.len() + swim.relays >= 64 { break }
             let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => break,
                 _ => ?
@@ -226,7 +232,7 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
                     if count == 0 {
                         std.sys.Net.close_quiet(move fd)
                     } else if rx.view_of()[rx.len() - 1] == 10 {
-                        process(mut n, move fd, rx.to_str() ?? "", queue, mut commands, mut clients, mut out)?
+                        process(mut n, move fd, rx.to_str() ?? "", queue, mut commands, mut clients, mut out, mut swim)?
                     } else if rx.len() == FRAME_LIMIT {
                         std.sys.Net.close_quiet(move fd)
                     } else {
@@ -262,7 +268,7 @@ fn discard_incoming(move item: Incoming) needs { std.sys.Net } {
 }
 
 fn serve(c: Config, config_path: str) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     if !c.blob.is_empty() { std.sys.Fs.make_dir_all(c.blob)? }
     if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
@@ -271,7 +277,7 @@ fn serve(c: Config, config_path: str) -> Reply
         config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
         applied: 0, started: std.sys.Clock.now(), election: 0, heartbeat: 0,
     }
-    restore_members(mut n)?
+    restore_members(mut n)
     if c.client {
         event_loop(mut n)?
         return success("stopped")

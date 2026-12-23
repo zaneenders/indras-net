@@ -18,6 +18,7 @@ fn record_write(mut stats: Timings, elapsed: u64, ok: bool) {
 
 @derive(std.Json)
 struct Metrics {
+    swim: SwimStats,
     write_count: u64, write_errors: u64,
     write_p50_us: u64, write_p95_us: u64, write_p99_us: u64,
     recovery_us: u64, checkpoint_us: u64, election_us: u64,
@@ -41,6 +42,7 @@ fn metrics(n: Node) -> Metrics {
         }
     }
     Metrics {
+        swim: n.discovery.stats,
         write_count: n.timings.count, write_errors: n.timings.errors,
         write_p50_us: percentile_us(samples, 50), write_p95_us: percentile_us(samples, 95),
         write_p99_us: percentile_us(samples, 99), recovery_us: n.timings.recovery / 1000,

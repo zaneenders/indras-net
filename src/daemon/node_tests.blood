@@ -36,13 +36,13 @@ test "recover a durable command and its receipt after a restart" {
         let seed = "127.0.0.1:1"
         assert handle(mut n, ["join", seed.clone()])?.ok
         n.discovery = discovery_new(config)
-        restore_members(mut n)?
+        restore_members(mut n)
         assert n.discovery.members[1].peer == seed
         assert n.discovery.members[1].state == "new"
         n.discovery.members[1].state = "unreachable"
         assert handle(mut n, ["retire", seed.clone()])?.ok
         n.discovery = discovery_new(config)
-        restore_members(mut n)?
+        restore_members(mut n)
         assert n.discovery.members[1].state == "retired"
         let write: Vec<str> = ["store", "put", "key", "original", "--request-id", "1"]
         let receipt = handle(mut n, write)?
@@ -69,7 +69,7 @@ test "metrics keep the newest 256 writes and expose per-voter lag" {
     for i in 1..=300 { record_write(mut n.timings, i * 1000, i % 10 != 0) }
     raft_elect(mut n.raft)
     let peer = "127.0.0.1:7002"
-    let _ = raft_change(mut n.raft, [replica_id(c), peer.clone()])
+    let _ = raft_change(mut n.raft, [replica_id(c), peer.clone()], .None)
     let m = metrics(n)
     assert m.write_count == 300 && m.write_errors == 30
     assert m.write_p50_us == 172 && m.write_p95_us == 288 && m.write_p99_us == 298
@@ -82,13 +82,14 @@ test "removed seeds route to remaining voters without serving local data or redi
         let n = fixture_node(c)
         let other = discovery_fixture("7002", false)
         let unrelated = discovery_fixture("7003", false)
-        assert discovery_merge(mut n.discovery, discovery_status(discovery_new(unrelated)), unrelated.peer)
+        let visitor = discovery_new(unrelated)
+        assert share_gossip(mut n.discovery, mut visitor, 0)
         let voters: Vec<str> = [n.raft.id.clone(), replica_id(other)]
         n.raft = raft_new(replica_id(c), voters)
         let b = raft_new(replica_id(other), voters)
         raft_elect(mut n.raft)
         for _ in 0..2 { raft_exchange(mut n.raft, mut b)? }
-        assert raft_change(mut n.raft, [b.id.clone()]) == 2
+        assert raft_change(mut n.raft, [b.id.clone()], .None) == 2
         for _ in 0..2 { raft_exchange(mut n.raft, mut b)? }
         assert n.raft.leader.is_empty() && n.raft.retired.contains(n.raft.id)
         let query: Vec<str> = ["store", "get", "key"]
@@ -153,7 +154,7 @@ test "reusing a voter endpoint requires a distinct journal and admission through
         for _ in 0..4 { raft_exchange(mut a, mut c)? }
         assert c.commit >= index && c.log[index - 1].payload == write
         let target: Vec<str> = [a.id.clone(), c.id.clone(), b.raft.id.clone()]
-        assert raft_change(mut a, target) > 0
+        assert raft_change(mut a, target, .None) > 0
         raft_exchange(mut a, mut b.raft)?
         assert a.learners.contains(b.raft.id) && !raft_voter(b.raft, b.raft.id)
         raft_exchange(mut a, mut c)?

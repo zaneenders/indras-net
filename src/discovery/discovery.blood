@@ -1,8 +1,8 @@
 namespace indra
 
-// Membership is independent of voting rights. The first member is always
-// local. Only that member may increase its incarnation to refute suspicion.
-@derive(std.Json)
+// Discovery never grants or removes a Raft vote. Index zero is the local
+// member. Indices remain stable, including after an explicit retirement.
+@derive(std.Json, Eq)
 struct Member {
     peer: str,
     name: str,
@@ -13,8 +13,21 @@ struct Member {
 
 struct Discovery {
     members: Vec<Member>,
-    cursor: u64,
+    seeds: Vec<str>,
+    remembered: Set<str>,
+    period_ns: u64,
+    timeout_ns: u64,
+    rng: std.rand.Rng,
+    order: Vec<u64>,
+    priority: u64,
     next_probe: u64,
+    active: Option<SwimRound>,
+    suspicions: Map<u64, Suspicion>,
+    rumors: Vec<Rumor>,
+    repair: Map<str, u64>,
+    stats: SwimStats,
+    contacts_dirty: bool,
+    next_save: u64,
 }
 
 const DISCOVERY_LIMIT: u64 = 512
@@ -27,11 +40,30 @@ fn discovery_index(d: Discovery, peer: str) -> u64 {
 }
 
 fn discovery_seed(mut d: Discovery, peer: str) {
-    if d.members.len() < DISCOVERY_LIMIT && discovery_index(d, peer) == d.members.len() {
-        d.members.push(Member {
-            peer: peer.clone(), name: "", services: [], incarnation: 0, state: "new",
-        })
+    if d.members.len() >= DISCOVERY_LIMIT || discovery_index(d, peer) < d.members.len() { return }
+    let i = d.members.len()
+    d.members.push(Member { peer: peer.clone(), name: "", services: [], incarnation: 0, state: "new" })
+    let position = d.rng.below(d.order.len() + 1)
+    d.order.insert(position, i) ?? ()
+}
+
+// Existing SWIM members keep stable indices across configuration reloads.
+// Validate the complete replacement before touching the next probe or roster.
+fn discovery_configure(mut d: Discovery, seeds: Vec<str>) -> bool {
+    let required = d.members.len()
+    for seed in seeds {
+        let i = discovery_index(d, seed)
+        if i == d.members.len() { required = required + 1 }
+        else if d.members[i].state == "retired" { return false }
     }
+    if required > DISCOVERY_LIMIT { return false }
+    d.seeds = seeds.clone()
+    for seed in seeds { discovery_seed(mut d, seed) }
+    if !seeds.is_empty() {
+        d.priority = discovery_index(d, seeds[0])
+        d.next_probe = 0
+    }
+    true
 }
 
 fn discovery_new(c: Config) -> Discovery {
@@ -42,9 +74,19 @@ fn discovery_new(c: Config) -> Discovery {
     let local = Member {
         peer: c.peer.clone(), name: c.name.clone(), services, incarnation: 1, state: "alive",
     }
-    let d = Discovery { members: [local], cursor: 1, next_probe: 0 }
-    discovery_seed(mut d, c.seed)
-    discovery_seed(mut d, c.genesis)
+    let seed = 0u64
+    for ch in c.replica.chars() { seed = std.rand.splitmix_mix(seed ^ ch.to_u64()) }
+    let d = Discovery {
+        members: [local], seeds: [], remembered: Set.new(), period_ns: c.probe_interval_ms * 1000000,
+        timeout_ns: c.request_timeout_ms * 1000000,
+        rng: std.rand.seeded(seed), order: [], priority: 0, next_probe: 0,
+        active: .None, suspicions: Map.new(), rumors: [], repair: Map.new(),
+        stats: SwimStats { probes: 0, direct_acks: 0, indirect: 0, indirect_acks: 0, relays: 0,
+            missed: 0, refutations: 0, health: 0 },
+        contacts_dirty: false, next_save: 0,
+    }
+    let _ = discovery_configure(mut d, c.seeds)
+    if !c.client { discovery_seed(mut d, c.genesis) }
     d
 }
 
@@ -63,140 +105,93 @@ fn discovery_status(d: Discovery) -> str {
     std.json.encode(d.members)
 }
 
-fn discovery_rank(state: str) -> u64 {
-    if state == "new" { return 0 }
-    if state == "alive" { return 1 }
-    if state == "suspect" { return 2 }
-    if state == "unreachable" { return 3 }
-    if state == "retired" { return 4 }
-    5
-}
-
-fn discovery_merge(mut d: Discovery, data: str, expected: str) -> bool {
-    let gossip = std.json.decode<Vec<Member>>(data) ?? []
-    if gossip.is_empty() || gossip.len() > DISCOVERY_LIMIT || gossip[0].state != "alive"
-        || gossip[0].peer == d.members[0].peer || (!expected.is_empty() && gossip[0].peer != expected) {
-        return false
-    }
-    for member in gossip {
-        if !valid_peer(member.peer) || discovery_rank(member.state) > 4
-            || member.incarnation >= 18446744073709551614 { return false }
-    }
-    for member in gossip {
-        let i = discovery_index(d, member.peer)
-        if i == 0 {
-            // Reannounce local metadata after a restart under the same endpoint.
-            let stale = member.name != d.members[0].name || member.services != d.members[0].services
-            if member.state != "retired" && member.incarnation >= d.members[0].incarnation &&
-                (member.incarnation > d.members[0].incarnation || member.state != "alive" || stale) {
-                d.members[0].incarnation = member.incarnation + 1
-            }
-        } else if i == d.members.len() {
-            if d.members.len() < DISCOVERY_LIMIT { d.members.push(member.clone()) }
-        } else if d.members[i].state != "retired" {
-            let newer = member.incarnation > d.members[i].incarnation
-            let escalated = member.incarnation == d.members[i].incarnation
-                && discovery_rank(member.state) > discovery_rank(d.members[i].state)
-            if newer || escalated || member.state == "retired" { d.members[i] = member.clone() }
-        }
-    }
-    true
-}
-
-fn discovery_rpc(mut d: Discovery, c: Config, args: Vec<str>) -> Reply {
+fn discovery_rpc(mut d: Discovery, args: Vec<str>) -> Reply {
+    if args == ["discovery"] { return success(discovery_status(d)) }
     if args.is_empty() { return failure("missing membership command") }
-    if args[0] == "discovery" {
-        if args.len() == 1 { return success(discovery_status(d)) }
-        if args.len() != 3 || args[1] != c.store || !discovery_merge(mut d, args[2], "") {
-            return failure("invalid discovery request")
-        }
-        return success(discovery_status(d))
-    }
     if args[0] == "join" {
-        if args.len() != 2 || !valid_peer(args[1]) || args[1] == c.peer {
+        if args.len() != 2 || !valid_contact(args[1]) || args[1] == d.members[0].peer {
             return failure("expected another node's IPv4:port")
         }
         discovery_seed(mut d, args[1])
         let i = discovery_index(d, args[1])
         if i == d.members.len() { return failure("membership full") }
         if d.members[i].state == "retired" { return failure("peer retired") }
-        d.cursor = i
+        let _ = d.remembered.insert(args[1].clone())
+        d.priority = i
         d.next_probe = 0
         return success("probe queued")
     }
     if args[0] == "retire" && args.len() > 1 {
         for i in 1..args.len() {
+            if d.seeds.contains(args[i]) { return failure("remove configured seeds before retiring them") }
             let index = discovery_index(d, args[i])
-            if index == d.members.len() || d.members[index].state != "unreachable" {
+            if index == d.members.len() ||
+                (d.members[index].state != "unreachable" && d.members[index].state != "retired") {
                 return failure("can only retire unreachable peers")
             }
         }
         for i in 1..args.len() {
             let index = discovery_index(d, args[i])
+            if d.members[index].state == "retired" { continue }
             d.members[index].state = "retired"
+            announce(mut d, index)
         }
         return success("retired")
     }
-    failure("expected join or retire with peer endpoints")
-}
-
-fn discovery_missed(mut d: Discovery, i: u64) {
-    let state = d.members[i].state
-    if state == "new" || state == "alive" {
-        d.members[i].state = "suspect"
-    } else if state == "suspect" {
-        d.members[i].state = "unreachable"
-    }
-}
-
-fn discover(mut d: Discovery, c: Config, voters: Vec<str>) needs { std.sys.Net, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now < d.next_probe { return }
-    // Vary the probe spacing to avoid synchronized outbound calls between
-    // daemons. A single short RPC bounds time away from the Raft event loop.
-    let salt: u64 = 0
-    for ch in c.peer.chars() { salt = (salt * 31 + ch.to_u64()) % 997 }
-    d.next_probe = now + 300000000 + (now + salt * 83000000) % 170000000
-    for peer in voters { discovery_seed(mut d, peer) }
-    for _ in 1..d.members.len() {
-        if d.cursor >= d.members.len() { d.cursor = 1 }
-        let i = d.cursor
-        d.cursor = i + 1
-        if d.members[i].state == "retired" { continue }
-        let peer = d.members[i].peer.clone()
-        let args: Vec<str> = ["discovery", c.store.clone(), discovery_status(d)]
-        let reply = exchange(binding(c), peer, args, 45000000) ?? failure("probe failed")
-        if !reply.ok || !discovery_merge(mut d, reply.body, peer) { discovery_missed(mut d, i) }
-        break
-    }
+    failure("expected discovery, join or retire with peer endpoints")
 }
 
 @derive(std.Json)
-struct Contacts { scope_id: str, replica: str, seeds: Vec<str>, retired: Vec<str> }
+struct Contacts { scope_id: str, replica: str, seeds: Vec<str>, retired: Vec<Member> }
 
 // Restore addresses and retirements, never a previous liveness observation.
 fn save_members(n: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
     let contacts = Contacts { scope_id: binding(n.config), replica: replica_id(n.config), seeds: [], retired: [] }
     for i in 1..n.discovery.members.len() {
         let m = n.discovery.members[i]
-        if m.state == "retired" { contacts.retired.push(m.peer.clone()) }
-        else { contacts.seeds.push(m.peer.clone()) }
+        if m.state == "retired" { contacts.retired.push(m.clone()) }
+        // A configured address alone is not contact history. Keep explicit
+        // joins and previously saved contacts even before their first ACK.
+        else if m.incarnation > 0 || n.discovery.remembered.contains(m.peer) { contacts.seeds.push(m.peer.clone()) }
     }
     durable("${n.config_path}.contacts", std.json.encode(contacts))?
 }
 
-fn restore_members(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+// History is a cache. A malformed last record must not leave an earlier
+// record installed, even if the earlier record was a retirement.
+fn restore_contacts(mut d: Discovery, c: Config, contacts: Contacts) -> bool {
+    if contacts.scope_id != binding(c) || contacts.replica != replica_id(c) ||
+        contacts.seeds.len() + contacts.retired.len() >= DISCOVERY_LIMIT { return false }
+    let seen = Set.new<str>()
+    let required = d.members.len()
+    for peer in contacts.seeds {
+        if peer == c.peer || !valid_contact(peer) || !seen.insert(peer.clone()) { return false }
+        if discovery_index(d, peer) == d.members.len() { required = required + 1 }
+    }
+    for m in contacts.retired {
+        if m.state != "retired" || m.peer == c.peer ||
+            !valid_swim_member(m) || !seen.insert(m.peer.clone()) { return false }
+        if discovery_index(d, m.peer) == d.members.len() { required = required + 1 }
+    }
+    if required > DISCOVERY_LIMIT { return false }
+    for peer in contacts.seeds {
+        discovery_seed(mut d, peer)
+        let _ = d.remembered.insert(peer.clone())
+    }
+    for m in contacts.retired {
+        if d.seeds.contains(m.peer) { continue }
+        discovery_seed(mut d, m.peer)
+        let i = discovery_index(d, m.peer)
+        d.members[i] = m.clone()
+        announce(mut d, i)
+    }
+    true
+}
+
+fn restore_members(mut n: Node) needs { std.sys.Fs } {
     let path = "${n.config_path}.contacts"
-    if !std.sys.Fs.exists(path)? { return }
-    let contacts = std.json.decode<Contacts>(std.sys.Fs.read_text(path)?)?
-    if contacts.scope_id != binding(n.config) || contacts.replica != replica_id(n.config) { return }
-    for seed in contacts.seeds {
-        if valid_peer(seed) { discovery_seed(mut n.discovery, seed) }
-    }
-    for peer in contacts.retired {
-        if peer == n.config.peer || !valid_peer(peer) { continue }
-        discovery_seed(mut n.discovery, peer)
-        let index = discovery_index(n.discovery, peer)
-        if index < n.discovery.members.len() { n.discovery.members[index].state = "retired" }
-    }
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow(path, 4194304) else { return }
+    let .Ok(text) = try raw.to_str() else { return }
+    let .Ok(contacts) = try std.json.decode<Contacts>(text) else { return }
+    let _ = restore_contacts(mut n.discovery, n.config, contacts)
 }

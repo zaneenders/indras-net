@@ -78,7 +78,7 @@ fn recover_config(mut r: Raft, peer: str, pending: PendingConfig) -> bool {
     let entry = pending.entry
     if peer == r.id || r.retired.contains(peer) || pending.index != raft_last(r) + 1 ||
         entry.term != r.term || entry.term != raft_term_at(r, raft_last(r)) ||
-        !entry.payload.is_empty() || !entry.target.is_empty() { return false }
+        !entry.payload.is_empty() || !entry.target.is_empty() || entry.change.is_some() { return false }
     if r.learners.contains(r.id) {
         let admission = r.log[r.config_index - r.base.index - 1]
         if !r.voters.contains(peer) || entry.old != r.voters || entry.voters != admission.target { return false }

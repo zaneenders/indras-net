@@ -56,7 +56,7 @@ test "coverage: learner timeout, recovery, joint consensus and durable writes" {
         let a = raft_new("a", ["a"])
         let b = raft_new("b", ["a"])
         raft_elect(mut a)
-        assert raft_change(mut a, ["a", "b"]) == 2
+        assert raft_change(mut a, ["a", "b"], .None) == 2
         for i in 0..delay {
             let before = a.commit
             let written = raft_submit(mut a, "payload-$i")

@@ -1,0 +1,187 @@
+namespace indra
+
+// SWIM uses the existing cluster-scoped TCP listener. No probe may block
+// the Raft event loop, including a helper's outbound connection.
+const SWIM_FRAME_LIMIT: u64 = 131072
+const SWIM_RELAY_LIMIT: u64 = 8
+
+linear struct SwimStream {
+    fd: std.os.Fd, connecting: bool,
+    tx: std.bytes.Bytes, pos: u64, rx: std.bytes.Bytes,
+}
+
+linear enum SwimOrigin {
+    Local,
+    Relay { fd: std.os.Fd, requester: str },
+}
+
+linear struct SwimPending { stream: SwimStream, call: SwimCall, origin: SwimOrigin }
+
+linear struct SwimSockets {
+    scope_id: str, poller: std.sys.Poller, pending: Vec<SwimPending>, relays: u64,
+}
+
+fn open_swim(c: Config) -> SwimSockets needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    SwimSockets { scope_id: binding(c), poller: move poller, pending: Vec.new_linear<SwimPending>(), relays: 0 }
+}
+
+fn close_swim_stream(move stream: SwimStream) needs { std.sys.Net } {
+    match move stream { SwimStream { fd, .. } => std.sys.Net.close_quiet(move fd) }
+}
+
+fn discard_swim(move item: SwimPending) needs { std.sys.Net } {
+    match move item {
+        SwimPending { stream, origin, .. } => {
+            close_swim_stream(move stream)
+            match move origin {
+                .Local => (),
+                .Relay { fd, .. } => std.sys.Net.close_quiet(move fd),
+            }
+        }
+    }
+}
+
+fn close_swim(move io: SwimSockets) needs { std.sys.Net, std.sys.Poll } {
+    match move io {
+        SwimSockets { poller, pending, .. } => {
+            std.sys.Poll.close(mut poller) ?? ()
+            Vec.drain_with(move pending) { move item => discard_swim(move item) }
+        }
+    }
+}
+
+fn swim_dial(mut io: SwimSockets, ping: SwimPing) -> SwimStream
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let req = Request { scope_id: io.scope_id.clone(), args: ["swim", std.json.encode(ping)] }
+    let tx = frame_bytes(std.json.encode(req))?
+    if tx.len() > SWIM_FRAME_LIMIT { fail wire_error(.Invalid) }
+    let .Ok(addr) = try address(ping.to) else { fail wire_error(.Invalid) }
+    let dial = std.sys.Net.connect_start(addr)?
+    let rx = std.bytes.Bytes.new()
+    match move dial {
+        .Connected { fd } => SwimStream { fd: move fd, connecting: false, tx: move tx, pos: 0, rx: move rx },
+        .InProgress { fd } => {
+            errdefer std.sys.Net.close_quiet(move fd)
+            let token = std.sys.Token { raw: fd.borrow().raw_fd().to_u64() }
+            std.sys.Poll.register_fd(mut io.poller, fd.borrow(), token, std.sys.Interest.of(.Writable))?
+            SwimStream { fd: move fd, connecting: true, tx: move tx, pos: 0, rx: move rx }
+        }
+    }
+}
+
+fn swim_request(mut d: Discovery, mut io: SwimSockets, mut out: ReplyQueue, move fd: std.os.Fd, args: Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if args.len() != 2 || args[1].len() > SWIM_FRAME_LIMIT {
+        send_reply(mut out, move fd, failure("invalid SWIM frame"))
+        return
+    }
+    let .Ok(ping) = try std.json.decode<SwimPing>(args[1]) else {
+        send_reply(mut out, move fd, failure("invalid SWIM ping"))
+        return
+    }
+    match move swim_receive(mut d, ping, std.sys.Clock.now(), io.relays < SWIM_RELAY_LIMIT) {
+        .Respond { reply } => send_reply(mut out, move fd, reply),
+        .Relay { requester, call } => {
+            let .Ok(stream) = try swim_dial(mut io, call.ping) else {
+                let nack = swim_reply(mut d, call.ping.sequence, requester, call.ping.target, .None)
+                send_reply(mut out, move fd, nack)
+                return
+            }
+            io.relays = io.relays + 1
+            io.pending.push_linear(SwimPending {
+                stream: move stream, call: move call,
+                origin: .Relay { fd: move fd, requester: move requester },
+            })
+        }
+    }
+}
+
+fn swim_io(mut stream: SwimStream, mut poller: std.sys.Poller, events: Vec<std.sys.PollEvent>) -> Option<Reply>
+    needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if stream.connecting {
+        let token = stream.fd.borrow().raw_fd().to_u64()
+        let ready = for event in events {
+            if event.token.raw == token { break true }
+        } else { false }
+        if !ready { return .None }
+        std.sys.Poll.deregister_fd(mut poller, stream.fd.borrow())?
+        stream.connecting = false
+        std.sys.Net.connect_finish(stream.fd)?
+    }
+    if stream.pos < stream.tx.len() {
+        let sent = std.sys.Net.send_from(stream.fd, stream.tx, stream.pos)?
+        if sent == 0 { fail wire_error(.BrokenPipe) }
+        stream.pos = stream.pos + sent
+        if stream.pos < stream.tx.len() { return .None }
+    }
+    let room = SWIM_FRAME_LIMIT - stream.rx.len()
+    if std.sys.Net.recv_upto(stream.fd, mut stream.rx, std.num.min(65536, room))? == 0 {
+        fail wire_error(.UnexpectedEof)
+    }
+    if stream.rx.view_of()[stream.rx.len() - 1] != 10 {
+        if stream.rx.len() == SWIM_FRAME_LIMIT { fail wire_error(.Invalid) }
+        return .None
+    }
+    let reply = std.json.decode<Reply>(stream.rx.to_str() ?? "") ?? failure("malformed SWIM reply")
+    .Some(move reply)
+}
+
+fn poll_swim(mut d: Discovery, mut io: SwimSockets, mut out: ReplyQueue, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if io.pending.is_empty_linear() { return }
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut io.poller, mut events, .Some(0)) ?? 0
+    let pending = std.mem.replace(mut io.pending, Vec.new_linear<SwimPending>())
+    defer Vec.drain_with(move pending) { move item => discard_swim(move item) }
+    while !pending.is_empty_linear() {
+        let .Ok(item) = try pending.pop_linear() else { break }
+        let cancelled = item.origin is .Local && (d.active.is_none() || item.call.ping.sequence != d.stats.probes)
+        let reply: Option<Reply> = if cancelled || now >= item.call.deadline {
+            .Some(failure("probe expired"))
+        } else {
+            try {
+                swim_io(mut item.stream, mut io.poller, events)?
+            } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => .None,
+                std.sys.IoError { .. } => .Some(failure("probe failed")),
+            }
+        }
+        let .Some(result) = reply else {
+            io.pending.push_linear(move item)
+            continue
+        }
+        if item.stream.connecting { std.sys.Poll.deregister_fd(mut io.poller, item.stream.fd.borrow()) ?? () }
+        match move item {
+            SwimPending { stream, call, origin } => {
+                close_swim_stream(move stream)
+                match move origin {
+                    .Local => swim_result(mut d, call, result, now),
+                    .Relay { fd, requester } => {
+                        io.relays = io.relays - 1
+                        let witness = swim_relay_result(mut d, call, result, now)
+                        let ack = swim_reply(mut d, call.ping.sequence, requester, call.ping.target, move witness)
+                        send_reply(mut out, move fd, ack)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn swim_tick(mut n: Node, mut io: SwimSockets, mut out: ReplyQueue)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    poll_swim(mut n.discovery, mut io, mut out, now)
+    let voters: Vec<str> = if !n.config.client && now >= n.discovery.next_probe { voter_endpoints(n.raft.voters) } else { [] }
+    for call in move swim_step(mut n.discovery, voters, now) {
+        let .Ok(stream) = try swim_dial(mut io, call.ping) else { continue }
+        io.pending.push_linear(SwimPending { stream: move stream, call: move call, origin: .Local })
+    }
+    // Coalesce gossip during joins. A failed disk write must not trigger
+    // another sync attempt on every pass through the Raft event loop.
+    if n.discovery.contacts_dirty && now >= n.discovery.next_save && !n.config_path.is_empty() {
+        n.discovery.next_save = now.saturating_add(SWIM_PERIOD)
+        if (try save_members(n)).is_ok() { n.discovery.contacts_dirty = false }
+    }
+}
