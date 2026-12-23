@@ -29,7 +29,7 @@ test "documents reject invalid input and round trip structured values" {
 }
 
 fn sample_job() -> str {
-    r#"{"id":"j","queue":"pack","name":"box","version":1,"input":"abc","maximumAttempts":3,"initialRetryDelay":100,"maximumRetryDelay":1000,"notBefore":0,"timeout":60000}"#
+    r#"{"id":"j","queue":"pack","name":"box","version":1,"input":"abc","maximumAttempts":3,"initialRetryDelay":100,"maximumRetryDelay":1000,"notBefore":0,"attemptPolicy":{"WhileProgressing":{"startWithin":60000,"stallAfter":[{"stage":0,"milliseconds":60000}]}}}"#
 }
 
 test "claim, fencing, progress, expiry, backoff, and retained attempts" {
@@ -39,7 +39,7 @@ test "claim, fencing, progress, expiry, backoff, and retained attempts" {
     assert !apply(mut s, ["jobs", "list", "--queue", "other"]).body.contains("box")
     assert apply(mut s, ["jobs", "claim", "j", "0", "0", "worker", "--request-id", "2"]).ok
     assert !apply(mut s, ["jobs", "claim", "j", "0", "1", "other", "--request-id", "3"]).ok
-    assert apply(mut s, ["jobs", "renew", "j", "1", "1000", "1", "1", "--request-id", "4"]).ok
+    assert apply(mut s, ["jobs", "renew", "j", "1", "1000", "1", "1", "0", "--request-id", "4"]).ok
     assert !apply(mut s, ["jobs", "expire", "j", "1", "16000", "1", "--request-id", "5"]).ok
     assert apply(mut s, ["jobs", "expire", "j", "1", "16000", "2", "--request-id", "6"]).ok
     assert !apply(mut s, ["jobs", "claim", "j", "1", "16099", "other", "--request-id", "7"]).ok
@@ -138,7 +138,7 @@ test "queue saturation can reclaim a retired definition without expiring unrelat
     assert expired.submission.id == "retired" && expired.state == "running"
     assert s.leases == 2 && s.queue_leases.get("pack")? == 1
     // A concurrent renewal fences the observation, including after recovery.
-    assert write_job(mut s, ["jobs", "renew", "retired", "1", "15000", "1", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "retired", "1", "15000", "1"]).ok
     let restored = std.json.decode<State>(std.json.encode(s))?
     assert !write_job(mut restored, ["jobs", "expire", "retired", "1", "30000", "1"]).ok
     assert read_jobs(restored, query).body.is_empty()

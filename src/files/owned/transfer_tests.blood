@@ -1,0 +1,230 @@
+namespace indra
+
+priv fn owned_test_request(mut uploads: OwnedTransfers, c: Config, r: OwnedBlobRef, op: str, move args: Vec<str>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } {
+    let request: Vec<str> = ["files", "owned", op.clone(), std.json.encode(r)]
+    request.append_move(move args)
+    file_server(c.blob, "", c.peer, mut uploads, request)
+}
+
+priv fn owned_test_reference(mut uploads: OwnedTransfers, c: Config, allocation: str, data: str) -> OwnedBlobRef needs { std.sys.Fs, std.sys.Clock } {
+    let id = file_server(c.blob, "", c.peer, mut uploads, ["files", "owned", "identity"])
+    OwnedBlobRef {
+        host: c.peer.clone(), storage_id: id.body.clone(), allocation: allocation.clone(),
+        sha256: file_digest(data), byte_count: data.len(),
+    }
+}
+
+priv fn owned_test_upload(mut uploads: OwnedTransfers, c: Config, r: OwnedBlobRef, data: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let ticket = owned_test_request(mut uploads, c, r, "begin", [])
+    if !ticket.ok || !file_id(ticket.body) { return false }
+    if !data.is_empty() {
+        let bytes = std.enc.base64_str(data, .Standard)
+        let sent = owned_test_request(mut uploads, c, r, "write", [ticket.body.clone(), "0", bytes])
+        if !sent.ok || sent.body != "${data.len()}" { return false }
+    }
+    owned_test_request(mut uploads, c, r, "commit", [ticket.body.clone()]).ok
+}
+
+test "owned blobs: duplicate publication, early and repeated release, empty content and other owners" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "owned", "")?
+        std.sys.Fs.make_dir_all(c.blob)?
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        for bytes in ["abc", ""] {
+            let a = owned_test_reference(mut uploads, c, "first-$bytes", bytes)
+            let b = owned_test_reference(mut uploads, c, "second-$bytes", bytes)
+            let pending = owned_test_reference(mut uploads, c, "third-$bytes", bytes)
+            assert owned_test_request(mut uploads, c, pending, "release", []).ok
+            assert owned_test_request(mut uploads, c, pending, "begin", []).body == OWNED_RELEASED
+            assert owned_test_upload(mut uploads, c, a, bytes)
+            assert owned_test_upload(mut uploads, c, b, bytes)
+            assert owned_test_request(mut uploads, c, a, "begin", []).body == "present"
+            assert owned_test_request(mut uploads, c, a, "release", []).ok
+            assert owned_test_request(mut uploads, c, a, "release", []).ok
+            assert owned_test_request(mut uploads, c, a, "info", []).body == OWNED_RELEASED
+            assert owned_test_request(mut uploads, c, a, "read", ["0"]).body == OWNED_RELEASED
+            assert owned_test_request(mut uploads, c, a, "begin", []).body == OWNED_RELEASED
+            assert owned_test_request(mut uploads, c, b, "info", []).body == "present"
+            if !bytes.is_empty() { assert owned_test_request(mut uploads, c, b, "read", ["0"]).body == "YWJj" }
+        }
+        assert file_server(c.blob, "", c.peer, mut uploads, ["files", "blob", "list", "", "10"]).body == "[]"
+    }
+}
+
+test "owned blobs: a release fences outstanding transfers, even after a restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "owned", "")?
+        std.sys.Fs.make_dir_all(c.blob)?
+        let storage = open_owned_storage(c)?
+        let r = owned_test_reference(mut uploads, c, "racing", "abc")
+        let other = owned_test_reference(mut uploads, c, "unrelated", "abc")
+        let first = owned_test_request(mut uploads, c, r, "begin", [])
+        let next = owned_test_request(mut uploads, c, other, "begin", [])
+        assert first.ok && next.ok
+        assert !owned_test_request(mut uploads, c, other, "write", [first.body.clone(), "0", "YWJj"]).ok
+        assert owned_test_request(mut uploads, c, r, "write", [first.body.clone(), "0", "YWJj"]).ok
+        assert owned_test_request(mut uploads, c, r, "release", []).ok
+        assert owned_test_request(mut uploads, c, r, "commit", [first.body.clone()]).body == OWNED_RELEASED
+        assert owned_test_request(mut uploads, c, other, "write", [next.body.clone(), "0", "YWJj"]).ok
+        let work = owned_work(owned_root(c.blob))
+        close_owned_storage(move storage)
+        assert std.sys.Fs.list(work)?.len() == 1
+        let reopened = open_owned_storage(c)?
+        defer close_owned_storage(move reopened)
+        assert std.sys.Fs.list(work)?.is_empty()
+        assert owned_test_request(mut uploads, c, r, "begin", []).body == OWNED_RELEASED
+        assert owned_test_request(mut uploads, c, r, "commit", [first.body.clone()]).body == OWNED_RELEASED
+        assert !owned_test_request(mut uploads, c, other, "commit", [next.body.clone()]).ok
+        assert owned_test_upload(mut uploads, c, other, "abc")
+    }
+}
+
+test "owned blobs: references remain bound to the original storage directory" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "owned", "")?
+        std.sys.Fs.make_dir_all(c.blob)?
+        let storage = open_owned_storage(c)?
+        let r = owned_test_reference(mut uploads, c, "same", "abc")
+        assert owned_test_upload(mut uploads, c, r, "abc")
+        close_owned_storage(move storage)
+        let other = c.clone()
+        other.blob = tmp.join("replacement")?
+        std.sys.Fs.make_dir_all(other.blob)?
+        let replacement = open_owned_storage(other)?
+        defer close_owned_storage(move replacement)
+        let alternate = owned_test_reference(mut uploads, other, "same", "abc")
+        assert r.storage_id != alternate.storage_id
+        for op in ["info", "read", "release", "begin", "write", "commit", "abort"] {
+            assert owned_test_request(mut uploads, other, r, op, []).body == OWNED_STORAGE
+        }
+        assert owned_test_upload(mut uploads, other, alternate, "abc")
+        let restarted = open_owned_storage(c)?
+        defer close_owned_storage(move restarted)
+        assert owned_test_request(mut uploads, c, r, "info", []).body == "present"
+        assert owned_test_request(mut uploads, c, alternate, "release", []).body == OWNED_STORAGE
+    }
+}
+
+test "owned blobs: reject invalid references, partial transfers and corrupted data" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "owned", "")?
+        std.sys.Fs.make_dir_all(c.blob)?
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        let r = owned_test_reference(mut uploads, c, "sample", "abc")
+        assert !valid_owned(OwnedBlobRef { storage_id: "", ..r.clone() })
+        assert !valid_owned(OwnedBlobRef { allocation: "", ..r.clone() })
+        assert !valid_owned(OwnedBlobRef { byte_count: FILE_LIMIT + 1, ..r.clone() })
+        assert !valid_owned(OwnedBlobRef { sha256: "../secret", ..r.clone() })
+        let other = OwnedBlobRef { host: "127.0.0.1:3333", ..r.clone() }
+        assert owned_test_request(mut uploads, c, other, "release", []).body == OWNED_INVALID
+        let ticket = owned_test_request(mut uploads, c, r, "begin", [])
+        assert !owned_test_request(mut uploads, c, r, "write", [ticket.body.clone(), "0", "YWJjZA=="]).ok
+        assert !owned_test_request(mut uploads, c, r, "commit", [ticket.body.clone()]).ok
+        assert !owned_test_upload(mut uploads, c, r, "xyz")
+        assert owned_test_request(mut uploads, c, r, "info", []).body == OWNED_MISSING
+        assert owned_test_upload(mut uploads, c, r, "abc")
+        let path = std.path.join(owned_root(c.blob), "data-${owned_key(r)}")
+        std.sys.write_text(path, "def")?
+        assert owned_test_request(mut uploads, c, r, "info", []).body == OWNED_CORRUPT
+        assert owned_test_request(mut uploads, c, r, "begin", []).body == OWNED_CORRUPT
+    }
+}
+
+test "owned blobs: retries replay exactly the acknowledged bytes, concurrent publishers converge" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "retry", "")?
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        let r = owned_test_reference(mut uploads, c, "media", "abc")
+        let a = owned_test_request(mut uploads, c, r, "begin", []).body
+        let b = owned_test_request(mut uploads, c, r, "begin", []).body
+        assert a != b && file_id(a) && file_id(b)
+        for token in [a.clone(), b.clone()] {
+            assert owned_test_request(mut uploads, c, r, "write", [token.clone(), "0", "YQ=="]).body == "1"
+            assert owned_test_request(mut uploads, c, r, "write", [token.clone(), "0", "YQ=="]).body == "1"
+            assert !owned_test_request(mut uploads, c, r, "write", [token.clone(), "0", "Yg=="]).ok
+            assert !owned_test_request(mut uploads, c, r, "write", [token.clone(), "2", "Yw=="]).ok
+            assert owned_test_request(mut uploads, c, r, "write", [token.clone(), "1", "YmM="]).body == "3"
+        }
+        for token in [a.clone(), b, a] {
+            assert owned_test_request(mut uploads, c, r, "commit", [token.clone()]).body == "present"
+        }
+        assert uploads.active.is_empty()
+        assert owned_test_request(mut uploads, c, r, "read", ["0"]).body == "YWJj"
+        assert std.sys.Fs.list(owned_work(owned_root(c.blob)))?.is_empty()
+    }
+}
+
+test "owned blobs: a disconnected producer cannot retain every transfer slot" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "cap", "")?
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        let r = owned_test_reference(mut uploads, c, "media", "abc")
+        for _ in 0..OWNED_STAGE_LIMIT { assert owned_test_request(mut uploads, c, r, "begin", []).ok }
+        assert !owned_test_request(mut uploads, c, r, "begin", []).ok
+        let id = uploads.active.keys_view()[0].clone()
+        let slot = uploads.active.get(id)?
+        expire_owned(mut uploads, c.blob, slot.expires - 1)
+        assert uploads.active.contains(id)
+        expire_owned(mut uploads, c.blob, std.u64.MAX)
+        assert uploads.active.is_empty()
+        assert std.sys.Fs.list(owned_work(owned_root(c.blob)))?.is_empty()
+        assert !owned_test_request(mut uploads, c, r, "write", [id, "0", "YWJj"]).ok
+        assert owned_test_upload(mut uploads, c, r, "abc")
+    }
+}
+
+test "owned blobs: swapped hardlinks and symlinks cannot receive writes or be published" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = demo_config(tmp.path(), "swap", "")?
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        let r = owned_test_reference(mut uploads, c, "media", "abc")
+        let unrelated = tmp.join("unrelated")?
+        durable(unrelated, "")?
+        for hard in [true, false] {
+            let id = owned_test_request(mut uploads, c, r, "begin", []).body
+            let stage = owned_stage(owned_root(c.blob), owned_key(r), id)
+            std.sys.Fs.remove(stage)?
+            if hard {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(unrelated), std.path.OsPath.from_str(stage))?
+            } else { std.sys.Fs.symlink(unrelated, stage)? }
+            assert !owned_test_request(mut uploads, c, r, "write", [id.clone(), "0", "YWJj"]).ok
+            assert !owned_test_request(mut uploads, c, r, "commit", [id.clone()]).ok
+            assert owned_test_request(mut uploads, c, r, "abort", [id]).ok
+            assert std.sys.Fs.read_text(unrelated)?.is_empty()
+            assert owned_test_request(mut uploads, c, r, "info", []).body == OWNED_MISSING
+        }
+        let path = std.path.join(owned_root(c.blob), "data-${owned_key(r)}")
+        std.sys.Fs.symlink(unrelated, path)?
+        assert !owned_test_request(mut uploads, c, r, "read", ["0"]).ok
+        assert !owned_test_request(mut uploads, c, r, "begin", []).ok
+        assert owned_test_request(mut uploads, c, r, "release", []).ok
+        assert std.sys.Fs.read_text(unrelated)?.is_empty()
+    }
+}

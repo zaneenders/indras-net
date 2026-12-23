@@ -1,0 +1,103 @@
+namespace workspace
+
+priv fn archive_body() -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(384 * 1024)
+    for _ in 0..65536 {
+        body.push_byte(1)
+        body.push_str("\\\"é")
+    }
+    move body
+}
+
+priv fn archive() -> Vec<indra.StateEntry> {
+    let body = archive_body()
+    let fields = Map.new<str, indra.Attribute>()
+    fields.insert("contents", indra.Attribute.bytes(body.view_of()))
+    fields.insert("revision", .Unsigned(std.u64.MAX))
+    let entries: Vec<indra.StateEntry> = [
+        indra.StateEntry { key: "archive/1000", value: indra.StoredValue.fields(fields) },
+    ]
+    for i in 1001..1280 {
+        entries.push(indra.StateEntry { key: "archive/$i", value: indra.StoredValue.text("record-$i") })
+    }
+    entries
+}
+
+priv fn archive_digest(items: Vec<indra.StateEntry>) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.json.encode(items)))
+}
+
+priv fn restore_offset(marker: indra.StoredValue, digest: str, count: u64) -> u64 fails { Check } {
+    let fields = marker.body.split(":")
+    if !marker.document && fields.len() == 2 && fields[0] == digest {
+        let offset = std.num.parse_u64(fields[1]) ?? 0
+        if offset > 0 && offset < count && fields[1] == "$offset" { return offset }
+    }
+    fail Check { reason: "invalid restore marker" }
+}
+
+// Each row and its offset commit together. Only the last commit publishes ready.
+priv fn stage(client: indra.Client, items: Vec<indra.StateEntry>, digest: str, start: u64, end: u64)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { Check, indra.StateError } {
+    if archive_digest(items) != digest { fail Check { reason: "archive digest mismatch" } }
+    for i in start..end {
+        let batch = indra.StoreBatch.new()
+        batch.require("ready", .None)
+        let expected: Option<indra.StoredValue> = if i == 0 { .None } else { .Some(indra.StoredValue.text("$digest:$i")) }
+        batch.require("restore", expected)
+        batch.require(items[i].key, .None)
+        batch.put(items[i].key, items[i].value.clone())
+        if i + 1 == items.len() {
+            batch.delete("restore")
+            batch.put("ready", indra.StoredValue.text(digest))
+        } else {
+            batch.put("restore", indra.StoredValue.text("$digest:${i + 1}"))
+        }
+        let _ = client.commit(batch, .Session { name: digest.clone(), sequence: i + 1 })?
+    }
+}
+
+priv fn stage_checkpoint(client: indra.Client, items: Vec<indra.StateEntry>, digest: str)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { Check, indra.StateError } {
+    stage(client, items, digest, 0, 260)?
+    for _ in 0..250 {
+        if client.status()?.metrics.snapshot_bytes > 0 { return }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Check { reason: "no durable checkpoint" }
+}
+
+priv fn finish_restore(client: indra.Client, items: Vec<indra.StateEntry>, digest: str)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { Check, indra.StateError } {
+    let markers = client.values(["restore", "ready"])?
+    if markers.contains("ready") { fail Check { reason: "interrupted restore published an incomplete archive" } }
+    let .Some(marker) = markers.get_view("restore") else { fail Check { reason: "lost restore marker" } }
+    let start = restore_offset(marker, digest, items.len())?
+    let changed = items.clone()
+    changed[start].value = indra.StoredValue.text("changed after interruption")
+    let rejected = try {
+        stage(client, changed, digest, start, items.len())?
+        false
+    } catch {
+        Check { reason } => reason == "archive digest mismatch",
+        _ => ?,
+    }
+    if !rejected || client.value(items[start].key)?.is_some() { fail Check { reason: "accepted changed input" } }
+    stage(client, items, digest, start, items.len())?
+    if client.value("ready")? != .Some(indra.StoredValue.text(digest)) || client.value("restore")?.is_some() {
+        fail Check { reason: "archive publication failed" }
+    }
+    let cursor: Option<indra.StateCursor> = .None
+    let count = 0u64
+    loop {
+        let page = client.scan("archive/", "archive/~", cursor, 32)?
+        for entry in page.entries {
+            if count >= items.len() || entry != items[count] { fail Check { reason: "archive row mismatch" } }
+            count += 1
+        }
+        if page.nextCursor.is_none() { break }
+        if page.entries.is_empty() { fail Check { reason: "cursor did not advance" } }
+        cursor = move page.nextCursor
+    }
+    if count != items.len() { fail Check { reason: "incomplete export" } }
+}

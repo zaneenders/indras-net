@@ -1,0 +1,235 @@
+namespace indra
+
+test "the journal byte budget can trigger an early checkpoint only at an applied boundary" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        n.journal.size = CHECKPOINT_BYTES
+        assert capture(n).is_none()
+        raft_elect(mut n.raft)
+        assert capture(n).is_none()
+        assert replay(mut n)?.ok
+        n.journal.size -= 1
+        assert capture(n).is_none()
+        n.journal.size += 1
+        let .Some(snap) = capture(n) else { assert false; return }
+        assert snap.base.index == 1
+        n.raft.learners.push("pending")
+        assert capture(n).is_none()
+    }
+}
+
+test "spilled values survive writes racing capture, repeated checkpoints and restart" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let exact = std.text.repeat("x", INLINE_LIMIT)
+        let large = "$exact\n"
+        let doc = "{\"text\":\"$exact\",\"id\":1}"
+        let seed = StoreBatch { conditions: [], jobs: [], writes: [
+            StoreRow { key: "a", value: .Some(large.clone()), document: false },
+            StoreRow { key: "b", value: .Some(large.clone()), document: false },
+            StoreRow { key: "c", value: .Some(doc.clone()), document: true },
+            StoreRow { key: "d", value: .Some(exact.clone()), document: false },
+            StoreRow { key: "e", value: .Some(large.clone()), document: false },
+        ] }
+        let write: Vec<str> = ["store", "batch", std.json.encode(seed), "--request-id", "seed"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == 2
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        let .Some(captured) = capture(n) else { assert false; return }
+        let change = StoreBatch { conditions: [], jobs: [], writes: [
+            StoreRow { key: "a", value: .None, document: false },
+            StoreRow { key: "b", value: .Some("$exact!"), document: false },
+        ] }
+        let late: Vec<str> = ["store", "batch", std.json.encode(change), "--request-id", "late"]
+        assert raft_submit(mut n.raft, std.json.encode(late)) == CHECKPOINT_INTERVAL + 1
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        let prepared = prepare(c, move captured)?
+        assert prepared.spills.len() == 4
+        publish(mut n, move prepared)?
+        assert n.state.data.read("a").is_none()
+        assert n.state.data.read("b") is .Some(.Inline { .. })
+        assert n.state.data.read("c") is .Some(.Body { .. })
+        assert n.state.data.read("d") is .Some(.Inline { .. })
+        assert n.state.data.read("e") is .Some(.Body { .. })
+        assert read_live(n, ["store", "get", "b"]).body == "$exact!"
+        let page = read_live(n, ["store", "scan", "a", "z", "4"])
+        assert page.ok && std.json.decode<StatePage>(page.body)?.entries[1].value.document
+        let multi = read_live(n, ["store", "values", "[\"e\",\"d\",\"a\"]"])
+        let entries = std.json.decode<Vec<StateEntry>>(multi.body)?
+        assert entries.len() == 2 && entries[0].value.body == large && entries[1].value.body == exact
+        let match_doc = StoreBatch { jobs: [], conditions: [
+            StoreRow { key: "c", value: .Some("{\"id\":1,\"text\":\"$exact\"}"), document: true },
+        ], writes: [StoreRow { key: "f", value: .Some("found"), document: false }] }
+        let cas: Vec<str> = ["store", "batch", std.json.encode(match_doc), "--request-id", "cas"]
+        assert raft_submit(mut n.raft, std.json.encode(cas)) == CHECKPOINT_INTERVAL + 2
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        std.sim.Disk.crash(0)
+        assert recover(mut n)?.ok && read_live(n, ["store", "get", "f"]).body == "found"
+        assert read_live(n, ["store", "get", "b"]).body == "$exact!"
+        assert n.state.data.read("a").is_none()
+        raft_elect(mut n.raft)
+        for _ in raft_last(n.raft)..(2 * CHECKPOINT_INTERVAL) { let _ = raft_submit(mut n.raft, "") }
+        assert replay(mut n)?.ok
+        checkpoint(mut n)?
+        assert n.state.data.read("b") is .Some(.Body { .. })
+        assert !std.sys.Fs.exists(segment_path(c, CHECKPOINT_INTERVAL, 0))?
+        std.sim.Disk.crash(0)
+        assert recover(mut n)?.ok && read_live(n, ["store", "get", "e"]).body == large
+        assert read_live(n, ["store", "get", "c", "--json"]).body == doc
+    }
+}
+
+test "a new install supersedes captures even when the worker opens its retired input late" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "replica", "")?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let body = std.text.repeat("L", INLINE_LIMIT + 1)
+        let write: Vec<str> = ["store", "put", "large", body.clone(), "--request-id", "write"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == 2
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        assert replay(mut n)?.ok
+        checkpoint(mut n)?
+        let old = segment_path(c, CHECKPOINT_INTERVAL, 0)
+        for _ in CHECKPOINT_INTERVAL..(2 * CHECKPOINT_INTERVAL) { let _ = raft_submit(mut n.raft, "") }
+        assert replay(mut n)?.ok
+        let .Some(captured) = capture(n) else { assert false; return }
+        let prepared = prepare(c, captured.clone())?
+        let wrong = prepared.clone()
+        wrong.spills[0].span.document = true
+        assert (try publish(mut n, move wrong)).is_err()
+        assert read_live(n, ["store", "get", "large"]).body == body && std.sys.Fs.exists(old)?
+        let next = decode_checkpoint(std.sys.Fs.read(old)?)?
+        next.base.index = 3 * CHECKPOINT_INTERVAL
+        let data = "${std.json.encode(next)}\n$body"
+        let chunk = SnapshotChunk {
+            leader: "leader", term: n.raft.term + 1, index: next.base.index, digest: file_digest(data),
+            offset: 0, total: data.len(), data: std.enc.base64_str(data, .Standard),
+        }
+        assert std.json.decode<SnapshotAck>(receive_snapshot(mut n, chunk)?.body)?.installed
+        assert !std.sys.Fs.exists(old)?
+        publish(mut n, move prepared)?
+        assert !std.sys.Fs.exists(staged(c))?
+        let input = std.sync.Channel.new<Snapshot>(1)
+        let output = std.sync.Channel.new<Result<Prepared, std.sys.IoError>>(1)
+        defer std.sync.Channel.release(move input)
+        defer std.sync.Channel.release(move output)
+        let started = Option<CheckpointStart>.Some(CheckpointStart {
+            time: std.sys.Clock.now(), index: captured.base.index,
+        })
+        let result: Result<Prepared, std.sys.IoError> = try prepare(c, move captured)
+        assert result.is_err()
+        assert output.try_send(move result) is .Ok
+        checkpoint_step(mut n, mut started, input, output)?
+        assert started.is_none()
+        assert recover(mut n)?.ok && n.raft.base.index == 3 * CHECKPOINT_INTERVAL
+        assert read_live(n, ["store", "get", "large"]).body == body
+    }
+}
+
+test "a damaged pending checkpoint never replaces the last good generation or its suffix" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let body = std.text.repeat("A", INLINE_LIMIT + 1)
+        let original: Vec<str> = ["store", "put", "large", body.clone(), "--request-id", "save"]
+        assert raft_submit(mut n.raft, std.json.encode(original)) == 2
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        checkpoint(mut n)?
+        let suffix: Vec<str> = ["store", "put", "new", "retained", "--request-id", "next"]
+        assert raft_submit(mut n.raft, std.json.encode(suffix)) == CHECKPOINT_INTERVAL + 1
+        for _ in (CHECKPOINT_INTERVAL + 1)..(2 * CHECKPOINT_INTERVAL) { let _ = raft_submit(mut n.raft, "") }
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        for fault in 0..2 {
+            let .Some(snap) = capture(n) else { assert false; return }
+            let prepared = prepare(c, move snap)?
+            let data = std.sys.Fs.read(staged(c))?
+            if fault == 0 { data[data.len() - 1] = 'B' } else { data.truncate(data.len() - 1) }
+            std.sys.Fs.write(staged(c), data)?
+            assert (try publish(mut n, move prepared)).is_err()
+            assert n.raft.base.index == CHECKPOINT_INTERVAL
+            assert read_live(n, ["store", "get", "large"]).body == body
+            std.sim.Disk.crash(fault)
+            assert recover(mut n)?.ok
+            assert read_live(n, ["store", "get", "new"]).body == "retained"
+            assert read_live(n, ["store", "get", "large"]).body == body
+        }
+        checkpoint(mut n)?
+        assert recover(mut n)?.ok && n.raft.base.index == 2 * CHECKPOINT_INTERVAL
+    }
+}
+
+test "checkpoint spans reject bad bounds, unclaimed tails and inconsistent body digests" {
+    let base = Base { index: 1, term: 1, voters: ["a"], retired: [] }
+    let body = std.text.repeat("x", INLINE_LIMIT + 1)
+    let span = ValueSpan { offset: 0, length: body.len(), document: false, digest: file_digest(body) }
+    for fault in 0..7 {
+        let row = span.clone()
+        if fault == 0 { row.offset = 1 }
+        if fault == 1 { row.length = INLINE_LIMIT }
+        if fault == 2 { row.length = 18446744073709551615u64 }
+        if fault == 3 { row.digest = file_digest("different") }
+        let snap = Snapshot { base: base.clone(), state: new_state() }
+        snap.state.data.rows.insert("value", .Body { span: move row })
+        let tail = if fault == 4 { "" } else if fault == 5 { "\n$body!" } else { "\n$body" }
+        let result = try decode_checkpoint("${std.json.encode(snap)}$tail")
+        assert result.is_ok() == (fault == 6)
+    }
+}
+
+test "unavailable values fail reads and stop conditional replay without consuming the session" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let value = std.text.repeat("é", 3000)
+        let write: Vec<str> = ["store", "put", "entry", value.clone(), "--request-id", "seed"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == 2
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        assert replay(mut n)?.ok
+        checkpoint(mut n)?
+        let path = segment_path(c, n.raft.base.index, 0)
+        let data = std.sys.Fs.read(path)?
+        let revision = n.state.revision
+        let batch = StoreBatch { jobs: [], conditions: [
+            StoreRow { key: "entry", value: .Some(value.clone()), document: false },
+        ], writes: [StoreRow { key: "result", value: .Some("ok"), document: false }] }
+        let cas: Vec<str> = ["store", "batch", std.json.encode(batch), "--session", "client", "--sequence", "1"]
+        assert raft_submit(mut n.raft, std.json.encode(cas)) == CHECKPOINT_INTERVAL + 1
+        persist(mut n)?
+        for fault in 0..3 {
+            if fault == 0 { std.sys.Fs.remove(path)? }
+            if fault == 1 { std.sys.Fs.write(path, data.slice(0, data.len() - 1))? }
+            if fault == 2 {
+                let corrupt = data.clone()
+                corrupt[corrupt.len() - 1] = 170u8
+                std.sys.Fs.write(path, corrupt)?
+            }
+            assert read_live(n, ["store", "get", "entry"]).body == VALUE_UNAVAILABLE
+            assert read_live(n, ["store", "values", "[\"entry\"]"]).body == VALUE_UNAVAILABLE
+            assert read_live(n, ["store", "scan", "a", "z", "1"]).body == VALUE_UNAVAILABLE
+            let replayed: Option<Reply> = try replay(mut n)
+            assert replayed.is_none()
+            assert n.applied == CHECKPOINT_INTERVAL && n.state.revision == revision
+            assert n.state.receipts.len() == 1 && n.state.sessions.is_empty() && n.state.data.read("result").is_none()
+        }
+        std.sys.Fs.write(path, data)?
+        assert replay(mut n)?.ok && n.state.sessions.get("client")? == 1
+        assert read_live(n, ["store", "get", "result"]).body == "ok"
+    }
+}

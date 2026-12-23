@@ -1,0 +1,75 @@
+namespace indra
+
+// Commit the allocation list before the first byte. A crashed uploader can
+// recover the exact storage identities without allocating another version.
+priv fn publish_media(client: Client, direct: Client, nodes: Vec<Status>, path: str) -> Reply
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { StateError, OwnedBlobError, std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let digest = file_digest(bytes)
+    let copies: Vec<OwnedBlobRef> = []
+    let identities = Set.new<str>()
+    for node in nodes {
+        let ref = client.at(node.peer).owned_reference("sample-1", digest, bytes.len())?
+        if !identities.insert(ref.storage_id.clone()) { return failure("storage hosts share an identity") }
+        copies.push(move ref)
+    }
+    let intent = StoredValue.text(std.json.encode(copies))
+    let reserve = StoreBatch.new()
+    reserve.require("media/upload", .None)
+    reserve.require("media/current", .None)
+    reserve.put("media/upload", intent.clone())
+    let _ = client.commit(reserve, .Id("reserve-media"))?
+    client.owned_put(copies[0], path, { _ => true })?
+    let interrupted = try client.owned_put(copies[1], path, { _ => false })
+    if !(interrupted is .Err(.Cancelled)) || client.owned_present(copies[1])? || client.value("media/current")?.is_some() {
+        return failure("incomplete upload was published")
+    }
+    let .Some(saved) = client.value("media/upload")? else { return failure("lost upload intent") }
+    if saved != intent { return failure("changed upload intent") }
+    for ref in copies {
+        client.owned_put(ref, path, { _ => true })?
+        if !direct.owned_present(ref)? { return failure("missing owned upload") }
+    }
+    let publish = StoreBatch.new()
+    publish.require("media/upload", .Some(saved.clone()))
+    publish.require("media/current", .None)
+    publish.put("media/current", move saved)
+    publish.delete("media/upload")
+    let _ = client.commit(publish, .Id("publish-media"))?
+    success("three copies verified")
+}
+
+priv fn reclaim_media(client: Client, root: str) -> Reply
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { StateError, OwnedBlobError, std.sys.IoError } {
+    let rows = client.values(["media/current", "media/upload"])?
+    let .Some(current) = rows.remove("media/current") else { return failure("missing media version") }
+    let .Ok(copies) = try std.json.decode<Vec<OwnedBlobRef>>(current.body) else { return failure("bad media version") }
+    if copies.len() != 3 || rows.contains("media/upload") { return failure("incomplete media publication") }
+    let path = "$root/sample"
+    let bytes = std.sys.Fs.read(path)?
+    for i in 0..copies.len() {
+        let output = "$root/owned-copy-$i"
+        client.owned_get(copies[i], output, { _ => true })?
+        if std.sys.Fs.read(output)? != bytes { return failure("owned download changed bytes") }
+    }
+    let retire = StoreBatch.new()
+    retire.require("media/current", .Some(current.clone()))
+    retire.require("media/retired", .None)
+    retire.delete("media/current")
+    retire.put("media/retired", current.clone())
+    let _ = client.commit(retire, .Id("retire-media"))?
+    for ref in copies {
+        client.owned_release(ref)?
+        client.owned_release(ref)?
+        if !((try client.owned_put(ref, path, { _ => true })) is .Err(.Released)) {
+            return failure("late upload recreated a released allocation")
+        }
+    }
+    let clear = StoreBatch.new()
+    clear.require("media/retired", .Some(current.clone()))
+    clear.delete("media/retired")
+    let _ = client.commit(clear, .Id("reclaim-media"))?
+    success("three copies reclaimed")
+}

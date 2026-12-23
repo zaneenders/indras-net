@@ -1,0 +1,88 @@
+namespace indra
+
+pub enum RequestID {
+    Id { id: str },
+    Session { name: str, sequence: u64 },
+}
+
+priv fn state_result(move response: Reply) -> str fails { StateError } {
+    if response.ok { return move response.body }
+    let reason = response.body
+    if reason == "invalidLimit" { fail .InvalidLimit }
+    if reason == "invalidKeys" { fail .InvalidKeys }
+    if reason == "invalidRange" { fail .InvalidRange }
+    if reason == "invalidCursor" { fail .InvalidCursor }
+    if reason == "snapshotChanged" { fail .SnapshotChanged }
+    if reason == "batchTooLarge" || reason == "command exceeds 4 MiB" { fail .BatchTooLarge }
+    if reason == "Condition failed" { fail .ConditionFailed }
+    if reason == REQUEST_CONFLICT { fail .RequestConflict }
+    if reason == "Sequence gap" { fail .SequenceGap }
+    if reason == "Sequence already processed" { fail .AlreadyProcessed }
+    if reason == "wrong cluster" { fail .WrongStore }
+    if reason == VALUE_UNAVAILABLE || reason == "unknown cluster member" || transient_response(reason) { fail .Unavailable }
+    fail .Rejected(reason.clone())
+}
+
+pub fn Client.values(client: Client, keys: Vec<str>) -> Map<str, StoredValue>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    if keys.len() > STATE_READ_LIMIT { fail .InvalidLimit }
+    let body = state_result(client.request(["store", "values", std.json.encode(keys)]))?
+    let .Ok(entries) = try std.json.decode<Vec<StateEntry>>(body) else { fail .InvalidResponse }
+    let result = Map.new<str, StoredValue>()
+    for entry in move entries {
+        if !keys.contains(entry.key) || result.contains(entry.key) { fail .InvalidResponse }
+        result.insert(move entry.key, move entry.value)
+    }
+    result
+}
+
+pub fn Client.value(client: Client, key: str) -> Option<StoredValue>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let values = client.values([key.clone()])?
+    values.remove(key)
+}
+
+pub fn Client.scan(client: Client, lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    if lower > upper { fail .InvalidRange }
+    if limit == 0 || limit > STATE_READ_LIMIT { fail .InvalidLimit }
+    let digest = scan_digest(client.scope_id, lower, upper)
+    let args: Vec<str> = ["store", "scan", lower.clone(), upper.clone(), "$limit"]
+    if after is .Some(cursor) {
+        if !cursor_matches(cursor, digest, lower, upper) { fail .InvalidCursor }
+        args.push(std.json.encode(cursor))
+    }
+    let body = state_result(client.request(args))?
+    let .Ok(page) = try std.json.decode<StatePage>(body) else { fail .InvalidResponse }
+    validate_page(page, digest, lower, upper, after, limit)?
+    page
+}
+
+priv fn validate_page(page: StatePage, digest: str, lower: str, upper: str, after: Option<StateCursor>, limit: u64)
+    fails { StateError } {
+    if page.entries.len() > limit { fail .InvalidResponse }
+    for i in 0..page.entries.len() {
+        let key = page.entries[i].key
+        if key < lower || key >= upper || (i > 0 && page.entries[i - 1].key >= key) { fail .InvalidResponse }
+        if after is .Some(cursor) && key <= cursor.after { fail .InvalidResponse }
+    }
+    if page.nextCursor is .Some(next) {
+        if page.entries.is_empty() || next.queryDigest != digest ||
+            next.after != page.entries[page.entries.len() - 1].key { fail .InvalidResponse }
+        if after is .Some(cursor) && cursor.generation != next.generation { fail .InvalidResponse }
+    }
+}
+
+priv fn append_request_id(id: RequestID, mut args: Vec<str>) {
+    match id {
+        .Id(value) => args.append_move(["--request-id", value.clone()]),
+        .Session { name, sequence } => args.append_move(["--session", name.clone(), "--sequence", "$sequence"]),
+    }
+}
+
+pub fn Client.commit(client: Client, batch: StoreBatch, id: RequestID) -> str
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let args: Vec<str> = ["store", "batch", std.json.encode(batch)]
+    append_request_id(id, mut args)
+    state_result(client.request(args))?
+}

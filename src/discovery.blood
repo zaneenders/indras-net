@@ -3,12 +3,12 @@ namespace indra
 // Discovery never grants or removes a Raft vote. Index zero is the local
 // member. Indices remain stable, including after an explicit retirement.
 @derive(std.Json, Eq)
-struct Member {
-    peer: str,
-    name: str,
-    services: Vec<str>,
-    incarnation: u64,
-    state: str,
+pub struct Member {
+    pub peer: str,
+    pub name: str,
+    pub services: Vec<str>,
+    pub incarnation: u64,
+    pub state: str,
 }
 
 struct Discovery {

@@ -1,91 +1,312 @@
 namespace indra
 
-fn order_request(id: str, input: str) -> Vec<str> {
-    let key = "orders/$id"
-    let batch = StoreBatch {
-        conditions: [StoreRow { key: key.clone(), value: .None, document: false }],
-        writes: [StoreRow { key, value: .Some("accepted"), document: false }],
-        jobs: [Submission {
-            id: id.clone(), queue: "pack", name: "packing-slip", version: 2, input: input.clone(),
-            maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000,
-            notBefore: 0, timeout: 9000,
-        }],
-    }
-    ["store", "batch", std.json.encode(batch), "--request-id", "order-$id"]
+pub struct Worker {
+    pub client: Client,
+    pub definition: JobDefinition,
+    pub name: str,
+    pub max_concurrent: u64,
 }
 
-pub fn pack(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    if args.len() != 3 || args[1].is_empty() || args[2].is_empty() {
-        return failure("Expected pack JOB_ID INPUT")
-    }
-    routed(scope_id, peer, order_request(args[1], args[2]))
+pub enum JobOutcome { Succeeded { output: str }, Retryable { code: str }, Permanent { code: str } }
+
+pub enum JobActivity {
+    Expired { id: str },
+    Finished { id: str, attempt: u64, outcome: JobOutcome },
 }
 
-fn worker_time() -> str needs { std.sys.Clock } {
-    let ms = std.sys.Clock.wall().ns / 1000000
-    "$ms"
+pub shareable service JobHandler {
+    fn run(context: JobContext) -> JobOutcome
 }
 
-struct WorkerOptions { queue: str, name: str }
+@derive(Copy, Eq)
+priv struct ProgressSample { stage: u8, completed: u64 }
 
-fn process_order(scope_id: str, peer: str, options: WorkerOptions) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    let queue = options.queue
-    let name = options.name
-    let next = routed(scope_id, peer, ["jobs", "next", queue.clone(), "packing-slip", "2", worker_time()])
-    if !next.ok || next.body.is_empty() { return next }
-    let .Ok(job) = try std.json.decode<Job>(next.body) else { return failure("Invalid order") }
-    let id = job.submission.id
-    let attempt = job.attempts
-    let request = "worker-$name-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}"
-    if job.state == "running" {
-        return routed(scope_id, peer, [
-            "jobs", "expire", id.clone(), "$attempt", worker_time(), "${job.revision}",
-            "--request-id", "$request-expire",
-        ])
-    }
-    let claimed = routed(scope_id, peer, [
-        "jobs", "claim", id.clone(), "$attempt", worker_time(), name.clone(),
-        "--request-id", "$request-claim",
-    ])
-    if !claimed.ok { return claimed }
-    let .Ok(active) = try std.json.decode<Job>(claimed.body) else { return failure("Invalid lease") }
-    let token = active.attempts
-    for stage in 1u64..=2u64 {
-        let renewed = routed(scope_id, peer, [
-            "jobs", "renew", id.clone(), "$token", worker_time(), "${active.revision}", "$stage",
-            "--request-id", "$request-renew-$stage",
-        ])
-        if !renewed.ok { return renewed }
-        let .Ok(updated) = try std.json.decode<Job>(renewed.body) else { return failure("Invalid renewal") }
-        active = move updated
-        std.sys.Clock.sleep(std.time.millis(4000))
-    }
-    let output = "$name packed ${job.submission.input} for order $id"
-    let finished = routed(scope_id, peer, [
-        "jobs", "finish", id.clone(), "$token", worker_time(), "succeeded", output.clone(),
-        "--request-id", "$request-finish",
-    ])
-    if !finished.ok { return finished }
-    success(output)
+@derive(Copy)
+priv struct LocalLease { until: u64, progress: Option<ProgressSample> }
+
+pub struct JobContext {
+    pub client: Client, pub definition: JobDefinition, pub worker: str,
+    pub id: str, pub attempt: u64, pub input: str,
+    priv policy: JobAttemptPolicy,
+    priv lease: Mutex<LocalLease>,
 }
 
-pub fn worker(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
-    let queue = option(args, "--queue", "pack")
-    let name = option(args, "--name", peer)
-    if queue.is_empty() || name.is_empty() { return failure("Expected queue and worker names") }
-    let queues: Vec<str> = if args.contains("--queues") { option(args, "--queues", "").split(",") } else { [queue] }
-    if queues.is_empty() || queues.contains("") { return failure("Expected nonempty queue names") }
-    let cursor = 0u64
-    loop {
-        let result = success("")
-        for _ in 0..queues.len() {
-            let options = WorkerOptions { queue: queues[cursor].clone(), name: name.clone() }
-            cursor = (cursor + 1) % queues.len()
-            result = process_order(scope_id, peer, options)
-            if !result.ok || !result.body.is_empty() { break }
+priv fn close_context(move context: JobContext) {
+    let JobContext { lease, .. } = move context
+    let _ = Mutex.into_inner(move lease)
+}
+
+pub fn JobContext.active(context: JobContext) -> bool needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() { return false }
+    context.lease.with { value => std.sys.Clock.now() < value.until }
+}
+
+// Coalesce frequent progress callbacks in one slot. Only strict advances reset
+// the stall window. Switching to a later stage may restart the counter at zero.
+pub fn JobContext.report(context: JobContext, stage: u8, completed: u64) -> bool needs { std.sys.Clock } {
+    if std.tasks.scope_cancelled() || context.policy.stall_ms(stage).is_none() { return false }
+    context.lease.with { mut value =>
+        if std.sys.Clock.now() >= value.until { return false }
+        if value.progress is .Some(last) {
+            if stage < last.stage || (stage == last.stage && completed <= last.completed) { return true }
         }
-        if args.contains("--once") { return result }
-        if !result.body.is_empty() { std.sys.Stdio.eprintln(result.body) }
-        if !result.ok || result.body.is_empty() { std.sys.Clock.sleep(std.time.millis(1000)) }
+        value.progress = .Some(ProgressSample { stage, completed })
+        true
     }
+}
+
+priv shareable service WorkerStore {
+    fn request(args: Vec<str>) -> Reply
+}
+
+priv layer WorkerRemote(client: Client): WorkerStore needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    fn request(args: Vec<str>) -> Reply {
+        if args[0] == "worker-presence" && client.socket.is_none() {
+            return exchange(client.scope_id, client.peer, args, PRESENCE_TIMEOUT) ?? failure("worker observation unavailable")
+        }
+        client.request(args)
+    }
+}
+
+priv fn worker_request(args: Vec<str>, until: u64) -> Reply needs { WorkerStore, std.sys.Clock } fails { JobError } {
+    for i in 0..3 {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if std.sys.Clock.now() >= until { fail .LeaseLost }
+        let reply = WorkerStore.request(args)
+        if reply.ok { return move reply }
+        if reply.body == "Stale attempt" || reply.body == "Stale lease" || reply.body == "Job unavailable" ||
+            reply.body == "No active lease" || reply.body == "Invalid job command or stale lease" {
+            if args[1] == "claim" || args[1] == "expire" { fail .Contended }
+            fail .LeaseLost
+        }
+        if !transient_response(reply.body) { fail .Rejected(reply.body.clone()) }
+        if i < 2 { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    fail .Unavailable
+}
+
+// The leader samples wall time. Each local monotonic budget starts before
+// asking for that sample so even a late receipt spends time on the lease.
+@derive(Copy)
+priv struct JobTime { start: u64, ms: u64 }
+
+priv fn job_time(until: u64) -> JobTime needs { WorkerStore, std.sys.Clock } fails { JobError } {
+    let start = std.sys.Clock.now()
+    let reply = worker_request(["jobs", "time"], until)?
+    let .Some(ms) = job_number(reply.body) else { fail .InvalidResponse }
+    JobTime { start, ms }
+}
+
+priv fn job_mutation(move args: Vec<str>, until: u64) -> Job
+    needs { WorkerStore, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let .Ok(id) = try std.Uuid.v4() else { fail .Unavailable }
+    args.push("--request-id")
+    args.push(id.text())
+    let reply = worker_request(args, until)?
+    decode_job(reply)?
+}
+
+priv fn local_deadline(time: JobTime, expiry: u64) -> u64 {
+    time.start.saturating_add(std.num.min(LEASE_MS, expiry.saturating_sub(time.ms)) * 1_000_000)
+}
+
+priv fn supervise(context: JobContext, done: std.sync.WaitFlag, wake: std.sync.Channel<bool>, claim: Job, started: u64)
+    needs { WorkerStore, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let window = context.policy.initial_ms()
+    let local_limit = started.saturating_add(window.saturating_mul(1_000_000))
+    let revision = claim.revision
+    let expires = claim.expiresAt
+    let deadline = claim.deadline
+    let sent: Option<ProgressSample> = .None
+    loop {
+        let lease = context.lease.with { value => value }
+        let remaining = lease.until.saturating_sub(std.sys.Clock.now())
+        // Recheck for progress before the last tick lands on a stall deadline.
+        let interval = std.num.min(LEASE_MS, window) * 1_000_000 / 3
+        let cadence = std.num.min(interval, std.num.max(1_000_000, remaining / 3))
+        let finished = done.wait_cancel(.Some(std.num.min(cadence, remaining)))
+        if !context.active() { fail .LeaseLost }
+        let sample = context.lease.with { value => value }
+        let advanced = sent != sample.progress
+        if !advanced {
+            if finished { return }
+            if expires == deadline { continue }
+        }
+        let time = job_time(sample.until)?
+        if time.ms >= expires { fail .LeaseLost }
+        let args: Vec<str> = [
+            "jobs", "renew", context.id.clone(), "${context.attempt}", "${time.ms}", "$revision",
+        ]
+        if advanced && sample.progress is .Some(progress) {
+            let .Some(ms) = context.policy.stall_ms(progress.stage) else { fail .InvalidResponse }
+            window = ms
+            deadline = job_deadline(time.ms, window)
+            local_limit = time.start.saturating_add(window.saturating_mul(1_000_000))
+            args.append_move(["${progress.completed}", "${progress.stage}"])
+            // A shorter stage can commit even if its renewal reply is lost.
+            // Wake the watchdog before sending it. Extension waits for a receipt.
+            if local_limit < sample.until {
+                context.lease.with { mut value => value.until = local_limit }
+                let _ = wake.try_send(true)
+            }
+        }
+        let next = job_mutation(move args, std.num.min(sample.until, local_limit))?
+        let grant = renewed_expiry(expires, time.ms, deadline)
+        let expected = if advanced || grant != expires { revision.saturating_add(1) } else { revision }
+        if next.submission.id != context.id || next.attempts != context.attempt || next.state != "running" ||
+            next.submission.attemptPolicy != context.policy || next.deadline != deadline ||
+            next.revision != expected || next.expiresAt != grant || next.lastAdvancedAt.is_some() != sample.progress.is_some() {
+            fail .InvalidResponse
+        }
+        if sample.progress is .Some(progress) {
+            if next.stage != progress.stage || next.progress != progress.completed ||
+                (advanced && next.lastAdvancedAt != .Some(time.ms)) { fail .InvalidResponse }
+        }
+        let estimate = local_deadline(time, next.expiresAt)
+        let valid = context.lease.with { mut value =>
+            if std.sys.Clock.now() >= value.until { return false }
+            if next.revision > revision { value.until = std.num.min(local_limit, std.num.max(value.until, estimate)) }
+            true
+        }
+        if !valid { fail .LeaseLost }
+        revision = next.revision
+        expires = next.expiresAt
+        sent = sample.progress
+        if finished { return }
+    }
+}
+
+priv fn perform_job(context: JobContext, done: std.sync.WaitFlag) -> Option<JobOutcome>
+    needs { JobHandler, std.sys.Clock } {
+    defer done.notify_all()
+    if !context.active() { return .None }
+    .Some(JobHandler.run(context))
+}
+
+priv fn invoke_handler(context: JobContext, claim: Job, started: u64) -> JobOutcome
+    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let done = std.sync.WaitFlag.new()
+    let wake = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move wake)
+    scope {
+        let invocation = fork { perform_job(context, done) }
+        let monitor = fork {
+            defer std.sync.Channel.close(wake)
+            try supervise(context, done, wake, claim, started)
+        }
+        // Stop a blocked handler at the confirmed lease deadline even when
+        // the next renewal RPC is still waiting for a response.
+        loop {
+            let until = context.lease.with { value => value.until }
+            if wake.recv_timeout(until.saturating_sub(std.sys.Clock.now())) is .Err(.Closed) { break }
+            if !context.active() {
+                monitor.cancel()
+                invocation.cancel()
+                fail .LeaseLost
+            }
+        }
+        if monitor.join_ok() is .Err(error) {
+            context.lease.with { mut value => value.until = 0 }
+            invocation.cancel()
+            fail error
+        }
+        let .Some(outcome) = invocation.join_ok() else { fail .LeaseLost }
+        outcome
+    }
+}
+
+priv fn job_result(outcome: JobOutcome) -> (str, str) {
+    match outcome {
+        .Succeeded(value) => ("succeeded", value.clone()),
+        .Retryable(code) => ("retryable", code.clone()),
+        .Permanent(code) => ("permanent", code.clone()),
+    }
+}
+
+priv fn bounded_outcome(move outcome: JobOutcome) -> JobOutcome {
+    let bytes = match outcome {
+        .Succeeded(value) => value.len(),
+        .Retryable(code) => code.len(),
+        .Permanent(code) => code.len(),
+    }
+    if bytes > JOB_RESULT_BYTES { return .Permanent("result-too-large") }
+    move outcome
+}
+
+priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
+    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let time = job_time(std.u64.MAX)?
+    let id = offer.id
+    if offer.expired {
+        let _ = job_mutation([
+            "jobs", "expire", id.clone(), "${offer.attempt}", "${time.ms}", "${offer.revision}",
+        ], std.u64.MAX)?
+        return .Expired(id.clone())
+    }
+    let until = local_deadline(time, time.ms.saturating_add(offer.initialMilliseconds))
+    let claim = job_mutation([
+        "jobs", "claim", id.clone(), "${offer.attempt}", "${time.ms}", worker.name.clone(),
+    ], until)?
+    if claim.submission.id != id || job_definition(claim) != worker.definition ||
+        claim.state != "running" || claim.attempts != offer.attempt.saturating_add(1) ||
+        claim.submission.attemptPolicy.initial_ms() != offer.initialMilliseconds ||
+        claim.revision != 1 || claim.deadline != job_deadline(time.ms, offer.initialMilliseconds) ||
+        local_deadline(time, claim.expiresAt) != until {
+        fail .InvalidResponse
+    }
+    if std.sys.Clock.now() >= until { fail .LeaseLost }
+    let context = JobContext {
+        client: worker.client.clone(), worker: worker.name.clone(), definition: worker.definition.clone(),
+        id: id.clone(), attempt: claim.attempts, input: claim.submission.input.clone(),
+        policy: claim.submission.attemptPolicy.clone(), lease: Mutex.new(LocalLease { until, progress: .None }),
+    }
+    defer close_context(move context)
+    let outcome = bounded_outcome(invoke_handler(context, claim, time.start)?)
+    let (kind, result) = job_result(outcome)
+    let finish_by = context.lease.with { value => value.until }
+    let now = job_time(finish_by)?
+    let finished = job_mutation([
+        "jobs", "finish", id.clone(), "${claim.attempts}", "${now.ms}", kind, result,
+    ], finish_by)?
+    if finished.submission.id != id || finished.attempts != claim.attempts || finished.state == "running" {
+        fail .InvalidResponse
+    }
+    .Finished { id: id.clone(), attempt: claim.attempts, outcome: move outcome }
+}
+
+priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
+    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let key = worker.definition
+    let registration: Vec<str> = ["worker-presence", std.json.encode(key), worker.name.clone(), "${worker.max_concurrent}"]
+    let _ = WorkerStore.request(registration)
+    let time = job_time(std.u64.MAX)?
+    let next = worker_request([
+        "jobs", "next", key.queue.clone(), key.name.clone(), "${key.version}", "${time.ms}", "${worker.max_concurrent}",
+    ], std.u64.MAX)?
+    let .Ok(offers) = try std.json.decode<Vec<JobOffer>>(next.body) else { fail .InvalidResponse }
+    if offers.len() > worker.max_concurrent { fail .InvalidResponse }
+    if offers.is_empty() { return [] }
+    // A long media job can outlive several presence windows. Keep telemetry
+    // separate from the lease supervisor, including when an observation fails.
+    let done = std.sync.WaitFlag.new()
+    scope {
+        let observer = fork {
+            while !done.wait_cancel(.Some(WORKER_WINDOW / 3)) && !std.tasks.scope_cancelled() {
+                let _ = WorkerStore.request(registration)
+            }
+        }
+        defer std.tasks.Task.join_ok(move observer)
+        defer done.notify_all()
+        std.tasks.run_workers(offers.len()) { i => try process_offer(worker, offers[i]) }
+    }
+}
+
+pub fn Worker.poll(worker: Worker) -> Vec<Result<JobActivity, JobError>>
+    needs { SocketDial, JobHandler, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let key = worker.definition
+    if worker.name.is_empty() || worker.name.len() > 128 || key.name.is_empty() || key.name.len() > 128 ||
+        key.queue.is_empty() || key.queue.len() > 128 || worker.max_concurrent == 0 || worker.max_concurrent > LEASE_LIMIT {
+        fail .InvalidWorker
+    }
+    provide { WorkerRemote(worker.client) } { poll_slots(worker)? }
 }

@@ -1,5 +1,31 @@
 namespace indra
 
+test "configuration: service roots cannot alias each other or expose private storage through Setu" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = discovery_fixture("7001", false)
+        c.directory = tmp.join("storage")?
+        c.blob = tmp.join("storage-blobs")?
+        c.shared = tmp.join("storage-shared")?
+        let config = tmp.join("node.json")?
+        assert valid_config(c, config)
+        let private = std.path.join(c.blob, ".owned")
+        std.sys.Fs.make_dir_all(private)?
+        let alias = tmp.join("alias")?
+        std.sys.Fs.symlink(private, alias)?
+        assert !valid_config(Config { shared: private.clone(), ..c.clone() }, config)
+        assert !valid_config(Config { shared: alias.clone(), ..c.clone() }, config)
+        assert !valid_config(Config { shared: std.path.join(alias, "staging"), ..c.clone() }, config)
+        assert !valid_config(Config { shared: tmp.path().clone(), ..c.clone() }, config)
+        assert !valid_config(Config { blob: std.path.join(c.directory, "blobs"), ..c.clone() }, config)
+        assert !valid_config(Config { shared: std.path.join(c.blob, "../storage"), ..c.clone() }, config)
+        assert !valid_config(c, std.path.join(c.shared, "node.json"))
+        assert valid_config(c, config)
+        assert !std.sys.Fs.exists(c.shared)?
+    }
+}
+
 test "configuration: init and reload replace seeds, while timing changes require restart" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

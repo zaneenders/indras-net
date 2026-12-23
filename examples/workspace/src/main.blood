@@ -1,0 +1,136 @@
+namespace workspace
+
+priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Clock, std.sys.Net } {
+    fn run(context: indra.JobContext) -> indra.JobOutcome {
+        if !context.active() { return .Retryable("lost lease") }
+        let marker = "generated/${context.id}"
+        let completed = indra.StoredValue.text(context.input)
+        let generated = indra.StoreBatch.new()
+        generated.require(marker, .None)
+        generated.require("repeat/rule", .Some(indra.StoredValue.text(context.input)))
+        generated.require("tasks/today", .None)
+        generated.put("tasks/today", indra.StoredValue.text(context.input))
+        generated.put(marker, completed.clone())
+        generated.delete("repeat/pending")
+        let id = indra.RequestID.Id("generate-${context.id}")
+        let result = try context.client.commit(generated, id)
+        match result {
+            .Ok(_) => .Succeeded(context.input.clone()),
+            .Err(.ConditionFailed) => {
+                let .Ok(value) = try context.client.value(marker) else { return .Retryable("unconfirmed") }
+                if value == .Some(completed) { return .Succeeded(context.input.clone()) }
+                .Permanent("rule changed")
+            },
+            .Err(_) => .Retryable("unconfirmed"),
+        }
+    }
+}
+
+priv struct Check { reason: str }
+
+priv fn save(client: indra.Client) -> str
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { indra.StateError } {
+    let batch = indra.StoreBatch.new()
+    batch.require("repeat/rule", .None)
+    batch.put("repeat/rule", indra.StoredValue.text("morning"))
+    batch.put("repeat/pending", indra.StoredValue.text("today"))
+    batch.enqueue(indra.Submission {
+        id: "today", queue: "repeat", name: "generate", version: 1, input: "morning",
+        maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000, notBefore: 0,
+        attemptPolicy: .FixedTimeout(15_000),
+    })
+    client.commit(batch, .Id("schedule"))?
+}
+
+priv fn generate(client: indra.Client)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { indra.StateError, indra.JobError, Check } {
+    let before = client.scan("repeat/", "repeat/~", .None, 1)?
+    if before.nextCursor.is_none() { fail Check { reason: "missing index" } }
+    let worker = indra.Worker {
+        client: client.clone(), name: "example", max_concurrent: 1,
+        definition: indra.JobDefinition { queue: "repeat", name: "generate", version: 1 },
+    }
+    let results = provide { RepeatWorker } { worker.poll()? }
+    if results.len() != 1 || !(results[0] is .Ok(.Finished { outcome: .Succeeded(_), .. })) {
+        fail Check { reason: "repeat job failed" }
+    }
+    let page = try client.scan("repeat/", "repeat/~", before.nextCursor, 1)
+    if !(page is .Err(.SnapshotChanged)) { fail Check { reason: "stale cursor accepted" } }
+    if client.status()?.workers.len() != 1 { fail Check { reason: "missing worker registration" } }
+    let jobs = client.jobs_page("repeat", "", 10)?
+    if jobs.entries.len() != 1 || jobs.entries[0].state != "succeeded" || jobs.entries[0].lastAdvancedAt.is_some() {
+        fail Check { reason: "unexpected repeat job status" }
+    }
+}
+
+priv fn start(binary: str, root: str) -> std.sys.IoChild
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [binary.clone(), "daemon", "--config", "$root/node.json", "--application-socket", "$root/app.sock"]
+    std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false,
+    })?
+}
+
+priv fn connect(root: str) -> indra.Client needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { Check } {
+    for _ in 0..150 {
+        if (try indra.Client.local("$root/app.sock", "workspace")) is .Ok(client) {
+            if (try client.value("repeat/rule")).is_ok() { return move client }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    fail Check { reason: "local replica did not start" }
+}
+
+priv fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?,
+        std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.local_port(fd)?
+}
+
+priv fn exercise(binary: str, chunks: u64)
+    needs { indra.SocketDial, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
+    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, std.sys.IoError, std.Malformed } {
+    let dir = std.r#test.TempDir.with_prefix("workspace")?
+    defer dir.close_quiet()
+    let root = dir.path()
+    let argv: Vec<str> = [binary.clone(), "init", "--config", "$root/node.json", "--store-id", "workspace",
+        "--port", "${unused_port()?}", "--replica-directory", "$root/store", "--blob-directory", "$root/blobs"]
+    let result = std.sys.run_bytes(std.sys.argv_command(argv), 65536)?
+    if result.status != .Code(0) { fail Check { reason: "init failed" } }
+    let items = archive()
+    let digest = archive_digest(items)
+    let receipt = {
+        let original = start(binary, root)?
+        defer original.abort()
+        let client = connect(root)?
+        let saved = save(client)?
+        upload_media(client, chunks)?
+        stage_checkpoint(client, items, digest)?
+        saved
+    }
+    let restarted = start(binary, root)?
+    defer restarted.abort()
+    let new_client = connect(root)?
+    if save(new_client)? != receipt { fail Check { reason: "lost receipt" } }
+    finish_restore(new_client, items, digest)?
+    generate(new_client)?
+    download_media(new_client, "$root/video")?
+    check_consistency(new_client)?
+    let rows = new_client.values(["tasks/today", "repeat/pending", "repeat/rule"])?
+    if rows.len() != 2 || rows.get_cloned("tasks/today") != .Some(indra.StoredValue.text("morning")) ||
+        rows.contains("repeat/pending") { fail Check { reason: "inconsistent task state" } }
+}
+
+pub fn main()
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process }
+    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.len() != 1 && !(args.len() == 2 && args[1] == "--large-media") {
+        fail Check { reason: "expected the path to indra and optional --large-media" }
+    }
+    let chunks = if args.len() == 2 { 4096u64 } else { 1u64 }
+    provide { indra.LocalSockets, std.tasks.PoolTasks } { exercise(args[0], chunks)? }
+    std.sys.Stdio.eprintln("verified checkpoint recovery, archive restore, repeat jobs, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
+}

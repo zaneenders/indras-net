@@ -65,26 +65,53 @@ fn voter_at(r: Raft, endpoint: str) -> str {
     ""
 }
 
-fn valid_config(c: Config) -> bool {
+// Resolve existing components before comparing roots. A symlink into another
+// service would let a shared folder expose owned files or the replica journal.
+priv fn separate_service_roots(c: Config, config_path: str) -> bool needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let identities: Vec<std.sys.FileId> = []
+    for dir in [c.directory.clone(), c.blob.clone(), c.shared.clone()] {
+        if dir.is_empty() { continue }
+        if !dir.starts_with("/") { return false }
+        let .Ok(path) = try std.sys.Fs.resolve(dir) else { return false }
+        if path == "/" { return false }
+        if dir == c.shared {
+            // Check the saved configuration and the directory used for its sibling files.
+            let .Ok(config) = try std.sys.Fs.resolve(config_path) else { return false }
+            let .Ok(parent) = try std.sys.Fs.resolve(std.path.parent(config_path) ?? ".") else { return false }
+            if config == path || config.starts_with("$path/") || parent == path || parent.starts_with("$path/") {
+                return false
+            }
+        }
+        for other in roots {
+            if path == other || path.starts_with("$other/") || other.starts_with("$path/") { return false }
+        }
+        let .Ok(exists) = try std.sys.Fs.exists(path) else { return false }
+        if exists {
+            let .Ok(info) = try std.sys.Fs.stat(path) else { return false }
+            if info.kind != .Dir { return false }
+            if info.file_id() is .Some(id) {
+                if identities.contains(id) { return false }
+                identities.push(id)
+            }
+        }
+        roots.push(path)
+    }
+    true
+}
+
+fn valid_config(c: Config, config_path: str) -> bool needs { std.sys.Fs } {
     if c.probe_interval_ms < 100 || c.probe_interval_ms > 3600000 ||
         c.request_timeout_ms == 0 || c.request_timeout_ms > 30000 || c.seeds.len() > 256 { return false }
     let seen = Set.new<str>()
     for seed in c.seeds {
         if seed == c.peer || !valid_contact(seed) || !seen.insert(seed.clone()) { return false }
     }
-    let roots: Vec<str> = []
-    for dir in [c.directory.clone(), c.blob.clone(), c.shared.clone()] {
-        if dir.is_empty() { continue }
-        let path = std.path.normalize(dir)
-        if path == "/" || roots.contains(path) { return false }
-        roots.push(path)
-    }
     file_id(c.cluster) && file_id(c.replica) &&
         (c.replica != c.cluster || (!c.client && c.peer == c.genesis)) &&
         !c.store.is_empty() && !c.name.is_empty() && c.name.len() <= SWIM_NAME_BYTES && valid_contact(c.genesis) &&
-        valid_contact(c.peer) && valid_peer(c.listen) && (c.client || c.directory.starts_with("/")) &&
-        (c.blob.is_empty() || c.blob.starts_with("/")) &&
-        (c.shared.is_empty() || c.shared.starts_with("/"))
+        valid_contact(c.peer) && valid_peer(c.listen) && (c.client || !c.directory.is_empty()) &&
+        separate_service_roots(c, config_path)
 }
 
 struct ConfigOptions { fields: Map<str, str>, seeds: Vec<str> }
@@ -180,7 +207,7 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Ra
         client: mode == "client",
     }
     apply_settings(mut c, edits)
-    if !valid_config(c) { return failure("expected store ID, IPv4:port endpoints and separate absolute directories") }
+    if !valid_config(c, path) { return failure("expected store ID, IPv4:port endpoints and separate absolute directories") }
     if !c.client { create_replica(c)? }
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
@@ -202,7 +229,7 @@ fn configure(path: str, mut c: Config, args: Vec<str>) -> Reply needs { std.sys.
     let edits = try { config_options(args)? } catch { e => return failure(e.reason) }
     let next = c.clone()
     apply_settings(mut next, edits)
-    if !valid_config(next) { return failure("invalid configuration") }
+    if !valid_config(next, path) { return failure("invalid configuration") }
     if next == c { return success("no changes") }
     let hot = can_reload(c, next)
     durable(path, std.json.encode(next))?
@@ -213,7 +240,7 @@ fn configure(path: str, mut c: Config, args: Vec<str>) -> Reply needs { std.sys.
 fn reload(mut n: Node) -> Reply needs { std.sys.Fs } {
     let raw = std.sys.Fs.read_text(n.config_path) ?? ""
     let .Ok(next) = try std.json.decode<Config>(raw) else { return failure("unable to read configuration") }
-    if !valid_config(next) { return failure("invalid configuration") }
+    if !valid_config(next, n.config_path) { return failure("invalid configuration") }
     if !can_reload(n.config, next) { return failure("only name and seed changes can be reloaded, restart required") }
     let rename = n.config.name != next.name
     if rename && n.discovery.members[0].incarnation >= SWIM_MAX_INCARNATION { return failure("incarnation exhausted") }

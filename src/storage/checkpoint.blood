@@ -1,11 +1,17 @@
 namespace indra
 
-const CHECKPOINT_INTERVAL: u64 = 256
+priv const CHECKPOINT_INTERVAL: u64 = 256
+priv const CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024
 
-struct Prepared { base: Base, data: str, digest: str }
+priv struct Spill { key: str, span: ValueSpan }
+priv struct Prepared { base: Base, bytes: u64, digest: str, source: Option<ImageRef>, spills: Vec<Spill> }
+@derive(Copy)
+priv struct CheckpointStart { time: u64, index: u64 }
 
-fn capture(n: Node) -> Option<Snapshot> {
-    if n.raft.log.len() < CHECKPOINT_INTERVAL || n.applied != raft_last(n.raft) ||
+priv fn capture(n: Node) -> Option<Snapshot> {
+    // Large documents reach the journal budget well before the entry count.
+    if n.raft.log.is_empty() || (n.raft.log.len() < CHECKPOINT_INTERVAL && n.journal.size < CHECKPOINT_BYTES) ||
+        n.applied != raft_last(n.raft) ||
         !n.raft.old.is_empty() || !n.raft.learners.is_empty() || n.state.pending_change.is_some() { return .None }
     let base = Base {
         index: n.applied, term: raft_term_at(n.raft, n.applied),
@@ -14,52 +20,145 @@ fn capture(n: Node) -> Option<Snapshot> {
     .Some(Snapshot { base, state: n.state.clone() })
 }
 
-fn staged(c: Config) -> str { std.path.join(c.directory, "checkpoint.pending") }
+priv fn staged(c: Config) -> str { std.path.join(c.directory, "checkpoint.pending") }
 
-fn prepare(c: Config, snap: Snapshot) -> Prepared needs { std.sys.Fs } fails { std.sys.IoError } {
-    let data = std.json.encode(snap)
-    durable(staged(c), data)?
-    Prepared { base: snap.base.clone(), digest: file_digest(data), data: move data }
+priv fn map_checkpoint(path: str) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.mmap_ro_fd(fd)?
+}
+
+priv fn commit_checkpoint(c: Config, path: str, prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = segment_path(c, prepared.base.index, 0)
+    std.sys.Fs.rename(path, target)?
+    errdefer { std.sys.Fs.remove(target) ?? () }
+    // The worker and the publisher run at different times. Verify the file
+    // under its final name before changing the index or retiring the last head.
+    let image = map_checkpoint(target)?
+    defer { std.ReadMap.close(move image) ?? () }
+    if image.len() != prepared.bytes || file_digest(image.view_of()) != prepared.digest {
+        fail std.sys.IoError { kind: .Invalid, path: target.clone() }
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.directory))?
+}
+
+priv fn prepare(c: Config, move snap: Snapshot) -> Prepared needs { std.sys.Fs } fails { std.sys.IoError } {
+    let values = std.mem.replace(mut snap.state.data, StateTree.empty())
+    let spills: Vec<Spill> = []
+    let size = 0u64
+    values.rows.for_each { key, cell =>
+        let staged_cell = match cell {
+            .Inline { value } => if value.body.len() <= INLINE_LIMIT { cell.clone() } else {
+                ValueCell.Body { span: ValueSpan {
+                    offset: size, length: value.body.len(), document: value.document, digest: file_digest(value.body),
+                } }
+            },
+            .Body { span } => ValueCell.Body { span: ValueSpan {
+                offset: size, length: span.length, document: span.document, digest: span.digest.clone(),
+            } },
+        }
+        if staged_cell is .Body { span } {
+            spills.push(Spill { key: key.clone(), span: span.clone() })
+            size += span.length
+        }
+        snap.state.data.rows.insert(key.clone(), move staged_cell)
+    }
+    let metadata = std.json.encode(snap)
+    if spills.is_empty() {
+        durable(staged(c), metadata)?
+        return Prepared {
+            base: move snap.base, digest: file_digest(metadata), bytes: metadata.len(), source: values.source, spills: [],
+        }
+    }
+    let image = map_values(c, values)?
+    defer { std.ReadMap.close(move image) ?? () }
+    let raw = image.view_of()[value_start(values)..image.len()]
+    let file = std.sys.AtomicFile.create(staged(c), 384)?
+    let hash = std.crypto.Sha256.new()
+    try {
+        file.write_all(metadata)?
+        file.write_all(b"\n")?
+        hash.update(metadata)
+        hash.update(b"\n")
+        for row in spills {
+            let .Some(cell) = values.read(row.key) else {
+                fail std.sys.IoError { kind: .Invalid, path: staged(c) }
+            }
+            match cell {
+                .Inline { value } => {
+                    file.write_all(value.body)?
+                    hash.update(value.body)
+                }
+                .Body { span } => {
+                    if !span.valid(raw) {
+                        fail std.sys.IoError { kind: .Invalid, path: staged(c) }
+                    }
+                    let body = raw[span.offset..span.offset + span.length]
+                    file.write_all(body)?
+                    hash.update(body)
+                }
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => {
+            file.abort()
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    file.commit_durable(.Stable)?
+    Prepared {
+        base: move snap.base, digest: std.enc.hex_32(hash.finish()),
+        bytes: metadata.len() + 1 + size, source: values.source, spills: move spills,
+    }
 }
 
 // The snapshot may have been superseded by a newer incoming snapshot.
 // Otherwise retain every entry appended while the worker was running.
-fn publish(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn publish(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
     let index = prepared.base.index
     if index <= n.raft.base.index {
         std.sys.Fs.remove(staged(n.config))?
         return
     }
-    std.sys.Fs.rename(staged(n.config), segment_path(n.config, index, 0))?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(n.config.directory))?
+    if !compatible_source(n.state.data, prepared) {
+        fail std.sys.IoError { kind: .Invalid, path: staged(n.config) }
+    }
+    commit_checkpoint(n.config, staged(n.config), prepared)?
+    let released = rebind_values(mut n.state, prepared)
     let suffix = n.raft.log.slice(index - n.raft.base.index, n.raft.log.len())
     n.raft.log = move suffix
     publish_generation(mut n, move prepared)?
+    // Host allocators can retain both the captured and live payloads after
+    // compaction. Avoid a process-wide trim on small checkpoints.
+    if released >= 16 * 1024 * 1024 { let _ = std.mem.trim_heap() }
 }
 
-fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
+priv fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
     needs { std.sys.Fs } {
     loop {
         let .Ok(snap) = try input.recv() else { return }
-        let result: Result<Prepared, std.sys.IoError> = try prepare(c, snap)
+        let result: Result<Prepared, std.sys.IoError> = try prepare(c, move snap)
         let _ = output.try_send(move result)
     }
 }
 
-fn checkpoint_step(mut n: Node, mut started: Option<u64>, input: std.sync.Channel<Snapshot>,
+priv fn checkpoint_step(mut n: Node, mut started: Option<CheckpointStart>, input: std.sync.Channel<Snapshot>,
     output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
     needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
-    if started is .Some(time) {
+    if started is .Some(start) {
         let .Ok(result) = output.try_recv() else { return }
         match move result {
-            .Err(error) => fail error,
+            // A newer installation can unlink the source before the worker
+            // opens it. Only ignore a failure for a superseded capture.
+            .Err(error) => if start.index > n.raft.base.index { fail error },
             .Ok(prepared) => publish(mut n, move prepared)?,
         }
-        n.timings.checkpoint = std.sys.Clock.now() - time
+        n.timings.checkpoint = std.sys.Clock.now() - start.time
         started = .None
     }
     let now = std.sys.Clock.now()
     if capture(n) is .Some(snap) {
-        if input.try_send(move snap) is .Ok { started = .Some(now) }
+        let index = snap.base.index
+        if input.try_send(move snap) is .Ok { started = .Some(CheckpointStart { time: now, index }) }
     }
 }

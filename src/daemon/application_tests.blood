@@ -1,0 +1,114 @@
+namespace indra
+
+test "application socket denies administrative, replication and shared-file requests" {
+    provide { std.sys.Host } {
+        let id = ApplicationIdentity { scope_id: "alpha", store: "test", peer: "127.0.0.1:7001" }
+        let msg = ApplicationRequest { scope_id: "beta", host: id.peer.clone(), args: ["store", "get", "key"] }
+        assert application_dispatch(id, msg).body == "wrong cluster"
+        msg.scope_id = "alpha"
+        for operation in ["raft", "pre-vote", "snapshot", "timeout-now", "retire", "join", "reload", "swim"] {
+            msg.args = [operation.clone(), "arg"]
+            assert application_dispatch(id, msg).body == "application operation denied"
+        }
+        for operation in ["transfer", "add-node", "drop-node", "status"] {
+            msg.args = ["store", operation.clone()]
+            assert application_dispatch(id, msg).body == "application operation denied"
+        }
+        for service in ["blob", "setu"] {
+            msg.args = ["files", service.clone(), "read", "file", "0"]
+            assert application_dispatch(id, msg).body == "application operation denied"
+        }
+        assert !accepts_application([])
+        assert accepts_application(["discovery"])
+        assert !accepts_application(["discovery", "join", "127.0.0.1:7002"])
+        assert !accepts_application(["peers", "other"])
+        assert !accepts_application(["jobs", "limit", "queue", "2"])
+        assert accepts_application(["files", "owned", "identity"])
+        assert accepts_application(["store", "batch", "{}"])
+        assert accepts_application(["jobs", "renew"])
+    }
+}
+
+test "application listener preserves live sockets and files, and reclaims a crashed listener" {
+    provide { std.sys.Host, LocalSockets } {
+        let dir = std.r#test.TempDir.with_prefix("app")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let path = "$root/app.sock"
+        let c = discovery_fixture("7001", false)
+        assert (try validate_application_path("relative", c)).is_err()
+        assert (try validate_application_path("/tmp/indra-app.sock", c)).is_err()
+        validate_application_path(path, c)?
+        c.shared = root.clone()
+        assert (try validate_application_path(path, c)).is_err()
+        std.sys.write_text(path, "preserve")?
+        if (try listen_application(path)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            assert false
+        }
+        assert std.sys.Fs.read_text(path)? == "preserve"
+        std.sys.Fs.remove(path)?
+        let original = listen_application(path)?
+        if (try listen_application(path)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            assert false
+        }
+        std.sys.Net.close_quiet(move original)
+        let replacement = listen_application(path)?
+        defer std.sys.Net.close_quiet(move replacement)
+        let bound = std.sys.Fs.lstat(path)?
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path, "kept")?
+        assert (try remove_application_socket(path, bound)).is_err()
+        assert std.sys.Fs.read_text(path)? == "kept"
+        std.sys.Fs.remove(path)?
+        let new_socket = listen_application(path)?
+        defer std.sys.Net.close_quiet(move new_socket)
+        assert (try remove_application_socket(path, bound)).is_err()
+        remove_application_socket(path, std.sys.Fs.lstat(path)?)?
+    }
+}
+
+test "worker visibility expires, is bounded, and is independent of job leases" {
+    let timings = new_timings()
+    let definition = JobDefinition { queue: "repeat", name: "generate", version: 1 }
+    let key = std.json.encode(definition)
+    let request: Vec<str> = ["worker-presence", key, "example", "0"]
+    assert !observe_worker(mut timings, request, 0).ok
+    request[3] = "1"
+    for i in 0..WORKER_CAPACITY {
+        request[2] = "name-$i"
+        assert observe_worker(mut timings, request, 0).ok
+    }
+    request[3] = "2"
+    assert observe_worker(mut timings, request, 10_000_000).ok
+    request[2] = "new"
+    assert !observe_worker(mut timings, request, 10_000_000).ok
+    let alive = recent_workers(timings, WORKER_WINDOW)
+    assert alive.len() == 1 && alive[0].slots == 2 && alive[0].last_seen_ms_ago == 29990
+    assert observe_worker(mut timings, request, WORKER_WINDOW).ok
+    assert recent_workers(timings, 2 * WORKER_WINDOW).is_empty()
+}
+
+@timeout(ms: 5000)
+test "application connection fails promptly without unlinking a full live socket" {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, LocalSockets } {
+        let dir = std.r#test.TempDir.with_prefix("backlog")?
+        defer dir.close_quiet()
+        let path = dir.join("app.sock")?
+        let listener = std.sys.Unix.listen(path, 1)?
+        defer std.sys.Net.close_quiet(move listener)
+        let a = SocketDial.open(path)?
+        defer std.sys.Net.close_quiet(move a)
+        let b = SocketDial.open(path)?
+        defer std.sys.Net.close_quiet(move b)
+        let reply = application_rpc(path, "", "", ["identity"])
+        assert !reply.ok && transient_response(reply.body)
+        if (try listen_application(path)) is .Ok(fd) {
+            std.sys.Net.close_quiet(move fd)
+            assert false
+        }
+        assert std.sys.Fs.exists(path)?
+    }
+}

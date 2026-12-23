@@ -1,0 +1,108 @@
+namespace indra
+
+priv fn owned_test_connection(move fd: std.os.Fd, c: Config, mut uploads: OwnedTransfers)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let deadline = std.sys.Clock.now().saturating_add(5_000_000_000)
+    let request = std.json.decode<Request>(read_frame(fd, deadline)?)?
+    let reply = if in_cluster(c, request) { file_server(c.blob, "", c.peer, mut uploads, request.args) }
+        else { failure("wrong cluster") }
+    send_frame(fd, std.json.encode(reply), deadline)?
+}
+
+priv fn owned_test_listener(listener: std.os.Fd, c: Config, stop: std.sync.Channel<bool>)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let uploads = new_owned_transfers()
+    while !stop.is_closed() {
+        let .Ok(fd) = try std.sys.Net.accept_nonblocking(listener) else {
+            std.sys.Clock.sleep(std.time.millis(1))
+            continue
+        }
+        owned_test_connection(move fd, c, mut uploads) ?? ()
+    }
+}
+
+test "owned client: bounded streaming, cancellation and a release between upload and publication" {
+    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let opts = std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 8 }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let c = discovery_fixture("7001", false)
+        c.blob = tmp.join("data/blobs")?
+        c.peer = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let storage = open_owned_storage(c)?
+        defer close_owned_storage(move storage)
+        let stop = std.sync.Channel.new<bool>(1)
+        defer std.sync.Channel.release(move stop)
+        scope {
+            let server = fork { owned_test_listener(listener, c, stop) }
+            defer std.tasks.Task.join_ok(move server)
+            defer std.sync.Channel.close(stop)
+            let client = Client.direct(binding(c), c.peer)
+            let size = OWNED_CHECK_BYTES + 1
+            let bytes = std.bytes.Bytes.with_capacity(size)
+            for i in 0..size { bytes.push_byte((i % 251).to_u8()) }
+            let source = tmp.join("input")?
+            let output = tmp.join("output")?
+            let r = client.owned_reference("media", file_digest(bytes), bytes.len())?
+            std.sys.Fs.write(source, bytes.into_vec())?
+            let progress: Vec<u64> = []
+            client.owned_put(r, source) { count => progress.push(count); true }?
+            assert progress.len() == size / FILE_CHUNK + 1
+            assert progress[0] == FILE_CHUNK && progress[progress.len() - 1] == size
+            // A retry verifies existing bytes in windows without reopening the producer.
+            client.owned_put_from(r, |_: u64, _: u64| -> Result<Vec<u8>, OwnedBlobError> {
+                .Err(.InvalidResponse)
+            }) { _ => false }?
+            let cancelled = try client.owned_get(r, output) { _ => false }
+            assert cancelled is .Err(.Cancelled) && !std.sys.Fs.exists(output)?
+            client.owned_get(r, output) { _ => true }?
+            assert std.sys.Fs.read(output)? == std.sys.Fs.read(source)?
+            let conflict = try client.owned_get(r, output) { _ => true }
+            assert conflict is .Err(.Local { kind: .Exists, .. })
+            let sink = tmp.join("competing-output")?
+            let competing = try client.owned_get(r, sink) { count =>
+                count != size || (try std.sys.write_text(sink, "won the race")).is_ok()
+            }
+            assert competing is .Err(.Local { kind: .Exists, .. })
+            assert std.sys.Fs.read_text(sink)? == "won the race"
+            let late = client.owned_reference("late", file_digest("abc"), 3)?
+            let raced = try client.owned_put_from(late, |at: u64, limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
+                if at != 0 || limit != 3 { return .Err(.InvalidResponse) }
+                .Ok(std.bytes.of_str("abc"))
+            }) { _ => (try client.owned_release(late)).is_ok() }
+            assert raced is .Err(.Released)
+            let pending = client.owned_reference("aborted", r.sha256, r.byte_count)?
+            assert (try client.owned_put(pending, source) { _ => false }) is .Err(.Cancelled)
+            assert !client.owned_present(pending)?
+            let concurrent = client.owned_reference("other-writer", file_digest("abc"), 3)?
+            let short = tmp.join("short")?
+            std.sys.write_text(short, "abc")?
+            client.owned_put_from(concurrent, |at: u64, _: u64| -> Result<Vec<u8>, OwnedBlobError> {
+                if at == 0 { return .Ok(std.bytes.of_str("a")) }
+                .Ok(std.bytes.of_str("bc"))
+            }) { count =>
+                count == 1 && (try client.owned_put(concurrent, short) { _ => true }).is_ok()
+            }?
+            assert client.owned_present(concurrent)?
+            client.owned_release(concurrent)?
+            assert (try client.owned_present(concurrent)) is .Err(.Released)
+            assert std.sys.Fs.list(owned_work(owned_root(c.blob)))?.is_empty()
+            let published = std.path.join(owned_root(c.blob), "data-${owned_key(r)}")
+            let file = std.sys.Fs.open(published, .ReadWriteNoFollow)?
+            let corrupted = try std.sys.Fs.write_at(file, size - 1, [255u8])
+            std.sys.Fs.close_quiet(move file)
+            assert corrupted is .Ok(1)
+            assert (try client.owned_put(r, source) { _ => true }) is .Err(.IntegrityMismatch)
+            let invalid = tmp.join("corrupt-output")?
+            assert (try client.owned_get(r, invalid) { _ => true }) is .Err(.IntegrityMismatch)
+            assert !std.sys.Fs.exists(invalid)?
+            client.owned_release(r)?
+            assert (try client.owned_put(r, source) { _ => true }) is .Err(.Released)
+        }
+    }
+}

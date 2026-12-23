@@ -40,7 +40,7 @@ fn measure_job_selection(mut b: std.perf.Bencher, history: u64, pending: u64) ->
     let s = new_state()
     let job = Submission {
         id: "", queue: "pack", name: "box", version: 1, input: "books", maximumAttempts: 3,
-        initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1000, timeout: 60000,
+        initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1000, attemptPolicy: .FixedTimeout(60_000),
     }
     for i in 0..history {
         job.id = "done-$i"

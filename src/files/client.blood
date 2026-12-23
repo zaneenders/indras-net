@@ -46,7 +46,7 @@ fn copy_file_chunks(scope_id: str, service: str, source: FileEndpoint, target: F
         let chunk = source_chunk(scope_id, service, source, at)?
         if !chunk.ok { return chunk }
         let sent = match target {
-            .Disk { root, .. } => append_file(root, id, at, chunk.body)?,
+            .Disk { root, .. } => append_file(root, id, at, info.byteCount, chunk.body)?,
             .Node { peer, .. } => rpc(scope_id, peer, ["files", service.clone(), "write", id.clone(), "$at", chunk.body.clone()]),
         }
         if !sent.ok { return sent }

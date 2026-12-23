@@ -1,0 +1,58 @@
+namespace workspace
+
+test "timeline keys reverse byte order even for prefixes and canonically equivalent text" {
+    let ids: Vec<str> = ["", "a", "a\u{0000}", "a/", "a/1", "e\u{0301}", "é", "😀"]
+    for i in 1..ids.len() {
+        assert timeline_key(ids[i - 1]) > timeline_key(ids[i])
+    }
+}
+
+test "workspace archive preserves the maximum body, integer range and nested types" {
+    let body = archive_body()
+    assert body.len() == 384 * 1024
+    let metadata = Map.new<str, indra.Attribute>()
+    metadata.insert("count", .Unsigned(std.u64.MAX))
+    metadata.insert("enabled", .Bool(true))
+    metadata.insert("tags", .List([.Null, .Text("value"), .Signed(-1)]))
+    metadata.insert("time", .Float64(std.f64.to_bits(-0.0)))
+    let fields = Map.new<str, indra.Attribute>()
+    fields.insert("value", indra.Attribute.bytes(body.view_of()))
+    fields.insert("metadata", .Map(move metadata))
+    let record = indra.StoredValue.fields(fields)
+    assert record.body.len() < 768 * 1024
+    let decoded = record.as_fields()?
+    let bytes = decoded.get("value")?.as_bytes()?
+    assert bytes == std.bytes.Bytes.into_vec(move body)
+    assert indra.StoredValue.fields(decoded) == record
+}
+
+test "workspace restore offsets identify a strict prefix of the same archive" {
+    assert restore_offset(indra.StoredValue.text("abc:260"), "abc", 280)? == 260
+    for value in ["abc:0", "abc:0260", "abc:280", "abc:300", "xyz:260", "abc:1:2", "1"] {
+        assert (try restore_offset(indra.StoredValue.text(value), "abc", 280)).is_err()
+    }
+}
+
+test "workspace submission contains the record, parent precondition and job together" {
+    let batch = indra.StoreBatch.new()
+    batch.require("parent", .Some(indra.StoredValue.text("revision-1")))
+    batch.require("child", .None)
+    batch.put("child", indra.StoredValue.text("draft"))
+    batch.delete("draft")
+    batch.enqueue(indra.Submission {
+        id: "repeat-1", queue: "repeat", name: "generate", version: 1, input: "child",
+        maximumAttempts: 2, initialRetryDelay: 1000, maximumRetryDelay: 5000,
+        notBefore: 10, attemptPolicy: .FixedTimeout(15_000),
+    })
+    assert batch.conditions.len() == 2 && batch.writes.len() == 2
+    assert batch.jobs[0].input == "child"
+}
+
+test "video submissions preserve all seven 300-second stage windows" {
+    let job = video_job("clip")
+    let stored = std.json.decode<indra.Submission>(std.json.encode(job))?
+    assert stored.attemptPolicy == job.attemptPolicy
+    let .WhileProgressing { startWithin, stallAfter } = stored.attemptPolicy else { assert false; return }
+    assert startWithin == 300_000 && stallAfter.len() == 7
+    for i in 0..7 { assert stallAfter[i].stage.to_u64() == i + 1 && stallAfter[i].milliseconds == 300_000 }
+}

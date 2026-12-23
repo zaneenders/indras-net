@@ -1,0 +1,350 @@
+namespace indra
+
+const LEASE_LIMIT: u64 = 256
+priv const LEASE_MS: u64 = 15_000
+priv const JOB_QUEUE_DEPTH: u64 = 4096
+priv const JOB_RESULT_BYTES: u64 = 64 * 1024
+priv const RETAINED_ATTEMPTS: u64 = 16
+
+@derive(std.Json)
+pub struct Submission {
+    pub id: str,
+    pub queue: str,
+    pub name: str,
+    pub version: u64,
+    pub input: str,
+    pub maximumAttempts: u64,
+    pub initialRetryDelay: u64,
+    pub maximumRetryDelay: u64,
+    pub notBefore: u64,
+    pub attemptPolicy: JobAttemptPolicy,
+}
+
+@derive(std.Json)
+pub struct Attempt {
+    pub number: u64, pub worker: str, pub startedAt: u64, pub finishedAt: Option<u64>,
+    pub outcome: str, pub result: str,
+}
+
+@derive(std.Json)
+pub struct Job {
+    pub submission: Submission,
+    pub state: str,
+    pub attempts: u64,
+    pub eligibleAt: u64,
+    pub revision: u64,
+    pub expiresAt: u64,
+    pub deadline: u64,
+    pub stage: u8,
+    pub progress: u64,
+    pub lastAdvancedAt: Option<u64>,
+    pub history: Vec<Attempt>,
+}
+
+fn JobCandidate.consider(mut candidate: JobCandidate, id: str, due: u64) {
+    if candidate.id.is_empty() || due < candidate.due || (due == candidate.due && id < candidate.id) {
+        candidate.id = id.clone()
+        candidate.due = due
+    }
+}
+
+@derive(std.Json)
+priv struct JobOffer {
+    id: str, attempt: u64, initialMilliseconds: u64, expired: bool, revision: u64,
+}
+
+@derive(Copy)
+priv struct OffersFull {}
+
+priv fn eligible_jobs(index: JobIndex, key: JobDefinition, now: u64, count: u64) -> Vec<JobCandidate> {
+    let .Some(queue) = index.queued.get_view(key) else { return [] }
+    if count == 1 {
+        let .Some(first) = queue.first_cloned() else { return [] }
+        if first.due <= now { return [move first] }
+        return []
+    }
+    let rows: Vec<JobCandidate> = []
+    try {
+        queue.for_each { item =>
+            if item.due > now || rows.len() == count { fail OffersFull {} }
+            rows.push(item.clone())
+        }
+    } catch { OffersFull {} => return move rows }
+    rows
+}
+
+// Select distinct jobs for one poll. Offers confer no lease until a matching
+// claim commits. A concurrent worker may claim or expire an offer first.
+priv fn next_jobs(s: State, key: JobDefinition, now: u64, slots: u64) -> Vec<JobCandidate> {
+    let local_limit = s.queue_limits.lookup(key.queue) ?? LEASE_LIMIT
+    let local = local_limit.saturating_sub(s.queue_leases.lookup(key.queue) ?? 0)
+    let available = std.num.min(slots, std.num.min(local, LEASE_LIMIT.saturating_sub(s.leases)))
+    let blocked = false
+    let rows: Vec<JobCandidate> = []
+    if available > 0 { rows = eligible_jobs(s.jobs.index, key, now, available) }
+    else if s.jobs.index.next_queued(key) is .Some(first) { blocked = first.due <= now }
+    let blocker = JobCandidate { id: "", due: 0 }
+    // The running set has at most LEASE_LIMIT IDs across all queues.
+    for id in s.jobs.index.running.items_view() {
+        let .Some(job) = s.jobs.get_view(id) else { continue }
+        if job.expiresAt > now { continue }
+        let same_queue = job.submission.queue == key.queue
+        if same_queue && job.submission.name == key.name && job.submission.version == key.version {
+            if slots == 1 && !rows.is_empty() { rows[0].consider(id, job.expiresAt) }
+            else { rows.push(JobCandidate { id: id.clone(), due: job.expiresAt }) }
+        } else if blocked && (same_queue || local > 0) {
+            blocker.consider(id, job.expiresAt)
+        }
+    }
+    // Reclaim an unrelated lease only when it blocks eligible work.
+    if rows.is_empty() && !blocker.id.is_empty() { rows.push(move blocker) }
+    if rows.len() > 1 { rows.sort() }
+    if rows.len() > slots { return rows.slice(0, slots) }
+    rows
+}
+
+fn read_jobs(s: State, args: Vec<str>) -> Reply {
+    if args[1] == "page" && args.len() == 5 {
+        let limit = job_number(args[4]) ?? 0
+        if args[2].is_empty() || args[2].len() > 128 || limit == 0 || limit > JOB_PAGE_LIMIT {
+            return failure("Invalid jobs page")
+        }
+        return success(std.json.encode(jobs_page(s.jobs, args[2], args[3], limit)))
+    }
+    if args[1] == "next" && (args.len() == 6 || args.len() == 7) {
+        let .Some(version) = job_number(args[4]) else { return failure("Invalid version") }
+        let .Some(now) = job_number(args[5]) else { return failure("Invalid time") }
+        let slots = if args.len() == 7 { job_number(args[6]) ?? 0 } else { 1u64 }
+        if slots == 0 || slots > LEASE_LIMIT { return failure("Invalid slot count") }
+        let key = JobDefinition { queue: args[2].clone(), name: args[3].clone(), version }
+        let ready = next_jobs(s, key, now, slots)
+        let offers: Vec<JobOffer> = []
+        for candidate in ready {
+            let .Some(job) = s.jobs.get_view(candidate.id) else { return failure("Job not found") }
+            if args.len() == 6 { return success(std.json.encode(job)) }
+            offers.push(JobOffer {
+                id: candidate.id.clone(), attempt: job.attempts, initialMilliseconds: job.submission.attemptPolicy.initial_ms(),
+                expired: job.state == "running", revision: job.revision,
+            })
+        }
+        if args.len() == 6 { return success("") }
+        return success(std.json.encode(offers))
+    }
+    if args[1] == "show" && args.len() == 3 {
+        let .Some(j) = s.jobs.get_view(args[2]) else { return failure("Job not found") }
+        return success(std.json.encode(j))
+    }
+    if (args[1] != "list" && args[1] != "dead") || args.len() != 4 || args[2] != "--queue" {
+        return failure("Expected jobs list --queue QUEUE or jobs show ID")
+    }
+    let body = "ID  DEFINITION  VERSION  STATE  ATTEMPTS"
+    let .Some(ids) = s.jobs.index.by_queue.get_view(args[3]) else { return success(body) }
+    ids.for_each { id =>
+        let .Some(j) = s.jobs.get_view(id) else { return }
+        if args[1] != "dead" || j.state == "failed" {
+            body.push("\n$id  ${j.submission.name}  ${j.submission.version}  ${j.state}  ${j.attempts}")
+        }
+    }
+    success(body)
+}
+
+priv fn valid_submission(job: Submission) -> bool {
+    !job.name.is_empty() && !job.queue.is_empty() && !job.id.is_empty() && job.id.len() <= 256 &&
+        job.name.len() <= 128 && job.queue.len() <= 128 && job.maximumAttempts > 0 &&
+        job.initialRetryDelay <= job.maximumRetryDelay && job.attemptPolicy.valid()
+}
+
+fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
+    let ids = Set.new<str>()
+    let depth = Map.new<str, u64>()
+    for job in jobs {
+        if !valid_submission(job) { return failure("Invalid job options") }
+        if !ids.insert(job.id.clone()) || s.jobs.contains(job.id) {
+            return failure("Job ID already exists")
+        }
+        let count = depth.get_cloned(job.queue) ?? (s.queue_depths.get_cloned(job.queue) ?? 0)
+        if count >= JOB_QUEUE_DEPTH { return failure("Queue is full") }
+        depth.insert(job.queue.clone(), count + 1)
+    }
+    depth.for_each { queue, count => s.queue_depths.insert(queue.clone(), count) }
+    for job in jobs {
+        s.jobs.save(Job {
+            submission: job.clone(), state: "queued", attempts: 0, eligibleAt: job.notBefore,
+            revision: 0, expiresAt: 0, deadline: 0, stage: 0, progress: 0, lastAdvancedAt: .None, history: [],
+        })
+    }
+    success("accepted")
+}
+
+fn write_job(mut s: State, args: Vec<str>) -> Reply {
+    if args[1] == "limit" && args.len() == 4 {
+        let limit = std.num.parse_u64(args[3]) ?? 0
+        if limit == 0 || limit > LEASE_LIMIT || args[2].is_empty() || args[2].len() > 128 {
+            return failure("Invalid queue limit")
+        }
+        s.queue_limits.insert(args[2].clone(), limit)
+        return success("$limit")
+    }
+    if args[1] == "cancel" && args.len() == 4 {
+        let .Some(now) = job_number(args[3]) else { return failure("Invalid time") }
+        let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+        if job.state == "running" {
+            let last = job.history.len() - 1
+            if now < (job.lastAdvancedAt ?? job.history[last].startedAt) { return failure("Stale time") }
+            job.history[last].outcome = "cancelled"
+            job.history[last].finishedAt = .Some(now)
+            release_lease(mut s, job.submission.queue)
+        } else if job.state != "queued" { return failure("Job already terminal") }
+        job.state = "cancelled"
+        decrement(mut s.queue_depths, job.submission.queue)
+        s.jobs.save(move job)
+        return success("cancelled")
+    }
+    if args[1] == "enqueue" && args.len() == 3 {
+        let .Ok(job) = try std.json.decode<Submission>(args[2]) else { return failure("Invalid submission") }
+        return enqueue(mut s, [move job])
+    }
+    if args.len() < 6 { return failure("Expected job ID, attempt, time, and operation arguments") }
+    let .Some(token) = job_number(args[3]) else { return failure("Invalid job attempt") }
+    let .Some(now) = job_number(args[4]) else { return failure("Invalid time") }
+    let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+    if token != job.attempts { return failure("Stale attempt") }
+    if args[1] == "claim" && (s.leases >= LEASE_LIMIT || queue_full(s, job.submission.queue)) { return failure("Job unavailable") }
+    let result = transition(mut job, args, now)
+    if result.ok {
+        let queue = job.submission.queue
+        if args[1] == "claim" {
+            s.leases = s.leases + 1
+            let count = s.queue_leases.get_cloned(queue) ?? 0
+            s.queue_leases.insert(queue.clone(), count + 1)
+        }
+        if args[1] == "finish" || args[1] == "expire" {
+            release_lease(mut s, queue)
+            if job.state != "queued" { decrement(mut s.queue_depths, queue) }
+        }
+        s.jobs.save(move job)
+    }
+    result
+}
+
+fn job_deadline(now: u64, interval: u64) -> u64 {
+    now.saturating_add(interval)
+}
+
+// A heartbeat may extend the lease. A shorter stage deadline always caps it.
+priv fn renewed_expiry(previous: u64, now: u64, deadline: u64) -> u64 {
+    std.num.min(deadline, std.num.max(previous, job_deadline(now, LEASE_MS)))
+}
+
+fn retry_delay(job: Job) -> u64 {
+    let delay = job.submission.initialRetryDelay
+    if delay == 0 { return 0 }
+    let cap = job.submission.maximumRetryDelay
+    let i = 1u64
+    while i < job.attempts {
+        if delay > cap / 2 { return cap }
+        delay = delay * 2
+        i = i + 1
+    }
+    delay
+}
+
+fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
+    let op = args[1]
+    if op == "claim" && args.len() == 6 {
+        if job.state != "queued" || now < job.eligibleAt || job.attempts >= job.submission.maximumAttempts ||
+            args[5].is_empty() || args[5].len() > 128 || now == std.u64.MAX {
+            return failure("Job unavailable")
+        }
+        job.state = "running"
+        job.attempts = job.attempts + 1
+        job.revision = 1
+        job.stage = 0
+        job.progress = 0
+        job.lastAdvancedAt = .None
+        job.deadline = job_deadline(now, job.submission.attemptPolicy.initial_ms())
+        job.expiresAt = std.num.min(job.deadline, job_deadline(now, LEASE_MS))
+        if job.history.len() >= RETAINED_ATTEMPTS { let _ = job.history.try_remove(0) }
+        job.history.push(Attempt {
+            number: job.attempts, worker: args[5].clone(), startedAt: now,
+            finishedAt: .None, outcome: "running", result: "",
+        })
+        return success(std.json.encode(job))
+    }
+    if job.state != "running" { return failure("No active lease") }
+    let i = job.history.len() - 1
+    if now < (job.lastAdvancedAt ?? job.history[i].startedAt) { return failure("Stale time") }
+    if op == "renew" || op == "expire" {
+        let .Some(revision) = job_number(args[5]) else { return failure("Invalid lease revision") }
+        if revision != job.revision { return failure("Stale lease") }
+    }
+    if op == "renew" && (args.len() == 6 || args.len() == 8) && now < job.expiresAt {
+        // A heartbeat carries no sample. Only a first sample or a strict
+        // advance in (stage, completed) resets a progressing attempt's window.
+        let advanced = false
+        if args.len() == 8 {
+            let .Some(progress) = job_number(args[6]) else { return failure("Invalid progress") }
+            let parsed: Option<u8> = try std.num.parse_u8(args[7])
+            let .Some(stage) = parsed else { return failure("Invalid stage") }
+            let .Some(window) = job.submission.attemptPolicy.stall_ms(stage) else { return failure("Invalid stage") }
+            advanced = job.lastAdvancedAt.is_none() || stage > job.stage || (stage == job.stage && progress > job.progress)
+            if advanced {
+                job.stage = stage
+                job.progress = progress
+                job.lastAdvancedAt = .Some(now)
+                job.deadline = job_deadline(now, window)
+            }
+        }
+        let grant = renewed_expiry(job.expiresAt, now, job.deadline)
+        if advanced || grant != job.expiresAt {
+            if job.revision == std.u64.MAX { return failure("Lease revision exhausted") }
+            job.expiresAt = grant
+            job.revision = job.revision + 1
+        }
+        return success(std.json.encode(job))
+    }
+    let outcome = "leaseExpired"
+    let result = ""
+    if op == "finish" && args.len() == 7 && now < job.expiresAt {
+        if args[6].len() > JOB_RESULT_BYTES { return failure("Job result too large") }
+        if args[5] != "succeeded" && args[5] != "retryable" && args[5] != "permanent" {
+            return failure("Invalid outcome")
+        }
+        outcome = args[5].clone()
+        result = args[6].clone()
+    } else if op != "expire" || args.len() != 6 || now < job.expiresAt {
+        return failure("Invalid job command or stale lease")
+    }
+    job.history[i].finishedAt = .Some(now)
+    job.history[i].outcome = outcome.clone()
+    job.history[i].result = move result
+    if outcome == "succeeded" {
+        job.state = "succeeded"
+    } else if outcome == "permanent" || job.attempts >= job.submission.maximumAttempts {
+        job.state = "failed"
+    } else {
+        job.state = "queued"
+        job.eligibleAt = job_deadline(now, retry_delay(job))
+    }
+    success(std.json.encode(job))
+}
+
+fn job_number(raw: str) -> Option<u64> {
+    let value: Option<u64> = try std.num.parse_u64(raw)
+    value
+}
+
+fn queue_full(s: State, queue: str) -> bool {
+    (s.queue_leases.lookup(queue) ?? 0) >= (s.queue_limits.lookup(queue) ?? LEASE_LIMIT)
+}
+
+fn decrement(mut counts: Map<str, u64>, queue: str) {
+    let count = counts.get_cloned(queue) ?? 0
+    if count > 1 { counts.insert(queue.clone(), count - 1) }
+    else { let _ = counts.remove(queue) }
+}
+
+fn release_lease(mut s: State, queue: str) {
+    s.leases = s.leases - 1
+    decrement(mut s.queue_leases, queue)
+}

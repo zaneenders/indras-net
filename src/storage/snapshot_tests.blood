@@ -1,0 +1,110 @@
+namespace indra
+
+test "checkpoint recovery and installation preserve the generation of an unchanged range" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let a = fixture_node(c)
+        raft_elect(mut a.raft)
+        let writes = StoreBatch { conditions: [], jobs: [], writes: [
+            StoreRow { key: "a", value: .Some("one"), document: false },
+            StoreRow { key: "b", value: .Some("two"), document: false },
+        ] }
+        let write: Vec<str> = ["store", "batch", std.json.encode(writes), "--request-id", "seed"]
+        assert raft_submit(mut a.raft, std.json.encode(write)) == 2
+        assert replay(mut a)?.ok
+        let result = read_live(a, ["store", "scan", "a", "c", "1"])
+        let .Some(cursor) = std.json.decode<StatePage>(result.body)?.nextCursor else { assert false; return }
+        let resume: Vec<str> = ["store", "scan", "a", "c", "1", std.json.encode(cursor)]
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut a.raft, std.json.encode(write)) }
+        persist(mut a)?
+        assert replay(mut a)?.ok
+        checkpoint(mut a)?
+        assert recover(mut a)?.ok && a.state.data_generation == 2
+        assert read_live(a, resume).ok
+        let target = discovery_fixture("7002", false)
+        target.directory = "/target"
+        create_replica(target)?
+        let b = fixture_node(target)
+        let chunk = snapshot_chunk(a, replica_id(target))?
+        assert std.json.decode<SnapshotAck>(receive_snapshot(mut b, chunk)?.body)?.installed
+        assert recover(mut b)?.ok && b.journal.snapshot_bytes == chunk.total
+        let last = read_live(b, resume)
+        assert last.ok && std.json.decode<StatePage>(last.body)?.entries[0].key == "b"
+        let change: Vec<str> = ["store", "delete", "a", "--request-id", "remove"]
+        raft_elect(mut a.raft)
+        assert raft_submit(mut a.raft, std.json.encode(change)) > 0
+        persist(mut a)?
+        assert recover(mut a)?.ok && read_live(a, resume).body == "snapshotChanged"
+    }
+}
+
+test "contradictory snapshot generations cannot replace committed data" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let write: Vec<str> = ["store", "put", "key", "before", "--request-id", "accepted"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == 2
+        persist(mut n)?
+        assert replay(mut n)?.ok
+        let base = Base { index: 10, term: 2, voters: [n.raft.id.clone()], retired: [] }
+        for bad in 0..5 {
+            let state = n.state.clone()
+            if bad == 0 { state.data_generation = 0 }
+            if bad == 1 { state.data_generation = 1 }
+            if bad == 2 { state.data_generation = 3 }
+            if bad == 3 { state.revision = base.index + 1 }
+            if bad == 4 { state.queue_depths.insert("phantom", 1) }
+            let data = std.json.encode(Snapshot { base: base.clone(), state })
+            let chunk = SnapshotChunk {
+                leader: "leader", term: 2, index: base.index, digest: file_digest(data),
+                offset: 0, total: data.len(), data: std.enc.base64_str(data, .Standard),
+            }
+            assert receive_snapshot(mut n, chunk)?.body == "invalid snapshot prefix"
+            assert !std.sys.Fs.exists(segment_path(c, base.index, 0))?
+            assert !std.sys.Fs.exists(incoming_path(c))?
+        }
+        persist(mut n)?
+        assert recover(mut n)?.ok && n.state.data_generation == 2
+        assert apply(mut n.state, ["store", "get", "key"]).body == "before"
+    }
+}
+
+test "a pinned checkpoint remains until the last peer finishes or the daemon restarts" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "leader", "")?
+        let n = fixture_node(c)
+        let voters: Vec<str> = [n.raft.id.clone(), "one", "two"]
+        n.raft = raft_new(replica_id(c), voters)
+        let other = raft_new("one", voters)
+        raft_elect(mut n.raft)
+        raft_exchange(mut n.raft, mut other)?
+        for generation in 1..=3 {
+            for _ in raft_last(n.raft)..(generation * CHECKPOINT_INTERVAL) {
+                assert raft_submit(mut n.raft, "") > 0
+            }
+            for _ in 0..4 { raft_exchange(mut n.raft, mut other)? }
+            let _ = replay(mut n)?
+            checkpoint(mut n)?
+            if generation == 2 {
+                assert std.sys.Fs.exists(pinned_snapshot(c))?
+                assert snapshot_chunk(n, "one")?.index == CHECKPOINT_INTERVAL
+                forget_transfer(mut n, "one")
+                assert std.sys.Fs.exists(pinned_snapshot(c))?
+                assert snapshot_chunk(n, "one")?.index == 2 * CHECKPOINT_INTERVAL
+                assert snapshot_chunk(n, "two")?.index == CHECKPOINT_INTERVAL
+                forget_transfer(mut n, "two")
+                assert !std.sys.Fs.exists(pinned_snapshot(c))?
+            }
+            for peer in ["one", "two"] { n.journal.offsets.insert(peer.clone(), 1) }
+        }
+        assert std.sys.Fs.exists(pinned_snapshot(c))?
+        assert recover(mut n)?.ok && !std.sys.Fs.exists(pinned_snapshot(c))?
+        assert n.raft.base.index == 3 * CHECKPOINT_INTERVAL
+        assert snapshot_chunk(n, "one")?.offset == 0
+    }
+}

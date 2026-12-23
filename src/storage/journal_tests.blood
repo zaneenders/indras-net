@@ -44,7 +44,7 @@ test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas
         assert b.raft.commit == 258
         let other = demo_config(tmp.path(), "target", config.peer)?
         let c = fixture_node(other)
-        let chunk = snapshot_chunk(b, replica_id(other))
+        let chunk = snapshot_chunk(b, replica_id(other))?
         let ack = receive_snapshot(mut c, chunk)?
         assert std.json.decode<SnapshotAck>(ack.body)?.installed
         assert c.raft.commit == 256 && c.state.leases == 1
@@ -84,9 +84,10 @@ test "a voter receiving a long snapshot confirms contact without acknowledging t
         a.raft.responsive = []
         // The other voter goes offline. Split the snapshot across a quorum timeout.
         for i in 0..10 {
-            let chunk = snapshot_chunk(a, replica_id(target))
+            let chunk = snapshot_chunk(a, replica_id(target))?
             assert chunk.offset == i
-            chunk.data = std.enc.base64_str(a.journal.snapshot[i..i + 1], .Standard)
+            let bytes = std.enc.base64_decode_vec(chunk.data, .Standard)?
+            chunk.data = std.enc.base64_str(bytes[0..1], .Standard)
             let reply = receive_snapshot(mut b, chunk)?
             let ack = std.json.decode<SnapshotAck>(reply.body)?
             assert !ack.installed
@@ -95,7 +96,7 @@ test "a voter receiving a long snapshot confirms contact without acknowledging t
             assert a.raft.leader == replica_id(source) && !a.raft.matched.contains(replica_id(target))
             assert a.raft.commit == CHECKPOINT_INTERVAL && b.raft.commit == 0
         }
-        let last = snapshot_chunk(a, replica_id(target))
+        let last = snapshot_chunk(a, replica_id(target))?
         let reply = receive_snapshot(mut b, last)?
         let ack = std.json.decode<SnapshotAck>(reply.body)?
         assert ack.installed
@@ -132,14 +133,14 @@ test "a transfer spanning two checkpoints installs only its own prefix before ca
             let _ = replay(mut a)?
             checkpoint(mut a)?
             assert a.raft.base.index == end
-            let chunk = snapshot_chunk(a, peer)
+            let chunk = snapshot_chunk(a, peer)?
             assert chunk.index == CHECKPOINT_INTERVAL && chunk.offset == generation - 1
+            assert std.sys.Fs.exists(pinned_snapshot(source))? == (generation > 1)
             let invalid = SnapshotAck { id: peer.clone(), term: a.raft.term, next: 1, installed: true }
             a.raft.responsive = []
             snapshot_reply(mut a, peer, chunk, invalid)
             assert !a.raft.matched.contains(peer) && !raft_responsive(a.raft, voters)
-            chunk.data = std.enc.base64_str(std.json.encode(b.state)[0..0], .Standard)
-            let bytes = std.enc.base64_decode_vec(snapshot_chunk(a, peer).data, .Standard)?
+            let bytes = std.enc.base64_decode_vec(chunk.data, .Standard)?
             chunk.data = std.enc.base64_str(bytes[0..1], .Standard)
             let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut b, chunk)?.body)?
             assert !ack.installed && ack.next == generation
@@ -147,17 +148,17 @@ test "a transfer spanning two checkpoints installs only its own prefix before ca
             // A delayed reset for the preceding offset cannot rewind progress.
             ack.next = 0
             snapshot_reply(mut a, peer, chunk, ack)
-            assert snapshot_chunk(a, peer).offset == generation
+            assert snapshot_chunk(a, peer)?.offset == generation
             assert !a.raft.matched.contains(peer) && b.raft.commit == 0
         }
-        let last = snapshot_chunk(a, peer)
+        let last = snapshot_chunk(a, peer)?
         let installed = std.json.decode<SnapshotAck>(receive_snapshot(mut b, last)?.body)?
         assert installed.installed
         snapshot_reply(mut a, peer, last, installed)
         assert a.raft.matched.get(peer)? == CHECKPOINT_INTERVAL && b.state.jobs.len() == 1
-        assert a.journal.outgoing.data.is_empty()
+        assert a.journal.outgoing.bytes == 0 && !std.sys.Fs.exists(pinned_snapshot(source))?
         assert recover(mut b)?.ok && b.raft.commit == CHECKPOINT_INTERVAL
-        let latest = snapshot_chunk(a, peer)
+        let latest = snapshot_chunk(a, peer)?
         assert latest.index == a.raft.base.index && latest.offset == 0
         a.raft.responsive = []
         snapshot_reply(mut a, peer, last, installed)
@@ -189,7 +190,7 @@ test "publishing a follower checkpoint preserves a newer incoming snapshot" {
         persist(mut n)?
         let _ = replay(mut n)?
         let .Some(local) = capture(n) else { assert false; return }
-        let prepared = prepare(c, local)?
+        let prepared = prepare(c, local.clone())?
         let newer = local.clone()
         newer.base.index = CHECKPOINT_INTERVAL + 1
         assert apply(mut newer.state, order_request("new", "books")).ok
@@ -205,7 +206,7 @@ test "publishing a follower checkpoint preserves a newer incoming snapshot" {
         chunk.offset = start.next
         chunk.data = std.enc.base64_str(data[1..data.len()], .Standard)
         let end = std.json.decode<SnapshotAck>(receive_snapshot(mut n, chunk)?.body)?
-        assert end.installed && n.journal.incoming.len() == 0
+        assert end.installed && n.journal.incoming.is_none() && !std.sys.Fs.exists(incoming_path(c))?
         assert recover(mut n)?.ok && n.raft.commit == newer.base.index && n.state.jobs.contains("new")
     }
 }
@@ -255,13 +256,14 @@ test "a stable snapshot cannot strand an unfinished membership request" {
         assert !std.sys.Fs.exists(segment_path(c, base.index, 0))?
         // Bypass the receiver to exercise recovery from a checksummed but
         // inconsistent local checkpoint.
-        install(mut n, base, data)?
+        durable(incoming_path(c), data)?
+        install(mut n, Prepared { source: .None, spills: [], base, bytes: data.len(), digest: file_digest(data) })?
         assert recover(mut n)?.body == "wrong checkpoint"
     }
 }
 
 test "missing replica head cannot bootstrap and an unpublished segment is ignored" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "replica", "")?
@@ -274,7 +276,7 @@ test "missing replica head cannot bootstrap and an unpublished segment is ignore
         assert recover(mut node)?.ok
         assert node.raft.commit == 1
         std.sys.Fs.remove(std.path.join(c.directory, "raft.json"))?
-        assert !serve(c, "missing")?.ok
+        assert !serve(c, "missing", "")?.ok
         assert !std.sys.Fs.exists(std.path.join(c.directory, "raft.json"))?
     }
 }
@@ -294,34 +296,46 @@ test "snapshot chunks survive duplicates, corruption and restart without publish
         for _ in 2..256 { let _ = raft_submit(mut a.raft, "") }
         let _ = replay(mut a)?
         checkpoint(mut a)?
-        let first = snapshot_chunk(a, replica_id(target))
+        let first = snapshot_chunk(a, replica_id(target))?
         let ack = receive_snapshot(mut b, first)?
         let progress = std.json.decode<SnapshotAck>(ack.body)?
         assert progress.next == FILE_CHUNK && !progress.installed
+        assert std.sys.Fs.stat(incoming_path(target))?.len == FILE_CHUNK
         assert receive_snapshot(mut b, first)?.body == ack.body
         assert b.raft.commit == 0 && b.raft.contact
         persist(mut b)?
         assert recover(mut b)?.ok && b.raft.commit == 0
+        assert !std.sys.Fs.exists(incoming_path(target))?
         a.journal.offsets.insert(replica_id(target), progress.next)
-        let last = snapshot_chunk(a, replica_id(target))
+        let last = snapshot_chunk(a, replica_id(target))?
         let reset = receive_snapshot(mut b, last)?
         assert std.json.decode<SnapshotAck>(reset.body)?.next == 0
+        assert !std.sys.Fs.exists(incoming_path(target))?
         let corrupt = first.clone()
         corrupt.data = std.enc.base64_str(std.text.repeat("x", FILE_CHUNK), .Standard)
         assert receive_snapshot(mut b, corrupt)?.ok
         let mismatch = receive_snapshot(mut b, last)?
         assert !std.json.decode<SnapshotAck>(mismatch.body)?.installed && b.raft.commit == 0
+        assert b.journal.incoming.is_none() && !std.sys.Fs.exists(incoming_path(target))?
         assert receive_snapshot(mut b, first)?.ok
+        let changed = last.clone()
+        changed.total += 1
+        assert std.json.decode<SnapshotAck>(receive_snapshot(mut b, changed)?.body)?.next == 0
+        changed.total = last.total
+        changed.index += 1
+        assert std.json.decode<SnapshotAck>(receive_snapshot(mut b, changed)?.body)?.next == 0
+        assert std.sys.Fs.stat(incoming_path(target))?.len == FILE_CHUNK
         let complete = receive_snapshot(mut b, last)?
         assert std.json.decode<SnapshotAck>(complete.body)?.installed
+        assert !std.sys.Fs.exists(incoming_path(target))?
         assert recover(mut b)?.ok && b.raft.commit == 256
-        assert apply(mut b.state, ["store", "get", "data"]).body == value
+        assert read_live(b, ["store", "get", "data"]).body == value
     }
 }
 
 fn checkpoint(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(snap) = capture(n) else { return }
-    let prepared = prepare(n.config, snap)?
+    let prepared = prepare(n.config, move snap)?
     publish(mut n, move prepared)?
 }
 
@@ -340,7 +354,7 @@ test "background checkpoint retains concurrent writes and membership entries acr
         let _ = raft_change(mut n.raft, [replica_id(c), "127.0.0.1:30001"], .None)
         persist(mut n)?
         let _ = replay(mut n)?
-        let prepared = prepare(c, snap)?
+        let prepared = prepare(c, move snap)?
         publish(mut n, move prepared)?
         assert n.raft.log.len() == 2 && n.raft.learners.len() == 1 && n.state.jobs.contains("late")
         assert recover(mut n)?.ok

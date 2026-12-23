@@ -1,0 +1,51 @@
+namespace workspace
+
+priv fn change_parent(client: indra.Client, editor: u64) -> str
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { indra.StateError } {
+    let edit = indra.StoreBatch.new()
+    edit.require("parent", .None)
+    edit.put("parent", indra.StoredValue.text("$editor"))
+    edit.put("child/$editor", indra.StoredValue.text("linked"))
+    client.commit(edit, .Id("edit-$editor"))?
+}
+
+priv fn competing_edits(client: indra.Client)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Check, indra.StateError } {
+    let outcomes = std.tasks.run_workers(2) { i => try change_parent(client, i) }
+    let expected = for i in 0..2 {
+        if outcomes[i].is_ok() && outcomes[1 - i] is .Err(.ConditionFailed) { break i }
+    } else { fail Check { reason: "expected one conditional commit" } }
+    let rows = client.values(["parent", "child/0", "child/1"])?
+    if rows.len() != 2 || rows.get_cloned("parent") != .Some(indra.StoredValue.text("$expected")) ||
+        !rows.contains("child/$expected") { fail Check { reason: "partial parent update" } }
+}
+
+priv fn media_cycle(client: indra.Client, lane: u64) -> bool
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { indra.StateError } {
+    for i in 1..=32 {
+        if lane == 0 {
+            let batch = indra.StoreBatch.new()
+            for key in ["media/metadata", "media/details"] {
+                if i % 3 == 0 { batch.delete(key) }
+                else { batch.put(key, indra.StoredValue.text("$i")) }
+            }
+            let _ = client.commit(batch, .Session { name: "media", sequence: i })?
+        } else {
+            let pair = client.values(["media/metadata", "media/details"])?
+            if pair.get_cloned("media/metadata") != pair.get_cloned("media/details") { return false }
+        }
+    }
+    true
+}
+
+priv fn check_consistency(client: indra.Client)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { Check, indra.StateError } {
+    competing_edits(client)?
+    check_timeline(client)?
+    let lanes = std.tasks.run_workers(2) { i => try media_cycle(client, i) }
+    for result in lanes {
+        if !(result is .Ok(true)) { fail Check { reason: "inconsistent media read" } }
+    }
+    let before = client.value("media/details")?
+    if before != .Some(indra.StoredValue.text("32")) { fail Check { reason: "media write missing" } }
+}

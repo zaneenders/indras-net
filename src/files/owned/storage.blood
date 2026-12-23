@@ -1,0 +1,112 @@
+namespace indra
+
+// The lifetime lock excludes a second recovering daemon from removing live transfers.
+priv linear enum OwnedStorage { Disabled, Open { lock: std.os.Fd } }
+
+@derive(std.Json)
+priv struct OwnedIdentity { scope: str, host: str, replica: str, storage_id: str }
+
+@derive(std.Json)
+priv struct OwnedMarker { identity: OwnedIdentity, checksum: str }
+
+priv fn owned_root(blob: str) -> str { std.path.join(blob, ".owned") }
+priv fn owned_work(root: str) -> str { std.path.join(root, "staging") }
+
+priv fn private_owned_path(path: str, kind: std.sys.FileKind) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if stat.kind != kind || stat.mode & 63 != 0 { fail std.sys.IoError { kind: .Denied, path: path.clone() } }
+}
+
+priv fn owned_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 448)? }
+    private_owned_path(path, .Dir)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
+}
+
+priv fn ensure_blob_root(blob: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(blob)? && std.sys.Fs.stat(blob)?.kind != .Dir {
+        fail std.sys.IoError { kind: .Denied, path: blob.clone() }
+    }
+    let pending: Vec<str> = []
+    let dir = std.sys.Fs.resolve(blob)?
+    while !std.sys.Fs.exists(dir)? {
+        pending.push(dir.clone())
+        let .Ok(parent) = try std.path.parent(dir) else { fail std.sys.IoError { kind: .Invalid, path: dir } }
+        if parent == dir { fail std.sys.IoError { kind: .Invalid, path: dir } }
+        dir = move parent
+    }
+    while !pending.is_empty() {
+        let .Ok(next) = try pending.pop() else { break }
+        owned_directory(next)?
+    }
+    let info = std.sys.Fs.stat(blob)?
+    if info.kind != .Dir || info.mode & 18 != 0 { fail std.sys.IoError { kind: .Denied, path: blob.clone() } }
+}
+
+priv fn owned_identity(root: str) -> OwnedIdentity needs { std.sys.Fs } fails { std.sys.IoError } {
+    private_owned_path(root, .Dir)?
+    let path = std.path.join(root, "identity")
+    private_owned_path(path, .File)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1024)?
+    let .Ok(marker) = try std.json.decode<OwnedMarker>(bytes.to_str() ?? "") else {
+        fail std.sys.IoError { kind: .Invalid, path }
+    }
+    if !file_id(marker.identity.storage_id) || file_digest(std.json.encode(marker.identity)) != marker.checksum {
+        fail std.sys.IoError { kind: .Invalid, path }
+    }
+    marker.identity
+}
+
+priv fn clear_owned_stages(work: str, key: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let changed = false
+    for entry in std.sys.Fs.list(work)? {
+        if entry.kind == .File && (entry.name.starts_with(".incoming-$key") || entry.name.starts_with(".sealed-$key")) {
+            std.sys.Fs.remove(std.path.join(work, entry.name))?
+            changed = true
+        }
+    }
+    if changed || !key.is_empty() { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(work))? }
+}
+
+priv fn open_owned_storage(c: Config) -> OwnedStorage
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    if c.blob.is_empty() { return .Disabled }
+    ensure_blob_root(c.blob)?
+    let root = owned_root(c.blob)
+    owned_directory(root)?
+    let lock_path = std.path.join(root, "lock")
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(lock_path), .ReadWriteCreateNoFollow, 384)?
+    errdefer std.sys.Fs.close_quiet(move lock)
+    private_owned_path(lock_path, .File)?
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let path = std.path.join(root, "identity")
+    if !std.sys.Fs.exists(path)? {
+        // Do not silently rebind existing data when its owner marker was lost.
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name == "staging" || entry.name.starts_with("data-") {
+                fail std.sys.IoError { kind: .Invalid, path }
+            }
+        }
+        let id = OwnedIdentity {
+            scope: binding(c), replica: c.replica.clone(), host: c.peer.clone(),
+            storage_id: file_digest(std.sys.Random.bytes(32)?),
+        }
+        let checksum = file_digest(std.json.encode(id))
+        durable(path, std.json.encode(OwnedMarker { identity: id, checksum }))?
+    }
+    let saved = owned_identity(root)?
+    if saved.scope != binding(c) || saved.replica != c.replica || saved.host != c.peer {
+        fail std.sys.IoError { kind: .Invalid, path }
+    }
+    let work = owned_work(root)
+    owned_directory(work)?
+    clear_owned_stages(work, "")?
+    .Open { lock: move lock }
+}
+
+priv fn close_owned_storage(move storage: OwnedStorage) needs { std.sys.Fs } {
+    match move storage {
+        .Disabled => (),
+        .Open { lock } => std.sys.Fs.close_quiet(move lock),
+    }
+}

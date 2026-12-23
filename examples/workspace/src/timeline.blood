@@ -1,0 +1,71 @@
+namespace workspace
+
+// Complement the UTF-8 bytes. A terminator above "f" reverses prefix order too.
+priv fn timeline_key(id: str) -> str {
+    let bytes = std.bytes.of_str(id)
+    for byte in mut bytes { byte = 255 - byte }
+    "timeline/${std.enc.hex_str(bytes)}g"
+}
+
+priv fn index_owner(name: str, expires: u64) -> indra.StoredValue {
+    let fields = Map.new<str, indra.Attribute>()
+    fields.insert("owner", .Text(name.clone()))
+    fields.insert("expires", .Unsigned(expires))
+    indra.StoredValue.fields(fields)
+}
+
+priv fn replace_owner(client: indra.Client, name: str, now: u64) -> indra.StoredValue
+    needs { indra.SocketDial, std.sys.Clock, std.sys.Net } fails { Check, indra.StateError } {
+    let previous = client.value("index/lease")?
+    if previous is .Some(lease) {
+        let fields = lease.as_fields()?
+        let .Some(.Unsigned(expires)) = fields.get_view("expires") else { fail Check { reason: "invalid lease" } }
+        if expires > now { fail Check { reason: "active lease" } }
+    }
+    let owner = index_owner(name, now + 30)
+    let claim = indra.StoreBatch.new()
+    claim.require("index/lease", previous)
+    claim.require("index/ready", .None)
+    claim.put("index/lease", owner.clone())
+    let _ = client.commit(claim, .Id("claim-$name"))?
+    owner
+}
+
+priv fn check_timeline(client: indra.Client)
+    needs { indra.SocketDial, std.sys.Clock, std.sys.Net } fails { Check, indra.StateError } {
+    let first = replace_owner(client, "early", 100)?
+    let blocked = try {
+        let _ = replace_owner(client, "premature", 120)?
+        false
+    } catch {
+        Check { reason } => reason == "active lease",
+        _ => ?,
+    }
+    if !blocked { fail Check { reason: "live lease replaced" } }
+    let stale = indra.StoreBatch.new()
+    stale.require("index/lease", .Some(first.clone()))
+    stale.delete(timeline_key("b"))
+    let owner = replace_owner(client, "later", 131)?
+    let ids: Vec<str> = ["b", "b/10", "b/1", "a", "é", "e\u{0301}", "😀", "", "b/~"]
+    let publish = indra.StoreBatch.new()
+    publish.require("index/lease", .Some(owner.clone()))
+    for id in ids { publish.put(timeline_key(id), indra.StoredValue.text(id)) }
+    publish.put("index/ready", owner.clone())
+    publish.delete("index/lease")
+    let _ = client.commit(publish, .Id("publish-index"))?
+    if !((try client.commit(stale, .Id("stale-cleanup"))) is .Err(.ConditionFailed)) {
+        fail Check { reason: "expired builder deleted published rows" }
+    }
+    ids.sort_by(|a: str, b: str| -> std.Ordering { std.text.cmp(b, a) })
+    let cursor: Option<indra.StateCursor> = .None
+    let seen: Vec<str> = []
+    loop {
+        let page = client.scan("timeline/", "timeline/~", cursor, 3)?
+        for row in page.entries { seen.push(row.value.body.clone()) }
+        if page.nextCursor.is_none() { break }
+        cursor = move page.nextCursor
+    }
+    if seen != ids || client.value("index/ready")? != .Some(owner) {
+        fail Check { reason: "incorrect timeline generation or row order" }
+    }
+}

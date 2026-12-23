@@ -1,0 +1,97 @@
+namespace indra
+
+@derive(std.Json, Eq)
+pub struct OwnedBlobRef {
+    pub host: str,
+    pub storage_id: str,
+    pub allocation: str,
+    pub sha256: str,
+    pub byte_count: u64,
+}
+
+priv const OWNED_INVALID: str = "invalid owned blob reference"
+priv const OWNED_STORAGE: str = "owned blob storage changed"
+priv const OWNED_RELEASED: str = "owned blob released"
+priv const OWNED_MISSING: str = "owned blob missing"
+priv const OWNED_CORRUPT: str = "owned blob integrity mismatch"
+
+priv fn valid_owned(r: OwnedBlobRef) -> bool {
+    valid_contact(r.host) && file_id(r.storage_id) && file_id(r.sha256) &&
+        r.byte_count <= FILE_LIMIT && !r.allocation.is_empty() && r.allocation.len() <= 128
+}
+
+// The allocation and content together identify the immutable reference. Hashing the
+// canonical fields keeps caller-provided allocation IDs out of filesystem paths.
+priv fn owned_key(r: OwnedBlobRef) -> str { file_digest(std.json.encode(r)) }
+
+priv fn serve_owned(blob: str, host: str, mut uploads: OwnedTransfers, a: Vec<str>) -> Reply
+    needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    if blob.is_empty() { return failure("file service disabled") }
+    let root = owned_root(blob)
+    let id = owned_identity(root)?
+    private_owned_path(owned_work(root), .Dir)?
+    if id.host != host { return failure(OWNED_STORAGE) }
+    let op = a[2]
+    if op == "identity" && a.len() == 3 { return success(id.storage_id) }
+    if a.len() < 4 || a[3].len() > 2048 { return failure(OWNED_INVALID) }
+    let .Ok(r) = try std.json.decode<OwnedBlobRef>(a[3]) else { return failure(OWNED_INVALID) }
+    if !valid_owned(r) || r.host != host { return failure(OWNED_INVALID) }
+    if r.storage_id != id.storage_id { return failure(OWNED_STORAGE) }
+    let key = owned_key(r)
+    let path = std.path.join(root, "data-$key")
+    let now = std.sys.Clock.now()
+
+    // Publish only by create-only link. Release atomically replaces that same name
+    // with a durable marker, so even a previously issued transfer cannot resurrect it.
+    let marker = if r.byte_count == 0 { "x" } else { "" }
+    if op == "release" && a.len() == 4 {
+        durable(path, marker)?
+        drop_owned(mut uploads, root, key)?
+        clear_owned_stages(owned_work(root), key)?
+        return success("released")
+    }
+    if op == "abort" && a.len() == 5 && file_id(a[4]) {
+        if uploads.active.get_view(a[4]) is .Some(slot) && slot.key == key {
+            discard_owned(mut uploads, root, a[4])?
+        }
+        return success("aborted")
+    }
+    if std.sys.Fs.exists(path)? {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind != .File || stat.mode & 63 != 0 { return failure(OWNED_CORRUPT) }
+        if stat.len == marker.len() { return failure(OWNED_RELEASED) }
+        if stat.len != r.byte_count { return failure(OWNED_CORRUPT) }
+        if op == "read" && a.len() == 5 {
+            return success(file_chunk(path, std.num.parse_u64(a[4])?)?)
+        }
+        if op == "verify" && a.len() == 5 && file_id(a[4]) {
+            let .Some(slot) = uploads.active.get_view(a[4]) else { return failure("unknown owned transfer") }
+            if !slot.published { return failure("owned blob already published") }
+            return check_owned(mut uploads, root, key, a[4], r, now)?
+        }
+        if ((op == "begin" || op == "info") && a.len() == 4) ||
+            (op == "commit" && a.len() == 5 && file_id(a[4])) {
+            if op == "commit" && uploads.active.get_view(a[4]) is .Some(slot) && slot.key == key {
+                discard_owned(mut uploads, root, a[4])?
+            }
+            let started = begin_owned(mut uploads, root, key, true, now)?
+            if !started.ok { return started }
+            return check_owned(mut uploads, root, key, started.body, r, now)?
+        }
+        return failure("owned blob already published")
+    }
+    if op == "info" || op == "read" { return failure(OWNED_MISSING) }
+    if op == "begin" && a.len() == 4 { return begin_owned(mut uploads, root, key, false, now)? }
+    if a.len() < 5 || !file_id(a[4]) { return failure("invalid owned transfer ID") }
+    if op == "write" && a.len() == 7 {
+        return write_owned(mut uploads, root, key, a[4], std.num.parse_u64(a[5])?, r.byte_count, a[6], now)?
+    }
+    if (op == "commit" || op == "verify") && a.len() == 5 {
+        if op == "verify" {
+            let .Some(slot) = uploads.active.get_view(a[4]) else { return failure("unknown owned transfer") }
+            if slot.checked == 0 { return failure("verification not started") }
+        }
+        return check_owned(mut uploads, root, key, a[4], r, now)?
+    }
+    failure("invalid owned blob operation")
+}

@@ -1,0 +1,89 @@
+namespace indra
+
+// Tag scalars to keep unsigned numbers, byte strings and floating-point bits
+// distinct through JSON and document comparisons.
+@derive(std.Json)
+pub enum Attribute {
+    Null,
+    Text { value: str },
+    Bool { value: bool },
+    Signed { value: i64 },
+    Unsigned { value: u64 },
+    Float32 { bits: u32 },
+    Float64 { bits: u64 },
+    Bytes { encoded: str },
+    List { values: Vec<Attribute> },
+    Map { fields: Map<str, Attribute> },
+}
+
+pub fn Attribute.bytes(data: [u8]) -> Attribute {
+    .Bytes(std.enc.base64_str(data, .Standard))
+}
+
+pub fn Attribute.as_bytes(value: Attribute) -> Vec<u8> fails { StateError } {
+    let .Bytes(encoded) = value else { fail .InvalidResponse }
+    let .Ok(data) = try std.enc.base64_decode_vec(encoded, .Standard) else { fail .InvalidResponse }
+    data
+}
+
+pub fn StoredValue.text(value: str) -> StoredValue {
+    StoredValue { body: value.clone(), document: false }
+}
+
+// Receipts identify a command by its bytes. Rebuilding the same document
+// from a different map iteration order must produce the same retry.
+priv fn sorted_attribute(value: Attribute) -> Attribute {
+    match value {
+        .Map(fields) => .Map(sorted_fields(fields)),
+        .List(items) => .List([sorted_attribute(item) for item in items]),
+        _ => value.clone(),
+    }
+}
+
+priv fn sorted_fields(fields: Map<str, Attribute>) -> Map<str, Attribute> {
+    let keys = fields.keys()
+    keys.sort()
+    let sorted = Map.new<str, Attribute>()
+    for key in move keys {
+        let .Some(item) = fields.get_view(key) else { continue }
+        sorted.insert(move key, sorted_attribute(item))
+    }
+    sorted
+}
+
+pub fn StoredValue.fields(fields: Map<str, Attribute>) -> StoredValue {
+    StoredValue { body: std.json.encode(sorted_fields(fields)), document: true }
+}
+
+pub fn StoredValue.as_fields(value: StoredValue) -> Map<str, Attribute> fails { StateError } {
+    if !value.document { fail .InvalidResponse }
+    let .Ok(fields) = try std.json.decode<Map<str, Attribute>>(value.body) else { fail .InvalidResponse }
+    fields
+}
+
+pub fn StoreBatch.new() -> StoreBatch {
+    StoreBatch { conditions: [], writes: [], jobs: [] }
+}
+
+priv fn row(key: str, value: Option<StoredValue>) -> StoreRow {
+    if value is .Some(v) {
+        return StoreRow { key: key.clone(), value: .Some(v.body.clone()), document: v.document }
+    }
+    StoreRow { key: key.clone(), value: .None, document: false }
+}
+
+pub fn StoreBatch.require(mut batch: StoreBatch, key: str, value: Option<StoredValue>) {
+    batch.conditions.push(row(key, value))
+}
+
+pub fn StoreBatch.put(mut batch: StoreBatch, key: str, move value: StoredValue) {
+    batch.writes.push(StoreRow { key: key.clone(), value: .Some(move value.body), document: value.document })
+}
+
+pub fn StoreBatch.delete(mut batch: StoreBatch, key: str) {
+    batch.writes.push(row(key, .None))
+}
+
+pub fn StoreBatch.enqueue(mut batch: StoreBatch, move job: Submission) {
+    batch.jobs.push(move job)
+}

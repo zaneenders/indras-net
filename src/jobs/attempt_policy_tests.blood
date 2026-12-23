@@ -1,0 +1,101 @@
+namespace indra
+
+test "attempt policy: validate sorted unique stage IDs and positive millisecond windows before writes" {
+    let valid = JobStageTimeout { stage: 1, milliseconds: 300_000 }
+    let invalid: Vec<JobAttemptPolicy> = [
+        .FixedTimeout(0), .FixedTimeout(std.u64.MAX),
+        .WhileProgressing { startWithin: 0, stallAfter: [valid] },
+        .WhileProgressing { startWithin: 1, stallAfter: [] },
+        .WhileProgressing { startWithin: 1, stallAfter: [JobStageTimeout { stage: 0, milliseconds: 0 }] },
+        .WhileProgressing { startWithin: 1, stallAfter: [valid, valid] },
+        .WhileProgressing { startWithin: 1, stallAfter: [valid, JobStageTimeout { stage: 0, milliseconds: 1 }] },
+    ]
+    let s = new_state()
+    for policy in move invalid {
+        let job = std.json.decode<Submission>(sample_job())?
+        job.attemptPolicy = move policy
+        let batch = StoreBatch.new()
+        batch.put("item", StoredValue.text("value"))
+        batch.enqueue(move job)
+        let reply = apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "policy-${s.revision}"])
+        assert !reply.ok && reply.body == "Invalid job options"
+        assert s.data.read("item").is_none() && !s.jobs.contains("j") && s.queue_depths.is_empty()
+    }
+    assert (try std.json.decode<JobStageTimeout>(r#"{"stage":256,"milliseconds":1}"#)).is_err()
+    let stages: Vec<JobStageTimeout> = []
+    for i in 0..256 { stages.push(JobStageTimeout { stage: i.to_u8(), milliseconds: 300_000 }) }
+    let full = JobAttemptPolicy.WhileProgressing { startWithin: 300_000, stallAfter: move stages }
+    assert full.valid() && full.stall_ms(255) == .Some(300_000)
+    assert std.json.decode<JobAttemptPolicy>(std.json.encode(full))? == full
+}
+
+test "attempt policy: fixed deadlines accept heartbeats without accepting progress or extending the attempt" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.attemptPolicy = .FixedTimeout(20_000)
+    assert enqueue(mut s, [move job]).ok
+    assert write_job(mut s, ["jobs", "claim", "j", "0", "0", "worker"]).ok
+    assert !write_job(mut s, ["jobs", "renew", "j", "1", "5000", "1", "1", "0"]).ok
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "5000", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "19999", "2"]).ok
+    let recovered = std.json.decode<State>(std.json.encode(s))?
+    let active = recovered.jobs.records.get("j")?
+    assert active.expiresAt == 20_000 && active.deadline == 20_000 && active.revision == 2
+    assert active.lastAdvancedAt.is_none()
+    assert !write_job(mut recovered, ["jobs", "finish", "j", "1", "20000", "succeeded", "late"]).ok
+    assert write_job(mut recovered, ["jobs", "expire", "j", "1", "20000", "2"]).ok
+    let expired = recovered.jobs.records.get("j")?
+    expired.history[0].finishedAt = .Some(19_999)
+    recovered.jobs.records.insert("j", move expired)
+    assert (try std.json.decode<State>(std.json.encode(recovered))).is_err()
+    active.deadline += 1
+    s.jobs.records.insert("j", move active)
+    assert (try std.json.decode<State>(std.json.encode(s))).is_err()
+}
+
+test "attempt policy: stage zero starts progress and each stage resets both deadline and lease cap" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.attemptPolicy = .WhileProgressing {
+        startWithin: 300_000, stallAfter: [
+            JobStageTimeout { stage: 0, milliseconds: 3000 },
+            JobStageTimeout { stage: 1, milliseconds: 300_000 },
+            JobStageTimeout { stage: 7, milliseconds: 500 },
+        ],
+    }
+    assert enqueue(mut s, [move job]).ok
+    assert write_job(mut s, ["jobs", "claim", "j", "0", "0", "worker"]).ok
+    let initial = s.jobs.records.get("j")?
+    assert initial.deadline == 300_000 && initial.expiresAt == 15_000
+    for stage in ["2", "256", "bad"] {
+        assert !write_job(mut s, ["jobs", "renew", "j", "1", "100", "1", "0", stage.clone()]).ok
+    }
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "100", "1", "0", "0"]).ok
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "500", "2", "0", "0"]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    let first = s.jobs.records.get("j")?
+    assert first.lastAdvancedAt == .Some(100) && first.revision == 2
+    assert first.expiresAt == 3100 && first.deadline == 3100
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "600", "2", "1", "0"]).ok
+    assert s.jobs.records.get("j")?.deadline == 3600
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "700", "3", "0", "1"]).ok
+    let long = s.jobs.records.get("j")?
+    assert long.deadline == 300_700 && long.expiresAt == 15_700 && long.revision == 4
+    assert write_job(mut s, ["jobs", "renew", "j", "1", "800", "4", "0", "7"]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    let short = s.jobs.records.get("j")?
+    assert short.deadline == 1300 && short.expiresAt == 1300 && short.revision == 5
+    assert !write_job(mut s, ["jobs", "expire", "j", "1", "1300", "4"]).ok
+    assert !write_job(mut s, ["jobs", "renew", "j", "1", "1300", "5", "1", "7"]).ok
+    assert write_job(mut s, ["jobs", "expire", "j", "1", "1300", "5"]).ok
+    assert write_job(mut s, ["jobs", "claim", "j", "1", "1400", "worker"]).ok
+    let retry = s.jobs.records.get("j")?
+    assert retry.deadline == 301_400 && retry.lastAdvancedAt.is_none() && retry.revision == 1
+    short.stage = 2
+    s.jobs.records.insert("j", short.clone())
+    assert (try std.json.decode<State>(std.json.encode(s))).is_err()
+    short.stage = 7
+    short.deadline += 1
+    s.jobs.records.insert("j", move short)
+    assert (try std.json.decode<State>(std.json.encode(s))).is_err()
+}

@@ -1,0 +1,69 @@
+namespace indra
+
+@derive(std.Show)
+pub enum JobError {
+    InvalidWorker, InvalidLimit, InvalidResponse, WrongDefinition, Contended, LeaseLost, Cancelled,
+    Unavailable, Rejected { reason: str },
+}
+
+priv fn job_error(reason: str) -> JobError {
+    if transient_response(reason) { return .Unavailable }
+    .Rejected(reason.clone())
+}
+
+pub fn Client.jobs_page(client: Client, queue: str, after: str, limit: u64) -> JobPage
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    if limit == 0 || limit > JOB_PAGE_LIMIT { fail .InvalidLimit }
+    let reply = client.request(["jobs", "page", queue.clone(), after.clone(), "$limit"])
+    if !reply.ok { fail job_error(reply.body) }
+    let .Ok(page) = try std.json.decode<JobPage>(reply.body) else { fail .InvalidResponse }
+    if page.entries.len() > limit { fail .InvalidResponse }
+    let previous = after.clone()
+    for entry in page.entries {
+        if entry.id <= previous { fail .InvalidResponse }
+        previous = entry.id.clone()
+    }
+    if page.next is .Some(cursor) && (page.entries.is_empty() || cursor != previous) { fail .InvalidResponse }
+    page
+}
+
+pub fn Client.job_status(client: Client, definition: JobDefinition, id: str) -> Option<Job>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    let reply = client.request(["jobs", "show", id.clone()])
+    if !reply.ok && reply.body == "Job not found" { return .None }
+    let job = decode_job(reply)?
+    if job.submission.id != id { fail .InvalidResponse }
+    if job_definition(job) != definition { fail .WrongDefinition }
+    .Some(move job)
+}
+
+priv fn decode_job(reply: Reply) -> Job fails { JobError } {
+    if !reply.ok { fail job_error(reply.body) }
+    let .Ok(job) = try std.json.decode<Job>(reply.body) else { fail .InvalidResponse }
+    if !valid_job_record(job) { fail .InvalidResponse }
+    job
+}
+
+pub fn Client.enqueue_job(client: Client, job: Submission, request_id: RequestID)
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    let args: Vec<str> = ["jobs", "enqueue", std.json.encode(job)]
+    append_request_id(request_id, mut args)
+    let result = client.request(args)
+    if !result.ok { fail job_error(result.body) }
+}
+
+pub fn Client.job_time(client: Client) -> u64 needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    let reply = client.request(["jobs", "time"])
+    if !reply.ok { fail job_error(reply.body) }
+    let .Some(value) = job_number(reply.body) else { fail .InvalidResponse }
+    value
+}
+
+// Use the same leader timestamp and request ID for a cancellation retry.
+pub fn Client.cancel_job(client: Client, id: str, observed_at: u64, request_id: RequestID)
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    let args: Vec<str> = ["jobs", "cancel", id.clone(), "$observed_at"]
+    append_request_id(request_id, mut args)
+    let result = client.request(args)
+    if !result.ok { fail job_error(result.body) }
+}

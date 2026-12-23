@@ -5,25 +5,26 @@ test "Setu validates names, rejects out of order chunks, and publishes a verifie
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
+        let uploads = new_owned_transfers()
         for bad in ["", "../outside", ".hidden", "/tmp/foo", "foo\\bar", "a\nb"] {
-            assert !file_server("", root, [], ["files", "setu", "begin", bad.clone()]).ok
+            assert !file_server("", root, "", mut uploads, ["files", "setu", "begin", bad.clone()]).ok
         }
-        let started = file_server("", root, [], ["files", "setu", "begin", "résumé"])
+        let started = file_server("", root, "", mut uploads, ["files", "setu", "begin", "résumé"])
         assert started.ok
         let id = started.body.clone()
-        assert !file_server("", root, [], ["files", "setu", "write", id.clone(), "2", "YQ=="]).ok
-        assert file_server("", root, [], ["files", "setu", "write", id.clone(), "0", "YQ=="]).ok
-        assert file_server("", root, [], ["files", "setu", "write", id.clone(), "1", "YmM="]).ok
+        assert !file_server("", root, "", mut uploads, ["files", "setu", "write", id.clone(), "2", "YQ=="]).ok
+        assert file_server("", root, "", mut uploads, ["files", "setu", "write", id.clone(), "0", "YQ=="]).ok
+        assert file_server("", root, "", mut uploads, ["files", "setu", "write", id.clone(), "1", "YmM="]).ok
         assert !std.sys.Fs.exists(tmp.join("résumé"))?
         let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        let done = file_server("", root, [], ["files", "setu", "commit", "résumé", id.clone(), sha, "3"])
+        let done = file_server("", root, "", mut uploads, ["files", "setu", "commit", "résumé", id.clone(), sha, "3"])
         assert done.ok
         assert std.sys.Fs.read_text(tmp.join("résumé"))? == "abc"
-        assert file_server("", root, [], ["files", "setu", "receipt", id.clone()]).body == done.body
-        assert !file_server("", root, [], ["files", "setu", "begin", "résumé"]).ok
-        let listing = file_server("", root, [], ["files", "setu", "list", "", "10"])
+        assert file_server("", root, "", mut uploads, ["files", "setu", "receipt", id.clone()]).body == done.body
+        assert !file_server("", root, "", mut uploads, ["files", "setu", "begin", "résumé"]).ok
+        let listing = file_server("", root, "", mut uploads, ["files", "setu", "list", "", "10"])
         assert std.json.decode<Vec<SharedEntry>>(listing.body)?.len() == 1
-        assert file_server("", root, [], ["files", "setu", "read", "résumé", "1"]).body == "YmM="
+        assert file_server("", root, "", mut uploads, ["files", "setu", "read", "résumé", "1"]).body == "YmM="
     }
 }
 
@@ -32,22 +33,23 @@ test "blob commits reject mismatched data, detect damaged replicas, and repair a
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
+        let uploads = new_owned_transfers()
         let sha = file_digest("abc")
-        assert !file_server("", "", [], ["files", "blob", "begin", sha.clone()]).ok
-        assert !file_server(root, "", [], ["files", "blob", "begin", "../secret"]).ok
-        let started = file_server(root, "", [], ["files", "blob", "begin", sha.clone()])
+        assert !file_server("", "", "", mut uploads, ["files", "blob", "begin", sha.clone()]).ok
+        assert !file_server(root, "", "", mut uploads, ["files", "blob", "begin", "../secret"]).ok
+        let started = file_server(root, "", "", mut uploads, ["files", "blob", "begin", sha.clone()])
         assert started.ok
         let id = started.body.clone()
-        assert file_server(root, "", [], ["files", "blob", "write", id.clone(), "0", "YWJk"]).ok
-        assert !file_server(root, "", [], ["files", "blob", "commit", sha.clone(), id, sha.clone(), "3"]).ok
+        assert file_server(root, "", "", mut uploads, ["files", "blob", "write", id.clone(), "0", "YWJk"]).ok
+        assert !file_server(root, "", "", mut uploads, ["files", "blob", "commit", sha.clone(), id, sha.clone(), "3"]).ok
         assert !std.sys.Fs.exists(tmp.join(sha))?
         std.sys.write_text(tmp.join(sha), "wrong")?
-        assert !file_server(root, "", [], ["files", "blob", "info", sha.clone()]).ok
-        let next = file_server(root, "", [], ["files", "blob", "begin", sha.clone()])
+        assert !file_server(root, "", "", mut uploads, ["files", "blob", "info", sha.clone()]).ok
+        let next = file_server(root, "", "", mut uploads, ["files", "blob", "begin", sha.clone()])
         assert next.ok
-        assert file_server(root, "", [], ["files", "blob", "write", next.body.clone(), "0", "YWJj"]).ok
-        assert file_server(root, "", [], ["files", "blob", "commit", sha.clone(), next.body.clone(), sha.clone(), "3"]).ok
-        assert file_server(root, "", [], ["files", "blob", "info", sha.clone()]).ok
+        assert file_server(root, "", "", mut uploads, ["files", "blob", "write", next.body.clone(), "0", "YWJj"]).ok
+        assert file_server(root, "", "", mut uploads, ["files", "blob", "commit", sha.clone(), next.body.clone(), sha.clone(), "3"]).ok
+        assert file_server(root, "", "", mut uploads, ["files", "blob", "info", sha.clone()]).ok
         assert std.sys.Fs.read_text(tmp.join(sha))? == "abc"
     }
 }
@@ -78,11 +80,12 @@ test "Setu refuses symlinks and hides them from listings" {
         let tmp = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move tmp)?
         let root = tmp.path()
+        let uploads = new_owned_transfers()
         std.sys.write_text(tmp.join(".private"), "hidden")?
         std.sys.Fs.symlink(tmp.join(".private"), tmp.join("link"))?
-        assert !file_server("", root, [], ["files", "setu", "info", "link"]).ok
-        assert !file_server("", root, [], ["files", "setu", "read", "link", "0"]).ok
-        assert file_server("", root, [], ["files", "setu", "list", "", "10"]).body == "[]"
+        assert !file_server("", root, "", mut uploads, ["files", "setu", "info", "link"]).ok
+        assert !file_server("", root, "", mut uploads, ["files", "setu", "read", "link", "0"]).ok
+        assert file_server("", root, "", mut uploads, ["files", "setu", "list", "", "10"]).body == "[]"
     }
 }
 

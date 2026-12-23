@@ -1,0 +1,74 @@
+namespace indra
+
+@derive(std.Json)
+priv struct ApplicationRequest { scope_id: str, host: str, args: Vec<str> }
+
+@derive(std.Json)
+priv struct ApplicationIdentity { scope_id: str, peer: str, store: str }
+
+// Setting nonblocking after connect leaves a full Unix backlog outside the RPC deadline.
+pub shareable service SocketDial {
+    fn open(path: str) -> std.os.Fd from {} fails { std.sys.IoError }
+}
+
+pub layer LocalSockets = { std.os.Libc, NonblockingDial }
+
+priv layer NonblockingDial: SocketDial needs { std.os.Libc } {
+    fn open(path: str) -> std.os.Fd fails { std.sys.IoError } {
+        try { std.os.unix_connect_nonblocking(path)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, path),
+        }
+    }
+}
+
+priv fn application_call(path: str, message: ApplicationRequest) -> Reply
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let presence = (message.args.get(0) ?? "") == "worker-presence"
+    let deadline = std.sys.Clock.now().saturating_add(if presence { PRESENCE_TIMEOUT } else { 15_000_000_000 })
+    let fd = SocketDial.open(path)?
+    defer std.sys.Net.close_quiet(move fd)
+    send_frame(fd, std.json.encode(message), deadline)?
+    std.json.decode<Reply>(read_frame(fd, deadline)?)?
+}
+
+priv fn application_rpc(path: str, scope_id: str, host: str, args: Vec<str>) -> Reply
+    needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    let request = ApplicationRequest { scope_id: scope_id.clone(), host: host.clone(), args: args.clone() }
+    application_call(path, request) ?? failure("RPC failed for application socket")
+}
+
+priv fn accepts_application(args: Vec<str>) -> bool {
+    if args == ["status"] || args == ["peers"] || args == ["discovery"] { return true }
+    if (args.get(0) ?? "") == "worker-presence" { return true }
+    if args.len() < 2 { return false }
+    let op = args[1]
+    if args[0] == "files" { return op == "owned" }
+    if args[0] == "store" {
+        return op == "get" || op == "values" || op == "scan" || op == "batch" || op == "put" || op == "delete"
+    }
+    args[0] == "jobs" && (op == "time" || op == "page" || op == "show" || op == "next" || op == "enqueue" ||
+        op == "claim" || op == "renew" || op == "finish" || op == "expire" || op == "cancel")
+}
+
+priv fn application_dispatch(id: ApplicationIdentity, message: ApplicationRequest) -> Reply
+    needs { std.sys.Net, std.sys.Clock } {
+    if message.args == ["identity"] { return success(std.json.encode(id)) }
+    if message.scope_id != id.scope_id { return failure("wrong cluster") }
+    if !accepts_application(message.args) { return failure("application operation denied") }
+    if message.args[0] == "worker-presence" {
+        return exchange(id.scope_id, id.peer, message.args, PRESENCE_TIMEOUT) ?? failure("worker observation unavailable")
+    }
+    if message.args[0] != "files" && message.args[0] != "status" && message.args[0] != "discovery" &&
+        message.args[0] != "peers" {
+        return routed(id.scope_id, id.peer, message.args)
+    }
+    // Targeted calls may only contact members known to the local daemon.
+    if message.host != id.peer {
+        let roster = rpc(id.scope_id, id.peer, ["peers"])
+        if !roster.ok { return roster }
+        let .Ok(peers) = try std.json.decode<Vec<str>>(roster.body) else { return failure("invalid roster") }
+        if !peers.contains(message.host) { return failure("unknown cluster member") }
+    }
+    if message.args == ["status"] { return status_rpc(id.scope_id, message.host) }
+    rpc(id.scope_id, message.host, message.args)
+}

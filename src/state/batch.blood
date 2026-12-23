@@ -1,10 +1,10 @@
 namespace indra
 
 @derive(std.Json)
-struct StoreRow { key: str, value: Option<str>, document: bool }
+pub struct StoreRow { pub key: str, pub value: Option<str>, pub document: bool }
 
 @derive(std.Json)
-struct StoreBatch { conditions: Vec<StoreRow>, writes: Vec<StoreRow>, jobs: Vec<Submission> }
+pub struct StoreBatch { pub conditions: Vec<StoreRow>, pub writes: Vec<StoreRow>, pub jobs: Vec<Submission> }
 
 // Sort indices stably so reordering fields preserves every value, including
 // the relative order of repeated occurrences of the same key.
@@ -46,14 +46,15 @@ priv fn same_value(left: std.json.Value, right: std.json.Value) -> bool {
     }
 }
 
-fn write_batch(mut s: State, raw: str, receipt: str) -> Reply {
+priv fn write_batch(mut s: State, raw: str, receipt: str, image: [u8]) -> Reply fails { ValueUnavailable } {
     let .Ok(batch) = try std.json.decode<StoreBatch>(raw) else {
         return failure("Invalid batch")
     }
     for condition in batch.conditions {
         let actual = s.data.read(condition.key)
         if condition.value is .Some(expected) {
-            let .Some(v) = actual else { return failure("Condition failed") }
+            let .Some(cell) = actual else { return failure("Condition failed") }
+            let v = cell.resolve(image)?
             if condition.document != v.document { return failure("Condition failed") }
             if v.body == expected { continue }
             if !condition.document { return failure("Condition failed") }
@@ -86,5 +87,6 @@ fn write_batch(mut s: State, raw: str, receipt: str) -> Reply {
         }
         i = i + 1
     }
+    if !batch.writes.is_empty() { s.data_generation = s.revision }
     success(receipt)
 }

@@ -1,0 +1,180 @@
+namespace indra
+
+@derive(Eq, Hash, std.Json)
+pub struct JobDefinition { pub queue: str, pub name: str, pub version: u64 }
+
+@derive(Eq)
+struct JobCandidate { id: str, due: u64 }
+
+impl std.Ord for JobCandidate {
+    fn cmp(a: Self, b: Self) -> std.Ordering {
+        if a.due != b.due { return std.Ord.cmp(a.due, b.due) }
+        std.Ord.cmp(a.id, b.id)
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+struct JobIndex {
+    queued: Map<JobDefinition, std.BTreeSet<JobCandidate>>,
+    by_queue: Map<str, std.BTreeSet<str>>,
+    running: Set<str>,
+}
+
+struct JobStore { records: Map<str, Job>, index: JobIndex }
+
+fn JobStore.new() -> JobStore {
+    JobStore { records: Map.new(), index: JobIndex { queued: Map.new(), by_queue: Map.new(), running: Set.new() } }
+}
+
+fn JobStore.contains(store: JobStore, id: str) -> bool { store.records.contains(id) }
+fn JobStore.get_view(store: JobStore, id: str) -> Option<view Job> { store.records.get_view(id) }
+fn JobStore.get_cloned(store: JobStore, id: str) -> Option<Job> { store.records.get_cloned(id) }
+
+fn JobIndex.next_queued(index: JobIndex, key: JobDefinition) -> Option<JobCandidate> {
+    let .Some(queue) = index.queued.get_view(key) else { return .None }
+    queue.first_cloned()
+}
+
+// Submissions are immutable. Retain queue membership across terminal transitions.
+priv fn JobIndex.register(mut index: JobIndex, sub: Submission) {
+    let i = index.by_queue.ensure(sub.queue.clone(), std.BTreeSet.new<str>())
+    index.by_queue.with_value_mut(i) { mut ids => let _ = ids.insert(sub.id.clone()) }
+}
+
+fn job_definition(job: Job) -> JobDefinition {
+    let sub = job.submission
+    JobDefinition { queue: sub.queue.clone(), name: sub.name.clone(), version: sub.version }
+}
+
+fn JobIndex.add(mut index: JobIndex, job: Job) {
+    if job.state == "running" {
+        let _ = index.running.insert(job.submission.id.clone())
+    } else if job.state == "queued" {
+        let i = index.queued.ensure(job_definition(job), std.BTreeSet.new<JobCandidate>())
+        index.queued.with_value_mut(i) { mut entries =>
+            let _ = entries.insert(JobCandidate { id: job.submission.id.clone(), due: job.eligibleAt })
+        }
+    }
+}
+
+fn JobIndex.remove(mut index: JobIndex, job: Job) {
+    if job.state == "running" {
+        let _ = index.running.remove(job.submission.id)
+    } else if job.state == "queued" {
+        let key = job_definition(job)
+        let empty = false
+        let _ = index.queued.modify(key) { mut entries =>
+            let _ = entries.remove(JobCandidate { id: job.submission.id.clone(), due: job.eligibleAt })
+            empty = entries.is_empty()
+        }
+        if empty { let _ = index.queued.remove(key) }
+    }
+}
+
+fn JobStore.save(mut store: JobStore, move job: Job) {
+    if store.records.get_view(job.submission.id) is .Some(old) { store.index.remove(old) }
+    else { store.index.register(job.submission) }
+    store.index.add(job)
+    store.records.insert(job.submission.id.clone(), move job)
+}
+
+// Verify persisted counters against the schedule rebuilt from the job rows.
+// A newly reduced queue limit can legitimately be below its current leases.
+fn valid_job_counts(s: State) -> bool {
+    let index = s.jobs.index
+    if s.leases > LEASE_LIMIT || s.leases != index.running.len() { return false }
+    let leases = Map.new<str, u64>()
+    for id in index.running.items_view() {
+        let .Some(job) = s.jobs.get_view(id) else { return false }
+        let queue = job.submission.queue
+        let count = leases.lookup(queue) ?? 0
+        leases.insert(queue.clone(), count + 1)
+    }
+    if leases != s.queue_leases { return false }
+    let depths = move leases
+    let keys = index.queued.keys_view()
+    let rows = index.queued.values_view()
+    for i in 0..keys.len {
+        let queue = keys[i].queue
+        let count = (depths.lookup(queue) ?? 0) + rows[i].len()
+        if count > JOB_QUEUE_DEPTH { return false }
+        depths.insert(queue.clone(), count)
+    }
+    if depths != s.queue_depths { return false }
+    for queue in s.queue_limits.keys_view() {
+        let limit = s.queue_limits.lookup(queue) ?? 0
+        if queue.is_empty() || queue.len() > 128 || limit == 0 || limit > LEASE_LIMIT { return false }
+    }
+    true
+}
+
+priv fn valid_job_record(job: Job) -> bool {
+    if !valid_submission(job.submission) || job.attempts > job.submission.maximumAttempts ||
+        job.history.len() != std.num.min(job.attempts, RETAINED_ATTEMPTS) { return false }
+    if job.attempts == 0 {
+        return (job.state == "queued" || job.state == "cancelled") && job.revision == 0 &&
+            job.eligibleAt == job.submission.notBefore && job.expiresAt == 0 && job.deadline == 0 &&
+            job.stage == 0 && job.progress == 0 && job.lastAdvancedAt.is_none()
+    }
+    let last = job.history.len() - 1
+    for i in 0..job.history.len() {
+        let attempt = job.history[i]
+        if attempt.number != job.attempts - (last - i) || attempt.worker.is_empty() ||
+            attempt.worker.len() > 128 || attempt.result.len() > JOB_RESULT_BYTES { return false }
+        if attempt.finishedAt is .Some(end) {
+            if end < attempt.startedAt || attempt.outcome == "running" { return false }
+        } else if i != last || attempt.outcome != "running" { return false }
+        if i < last && attempt.outcome != "leaseExpired" && attempt.outcome != "retryable" { return false }
+    }
+    let current = job.history[last]
+    if job.revision == 0 || current.startedAt >= job.expiresAt || job.expiresAt > job.deadline { return false }
+    let policy = job.submission.attemptPolicy
+    if job.lastAdvancedAt is .Some(at) {
+        let .Some(window) = policy.stall_ms(job.stage) else { return false }
+        if job.revision < 2 || at < current.startedAt || at >= job.expiresAt ||
+            at > (current.finishedAt ?? at) || job.deadline != job_deadline(at, window) { return false }
+    } else if job.stage != 0 || job.progress != 0 || job.deadline != job_deadline(current.startedAt, policy.initial_ms()) {
+        return false
+    }
+    if job.revision == 1 && job.expiresAt != std.num.min(job.deadline, job_deadline(current.startedAt, LEASE_MS)) {
+        return false
+    }
+    if current.finishedAt is .Some(end) && current.outcome != "cancelled" {
+        if (current.outcome == "leaseExpired") != (end >= job.expiresAt) { return false }
+    }
+    let retry = current.outcome == "retryable" || current.outcome == "leaseExpired"
+    if job.state == "running" { return current.outcome == "running" }
+    if job.state == "succeeded" { return current.outcome == "succeeded" }
+    if job.state == "failed" {
+        return current.outcome == "permanent" || (retry && job.attempts == job.submission.maximumAttempts)
+    }
+    if job.state == "cancelled" && current.outcome == "cancelled" { return true }
+    (job.state == "queued" || job.state == "cancelled") && retry && job.attempts < job.submission.maximumAttempts
+}
+
+// A snapshot has one source of truth. Rebuild the transient schedule on decode.
+impl std.Json for JobStore {
+    fn to_json(store: Self, mut out: [u8], mut at: u64) {
+        std.Json.to_json(store.records, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<JobStore>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let store = JobStore.new()
+        store.records = std.Json.from_json_at<Map<str, Job>>(bytes, mut at, depth)?
+        let ids = store.records.keys_view()
+        let jobs = store.records.values_view()
+        for i in 0..ids.len {
+            if jobs[i].submission.id != ids[i] || !valid_job_record(jobs[i]) {
+                fail std.json.Bad { at, field: .None, expected: "valid job record", found: .Other }
+            }
+            store.index.register(jobs[i].submission)
+            store.index.add(jobs[i])
+        }
+        store
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "jobs", found: .Missing }
+    }
+}

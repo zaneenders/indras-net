@@ -1,0 +1,115 @@
+namespace indra
+
+priv fn checkpoint_record() -> str {
+    let text = std.text.repeat("A", FILE_CHUNK)
+    "$text\n🎯"
+}
+
+// Admit the other nodes only after the original log prefix has been retired.
+priv fn seed_checkpoint(root: str) -> Reply
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let client = Client.local("$root/alpha.sock", root)?
+    for i in 1..=CHECKPOINT_INTERVAL {
+        let batch = StoreBatch.new()
+        let value = if i == 1 { checkpoint_record() } else { "note-$i" }
+        batch.put("notes/$i", StoredValue.text(value))
+        let _ = client.commit(batch, .Session { name: "bootstrap", sequence: i })?
+    }
+    for _ in 0..250 {
+        if client.status()?.metrics.snapshot_bytes > FILE_CHUNK { return success("checkpoint ready") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    failure("bootstrap checkpoint timed out")
+}
+
+priv fn workspace_save() -> StoreBatch {
+    let fields = Map.new<str, Attribute>()
+    fields.insert("revision", .Unsigned(std.u64.MAX))
+    fields.insert("body", Attribute.bytes("draft\u{0000}📝"))
+    let batch = StoreBatch.new()
+    batch.require("workspace/item", .None)
+    batch.put("workspace/item", StoredValue.fields(fields))
+    batch.put("workspace/index", StoredValue.text("item"))
+    batch.enqueue(Submission {
+        id: "repeat-1", queue: "repeat", name: "generate", version: 1, input: "item",
+        maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000, notBefore: 0,
+        attemptPolicy: .FixedTimeout(15_000),
+    })
+    batch
+}
+
+priv fn check_records(client: Client) -> Reply
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let rows = client.values(["workspace/index", "workspace/item", "missing"])?
+    if rows.len() != 2 || rows.get_cloned("workspace/index") != .Some(StoredValue.text("item")) {
+        return failure("inconsistent application read")
+    }
+    let .Some(item) = rows.get_view("workspace/item") else { return failure("missing item") }
+    let fields = item.as_fields()?
+    let .Some(.Unsigned(revision)) = fields.get_view("revision") else { return failure("missing revision") }
+    let .Some(body) = fields.get_view("body") else { return failure("missing bytes") }
+    if revision != std.u64.MAX || body.as_bytes()? != std.bytes.of_str("draft\u{0000}📝") {
+        return failure("corrupt application record")
+    }
+    let first = client.scan("workspace/", "workspace/~", .None, 1)?
+    if first.entries.len() != 1 || first.entries[0].key != "workspace/index" || first.nextCursor.is_none() {
+        return failure("invalid first page")
+    }
+    let second = client.scan("workspace/", "workspace/~", first.nextCursor, 1)?
+    if second.entries.len() != 1 || second.entries[0].key != "workspace/item" || second.nextCursor.is_some() {
+        return failure("invalid continuation")
+    }
+    success("records verified")
+}
+
+priv fn demo_application(root: str, peer: str) -> Reply
+    needs { SocketDial, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { StateError, OwnedBlobError, std.sys.IoError } {
+    let client = Client.local("$root/beta.sock", root)?
+    let view = client.cluster()?
+    if view.nodes.len() != 3 || !view.unreachable.is_empty() || client.discovery()?[0].name != "beta" {
+        return failure("incomplete cluster observation")
+    }
+    for node in view.nodes {
+        if node.metrics.snapshot_bytes <= FILE_CHUNK { return failure("missing checkpoint on ${node.name}") }
+    }
+    let status = client.status()?
+    if status.store != root || client.at(status.bootstrap).status()?.name != "alpha" {
+        return failure("incorrect bootstrap storage host")
+    }
+    let address = peer.split(":")
+    let direct = Client.connect("${address[0]}:0${address[1]}", root)?
+    if direct.peer != peer || direct.scope_id != client.scope_id || !client.peers()?.contains(peer) ||
+        client.at(peer).status()?.peer != peer { return failure("inconsistent peer identity") }
+    if !((try Client.local("$root/beta.sock", "another-store")) is .Err(.WrongStore)) ||
+        !((try Client.connect(peer, "another-store")) is .Err(.WrongStore)) {
+        return failure("client accepted a different store")
+    }
+    if client.request(["store", "transfer", peer.clone()]).body != "application operation denied" {
+        return failure("application socket permitted an administrative request")
+    }
+    let batch = workspace_save()
+    let id = RequestID.Id("save-item")
+    let receipt = client.commit(batch, id)?
+    if receipt != client.commit(batch, id)? { return failure("application lost a receipt") }
+    if !((try client.commit(batch, .Id("stale-item"))) is .Err(.ConditionFailed)) {
+        return failure("application accepted a stale change")
+    }
+    let checked = check_records(client)?
+    if !checked.ok { return checked }
+    let placed = publish_media(client, direct, view.nodes, "$root/sample")?
+    if !placed.ok { return placed }
+    success(receipt)
+}
+
+priv fn demo_recover_application(root: str, receipt: str) -> Reply
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock }
+    fails { StateError, JobError, OwnedBlobError, std.sys.IoError } {
+    let client = Client.local("$root/alpha.sock", root)?
+    if client.commit(workspace_save(), .Id("save-item"))? != receipt { return failure("lost application receipt") }
+    let def = JobDefinition { queue: "repeat", name: "generate", version: 1 }
+    let .Some(job) = client.job_status(def, "repeat-1")? else { return failure("lost enqueued job") }
+    if job.state != "queued" || job.submission.input != "item" { return failure("unexpected job state") }
+    let released = reclaim_media(client, root)?
+    if !released.ok { return released }
+    check_records(client)?
+}

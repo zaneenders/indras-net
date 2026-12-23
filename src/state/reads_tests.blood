@@ -1,0 +1,182 @@
+namespace indra
+
+test "state reads preserve types, omit missing values and count duplicate keys once on output" {
+    let s = new_state()
+    let doc = r#"{"bytes":"AA==","large":18446744073709551615}"#
+    let batch = StoreBatch { conditions: [], jobs: [], writes: [
+        StoreRow { key: "text", value: .Some(doc.clone()), document: false },
+        StoreRow { key: "doc", value: .Some(doc.clone()), document: true },
+    ] }
+    assert apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "both"]).ok
+    let result = apply(mut s, ["store", "values", r#"["doc","missing","text","doc"]"#])
+    let values = std.json.decode<Vec<StateEntry>>(result.body)?
+    assert result.ok && values.len() == 2
+    assert values[0].key == "doc" && values[0].value.document && values[0].value.body == doc
+    assert values[1].key == "text" && !values[1].value.document && values[1].value.body == doc
+    assert apply(mut s, ["store", "values", "[]"]).body == "[]"
+    assert apply(mut s, ["store", "values", r#"["missing"]"#]).body == "[]"
+    for raw in ["null", "{}", "[", "[1]", "[null]", "[] []", r#"["doc",]"#] {
+        let bad = apply(mut s, ["store", "values", raw.clone()])
+        assert !bad.ok && bad.body == "invalidKeys"
+    }
+    let keys: Vec<str> = []
+    for _ in 0..STATE_READ_LIMIT { keys.push("text") }
+    let full = apply(mut s, ["store", "values", std.json.encode(keys)])
+    assert full.ok && std.json.decode<Vec<StateEntry>>(full.body)?.len() == 1
+    keys.push("doc")
+    let over = apply(mut s, ["store", "values", std.json.encode(keys)])
+    assert !over.ok && over.body == "invalidLimit"
+    assert s.revision == 1 && s.data_generation == 1
+}
+
+test "state scan resumes exclusively in the same store and range across a restart" {
+    let s = new_state()
+    for key in ["e", "b", "c", "d", "a"] {
+        assert apply(mut s, ["store", "put", key.clone(), key.clone(), "--request-id", key.clone()]).ok
+    }
+    let first = read_state(s, ["store", "scan", "b", "e", "2"], "one", b"")
+    let page = std.json.decode<StatePage>(first.body)?
+    assert first.ok && page.entries.len() == 2
+    assert page.entries[0].key == "b" && page.entries[1].key == "c"
+    let .Some(cursor) = page.nextCursor else { assert false; return }
+    assert cursor.after == "c" && cursor.generation == s.data_generation
+    let raw = std.json.encode(cursor)
+    let cmd: Vec<str> = ["store", "scan", "b", "e", "1", raw.clone()]
+    assert read_state(s, cmd, "two", b"").body == "invalidCursor"
+    assert read_state(s, ["store", "scan", "b", "z", "2", raw.clone()], "one", b"").body == "invalidCursor"
+    assert read_state(s, ["store", "scan", "a", "e", "2", raw.clone()], "one", b"").body == "invalidCursor"
+    assert read_state(s, ["store", "scan", "b", "e", "2", "{}"], "one", b"").body == "invalidCursor"
+    for bad in ["a", "e", "z"] {
+        cursor.after = bad.clone()
+        assert read_state(s, ["store", "scan", "b", "e", "2", std.json.encode(cursor)], "one", b"").body == "invalidCursor"
+    }
+    let restored = std.json.decode<State>(std.json.encode(s))?
+    let next = read_state(restored, cmd, "one", b"")
+    let last = std.json.decode<StatePage>(next.body)?
+    assert next.ok && last.entries.len() == 1 && last.entries[0].key == "d" && last.nextCursor.is_none()
+}
+
+test "state generation excludes jobs, catalog, retries, failed conditions and missing deletes" {
+    let s = new_state()
+    let batch = StoreBatch { conditions: [], jobs: [], writes: [
+        StoreRow { key: "a", value: .Some("a"), document: false },
+        StoreRow { key: "b", value: .Some("b"), document: false },
+    ] }
+    let cmd: Vec<str> = ["store", "batch", std.json.encode(batch), "--request-id", "seed"]
+    assert apply(mut s, cmd).ok
+    let first = apply(mut s, ["store", "scan", "a", "z", "1"])
+    let page = std.json.decode<StatePage>(first.body)?
+    let .Some(cursor) = page.nextCursor else { assert false; return }
+    let resume: Vec<str> = ["store", "scan", "a", "z", "1", std.json.encode(cursor)]
+    batch.writes = []
+    batch.jobs = [std.json.decode<Submission>(sample_job())?]
+    assert apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "job"]).ok
+    assert apply(mut s, ["jobs", "claim", "j", "0", "100", "w", "--request-id", "claim"]).ok
+    assert apply(mut s, ["catalog", "put", "abc", "2", "--request-id", "blob"]).ok
+    assert apply(mut s, ["store", "delete", "absent", "--request-id", "delete"]).ok
+    batch.jobs = []
+    batch.conditions = [StoreRow { key: "b", value: .None, document: false }]
+    batch.writes = [StoreRow { key: "a", value: .None, document: false }]
+    assert !apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "conflict"]).ok
+    assert apply(mut s, cmd).ok && apply(mut s, resume).ok
+    assert s.revision > s.data_generation && s.data_generation == cursor.generation
+    batch.conditions = []
+    assert apply(mut s, ["store", "batch", std.json.encode(batch), "--request-id", "edit"]).ok
+    let stale = apply(mut s, resume)
+    assert !stale.ok && stale.body == "snapshotChanged"
+    assert s.data_generation == s.revision && s.data.read("a").is_none()
+    assert apply(mut s, ["store", "delete", "b", "--request-id", "last"]).ok
+    assert s.data_generation == s.revision && s.data.rows.is_empty()
+}
+
+test "state reads bound escaped bytes without splitting a multi-key snapshot" {
+    let s = new_state()
+    let body = std.text.repeat("\x00", 65536)
+    for key in ["large/1", "large/2", "large/3"] {
+        assert apply(mut s, ["store", "put", key.clone(), body.clone(), "--request-id", key.clone()]).ok
+    }
+    let raw = r#"["large/1","large/2","large/3"]"#
+    let values = apply(mut s, ["store", "values", raw])
+    assert !values.ok && values.body == "batchTooLarge"
+    let first = apply(mut s, ["store", "scan", "large/", "large0", "100"])
+    let page = std.json.decode<StatePage>(first.body)?
+    assert first.ok && page.entries.len() == 2 && page.entries[1].value.body == body
+    let .Some(cursor) = page.nextCursor else { assert false; return }
+    let second = apply(mut s, ["store", "scan", "large/", "large0", "100", std.json.encode(cursor)])
+    let last = std.json.decode<StatePage>(second.body)?
+    assert last.nextCursor.is_none() && last.entries.len() == 1 && last.entries[0].key == "large/3"
+    let large = std.text.repeat("z", STATE_READ_BYTES)
+    assert apply(mut s, ["store", "put", "large/1", large.clone(), "--request-id", "huge"]).ok
+    let one = apply(mut s, ["store", "values", r#"["large/1"]"#])
+    assert one.ok && std.json.decode<Vec<StateEntry>>(one.body)?[0].value.body == large
+    let partial = std.json.decode<StatePage>(apply(mut s, ["store", "scan", "large/", "large0", "100"]).body)?
+    assert partial.entries.len() == 1 && partial.nextCursor.is_some() && partial.entries[0].value.body == large
+}
+
+test "state scan validates limits and handles empty and adjacent ranges" {
+    let s = new_state()
+    for key in ["", "a", "a!", "a/1", "z"] {
+        assert apply(mut s, ["store", "put", key.clone(), key.clone(), "--request-id", "key-$key"]).ok
+    }
+    for bad in ["0", "101", "bad", "-1"] {
+        assert apply(mut s, ["store", "scan", "", "z", bad.clone()]).body == "invalidLimit"
+    }
+    assert apply(mut s, ["store", "scan", "z", "a", "1"]).body == "invalidRange"
+    let empty = std.json.decode<StatePage>(apply(mut s, ["store", "scan", "a", "a", "1"]).body)?
+    assert empty.entries.is_empty() && empty.nextCursor.is_none()
+    let band = std.json.decode<StatePage>(apply(mut s, ["store", "scan", "a!", "a/1", "1"]).body)?
+    assert band.entries.len() == 1 && band.entries[0].key == "a!" && band.nextCursor.is_none()
+    let start = std.json.decode<StatePage>(apply(mut s, ["store", "scan", "", "z", "1"]).body)?
+    let .Some(cursor) = start.nextCursor else { assert false; return }
+    assert cursor.after == ""
+    let next = apply(mut s, ["store", "scan", "", "z", "3", std.json.encode(cursor)])
+    let page = std.json.decode<StatePage>(next.body)?
+    assert page.entries.len() == 3 && page.entries[0].key == "a" && page.nextCursor.is_none()
+}
+
+test "verification: paginated state ranges match a sorted model through restarts" (seed: u64) {
+    verify.property(name: "state scan", seed: seed, trials: 12u64, shrink_replays: 64u64) { mut t =>
+        let s = new_state()
+        let expected = Map.new<str, str>()
+        for i in 0..160 {
+            let key = "row/${t.pick(130)}"
+            if t.pick(5) == 0 {
+                if s.data.delete(key) != expected.remove(key).is_some() { return false }
+            } else {
+                s.data.write(key, StoredValue { body: "$i", document: false })
+                expected.insert(key.clone(), "$i")
+            }
+            s.revision += 1
+            s.data_generation = s.revision
+        }
+        let low = "row/${t.pick(5)}"
+        let high = "row/${5 + t.pick(5)}"
+        let keys: Vec<str> = []
+        for key in expected.keys_view() {
+            if key >= low && key < high { keys.push(key.clone()) }
+        }
+        keys.sort()
+        let at = 0u64
+        let cursor: Option<StateCursor> = .None
+        loop {
+            let count = 1 + t.pick(25)
+            let cmd: Vec<str> = ["store", "scan", low.clone(), high.clone(), "$count"]
+            if cursor is .Some(c) { cmd.push(std.json.encode(c)) }
+            let reply = read_state(s, cmd, "workspace", b"")
+            let .Ok(page) = try std.json.decode<StatePage>(reply.body) else { return false }
+            if !reply.ok || page.entries.len() != std.num.min(count, keys.len() - at) { return false }
+            for row in page.entries {
+                if row.key != keys[at] || row.value.body != (expected.get_cloned(row.key) ?? "") { return false }
+                at += 1
+            }
+            if at == keys.len() { return page.nextCursor.is_none() }
+            let .Some(next) = page.nextCursor else { return false }
+            if next.after != keys[at - 1] { return false }
+            cursor = .Some(move next)
+            if t.pick(3) == 0 {
+                let .Ok(restored) = try std.json.decode<State>(std.json.encode(s)) else { return false }
+                s = move restored
+            }
+        }
+    }
+}

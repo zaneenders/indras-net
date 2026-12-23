@@ -1,12 +1,13 @@
 namespace indra
 
 struct Timings {
+    workers: Vec<WorkerObservation>,
     writes: Vec<u64>, count: u64, errors: u64, recovery: u64, checkpoint: u64,
     election_started: u64, election: u64,
 }
 
 fn new_timings() -> Timings {
-    Timings { writes: [], count: 0, errors: 0, recovery: 0, checkpoint: 0, election_started: 0, election: 0 }
+    Timings { workers: [], writes: [], count: 0, errors: 0, recovery: 0, checkpoint: 0, election_started: 0, election: 0 }
 }
 
 fn record_write(mut stats: Timings, elapsed: u64, ok: bool) {
@@ -17,14 +18,14 @@ fn record_write(mut stats: Timings, elapsed: u64, ok: bool) {
 }
 
 @derive(std.Json)
-struct Metrics {
-    swim: SwimStats,
-    write_count: u64, write_errors: u64,
-    write_p50_us: u64, write_p95_us: u64, write_p99_us: u64,
-    recovery_us: u64, checkpoint_us: u64, election_us: u64,
-    wal_bytes: u64, wal_segments: u64, snapshot_bytes: u64,
-    pending: u64, replication_lag: Map<str, u64>,
-    queue_depths: Map<str, u64>, active_leases: u64,
+pub struct Metrics {
+    pub swim: SwimStats,
+    pub write_count: u64, pub write_errors: u64,
+    pub write_p50_us: u64, pub write_p95_us: u64, pub write_p99_us: u64,
+    pub recovery_us: u64, pub checkpoint_us: u64, pub election_us: u64,
+    pub wal_bytes: u64, pub wal_segments: u64, pub snapshot_bytes: u64,
+    pub pending: u64, pub replication_lag: Map<str, u64>,
+    pub queue_depths: Map<str, u64>, pub active_leases: u64,
 }
 
 fn percentile_us(sorted: Vec<u64>, percentile: u64) -> u64 {
@@ -47,7 +48,7 @@ fn metrics(n: Node) -> Metrics {
         write_p50_us: percentile_us(samples, 50), write_p95_us: percentile_us(samples, 95),
         write_p99_us: percentile_us(samples, 99), recovery_us: n.timings.recovery / 1000,
         checkpoint_us: n.timings.checkpoint / 1000, election_us: n.timings.election / 1000,
-        wal_bytes: n.journal.size, wal_segments: n.journal.segments, snapshot_bytes: n.journal.snapshot.len(),
+        wal_bytes: n.journal.size, wal_segments: n.journal.segments, snapshot_bytes: n.journal.snapshot_bytes,
         pending: raft_last(n.raft) - n.raft.commit, replication_lag: lag,
         queue_depths: n.state.queue_depths.clone(), active_leases: n.state.leases,
     }

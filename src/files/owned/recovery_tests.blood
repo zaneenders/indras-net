@@ -1,0 +1,149 @@
+namespace indra
+
+priv fn reopen_owned(c: Config) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    try {
+        let storage = open_owned_storage(c)?
+        close_owned_storage(move storage)
+    } catch {
+        std.os.Errno { .. } => fail std.sys.IoError { kind: .Invalid, path: c.blob.clone() },
+        _ => ?
+    }
+}
+
+test "owned storage: owner, replica, marker and directory lock survive restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let uploads = new_owned_transfers()
+        let c = discovery_fixture("7001", false)
+        c.blob = tmp.join("storage")?
+        let storage = open_owned_storage(c)?
+        let r = owned_test_reference(mut uploads, c, "archive", "abc")
+        assert owned_test_upload(mut uploads, c, r, "abc")
+        assert (try reopen_owned(c)).is_err()
+        close_owned_storage(move storage)
+        assert (try reopen_owned(Config { store: "other", ..c.clone() })).is_err()
+        assert (try reopen_owned(Config { replica: file_digest("other"), ..c.clone() })).is_err()
+        assert (try reopen_owned(Config { peer: "127.0.0.1:7002", ..c.clone() })).is_err()
+        let marker = std.path.join(owned_root(c.blob), "identity")
+        let saved = std.sys.Fs.read_text(marker)?
+        durable(marker, saved.replace(r.storage_id, file_digest("tampered")))?
+        assert (try reopen_owned(c)).is_err()
+        durable(marker, "bad")?
+        assert (try reopen_owned(c)).is_err()
+        std.sys.Fs.remove(marker)?
+        assert (try reopen_owned(c)).is_err()
+        durable(marker, saved)?
+        reopen_owned(c)?
+        assert owned_test_request(mut uploads, c, r, "info", []).ok
+    }
+}
+
+test "owned storage: symlinked storage and working directories fail closed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = discovery_fixture("7001", false)
+        c.blob = tmp.join("storage")?
+        let other = tmp.join("outside")?
+        std.sys.Fs.create_dir_mode(other, 448)?
+        let sentinel = std.path.join(other, ".incoming-untouched")
+        durable(sentinel, "outside")?
+        std.sys.Fs.symlink(other, c.blob)?
+        assert (try reopen_owned(c)).is_err()
+        std.sys.Fs.remove(c.blob)?
+        std.sys.Fs.create_dir_mode(c.blob, 448)?
+        let root = owned_root(c.blob)
+        std.sys.Fs.symlink(other, root)?
+        assert (try reopen_owned(c)).is_err()
+        std.sys.Fs.remove(root)?
+        reopen_owned(c)?
+        let work = owned_work(root)
+        std.sys.Fs.remove(work)?
+        std.sys.Fs.symlink(other, work)?
+        assert (try reopen_owned(c)).is_err()
+        assert std.sys.Fs.read_text(sentinel)? == "outside"
+    }
+}
+
+test "owned storage: disk full cannot publish a partial upload or poison a retry" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let uploads = new_owned_transfers()
+        let c = discovery_fixture("7001", false)
+        reopen_owned(c)?
+        let r = owned_test_reference(mut uploads, c, "retry", "abc")
+        let capacity = std.sys.Fs.stat(std.path.join(owned_root(c.blob), "identity"))?.len
+        let disk = std.sim.SimFsFaults {
+            eio_at: 0, space: capacity + 1, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0,
+            short_write_at: 0, drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+        }
+        std.sim.Disk.faults(disk)
+        let token = owned_test_request(mut uploads, c, r, "begin", [])
+        assert token.ok
+        assert !owned_test_request(mut uploads, c, r, "write", [token.body.clone(), "0", "YWJj"]).ok
+        assert !owned_test_request(mut uploads, c, r, "commit", [token.body.clone()]).ok
+        assert owned_test_request(mut uploads, c, r, "info", []).body == OWNED_MISSING
+        disk.space = 0
+        std.sim.Disk.faults(disk)
+        assert owned_test_request(mut uploads, c, r, "abort", [token.body.clone()]).ok
+        assert owned_test_upload(mut uploads, c, r, "abc")
+        std.sim.Disk.crash(0)
+        reopen_owned(c)?
+        assert owned_test_request(mut uploads, c, r, "info", []).ok
+    }
+}
+
+// Cross both publication boundaries. Before reply loss, the old or new state is
+// admissible. After acknowledgement a previous state must never reappear.
+priv layer OwnedCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sim.Disk } {
+    let phase: std.cell.Cell<u64> = std.cell.Cell.new<u64>(0)
+
+    fn setup() fails { std.sys.IoError } {
+        phase.set(0)
+        let uploads = new_owned_transfers()
+        let c = discovery_fixture("7001", false)
+        reopen_owned(c)?
+        let keeper = owned_test_reference(mut uploads, c, "other-owner", "abc")
+        if !owned_test_upload(mut uploads, c, keeper, "abc") { fail std.sys.IoError { kind: .Invalid, path: c.blob } }
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: true,
+        })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let uploads = new_owned_transfers()
+        let c = discovery_fixture("7001", false)
+        let r = owned_test_reference(mut uploads, c, "intent", "abc")
+        if !owned_test_upload(mut uploads, c, r, "abc") { fail std.sys.IoError { kind: .Invalid, path: c.blob } }
+        phase.set(1)
+        if !owned_test_request(mut uploads, c, r, "release", []).ok { fail std.sys.IoError { kind: .Invalid, path: c.blob } }
+        phase.set(2)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let uploads = new_owned_transfers()
+        let c = discovery_fixture("7001", false)
+        reopen_owned(c)?
+        if !std.sys.Fs.list(owned_work(owned_root(c.blob)))?.is_empty() { return false }
+        let keeper = owned_test_reference(mut uploads, c, "other-owner", "abc")
+        if !owned_test_request(mut uploads, c, keeper, "info", []).ok { return false }
+        let r = owned_test_reference(mut uploads, c, "intent", "abc")
+        let saved = owned_test_request(mut uploads, c, r, "info", []).body
+        if phase.get() == 0 && saved != "present" && saved != OWNED_MISSING { return false }
+        if phase.get() == 1 && saved != "present" && saved != OWNED_RELEASED { return false }
+        if phase.get() == 2 && saved != OWNED_RELEASED { return false }
+        if !owned_test_request(mut uploads, c, r, "release", []).ok { return false }
+        std.sim.Disk.crash(0)
+        reopen_owned(c)?
+        owned_test_request(mut uploads, c, r, "begin", []).body == OWNED_RELEASED && owned_test_request(mut uploads, c, keeper, "info", []).ok
+    }
+}
+
+test "owned storage: power loss before and after each upload and release edge preserves acknowledged results" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, OwnedCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0 && sweep.checks() > sweep.edges() * 2
+        assert sweep.passed()
+    }
+}

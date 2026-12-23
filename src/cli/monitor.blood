@@ -1,25 +1,11 @@
 namespace indra
 
-@derive(std.Json)
-struct Cluster { nodes: Vec<Status>, unreachable: Vec<str> }
-
-fn cluster(scope_id: str, peer: str) -> Cluster needs { std.sys.Net, std.sys.Clock } {
-    let snapshot = Cluster { nodes: [], unreachable: [] }
-    let roster = rpc(scope_id, peer, ["peers"])
-    let ids = std.json.decode<Vec<str>>(roster.body) ?? [peer.clone()]
-    for id in ids {
-        let response = exchange(scope_id, id, ["status"], 500000000) ?? failure("offline")
-        if (try std.json.decode<Status>(response.body)) is .Ok(node) {
-            snapshot.nodes.push(node)
-        } else { snapshot.unreachable.push(id.clone()) }
-    }
-    snapshot
-}
-
-fn resolve_peer(scope_id: str, peer: str, name: str) -> str needs { std.sys.Net, std.sys.Clock } {
+priv fn resolve_peer(scope_id: str, peer: str, name: str) -> str
+    needs { SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
     if valid_peer(name) { return name.clone() }
     let found = ""
-    for node in cluster(scope_id, peer).nodes {
+    let .Ok(view) = try Client.direct(scope_id, peer).cluster() else { return "" }
+    for node in view.nodes {
         if node.name == name {
             if !found.is_empty() { return "" }
             found = node.peer.clone()
@@ -28,8 +14,9 @@ fn resolve_peer(scope_id: str, peer: str, name: str) -> str needs { std.sys.Net,
     found
 }
 
-fn monitor(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
-    let view = cluster(scope_id, peer)
+priv fn monitor(scope_id: str, peer: str, args: Vec<str>) -> Reply
+    needs { SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let .Ok(view) = try Client.direct(scope_id, peer).cluster() else { return failure("cluster status unavailable") }
     if view.nodes.is_empty() { return failure("no reachable nodes") }
     if args.contains("--json") { return success(std.json.encode(view)) }
     let lines: Vec<str> = ["NAME\tENDPOINT\tROLE\tTERM\tCOMMIT\tSERVICES"]

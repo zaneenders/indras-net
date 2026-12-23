@@ -1,7 +1,7 @@
 namespace indra
 
 @derive(std.Json)
-pub struct Reply { ok: bool, body: str }
+pub struct Reply { pub ok: bool, pub body: str }
 
 pub fn success(body: str) -> Reply { Reply { ok: true, body: body.clone() } }
 pub fn failure(body: str) -> Reply { Reply { ok: false, body: body.clone() } }

@@ -22,7 +22,7 @@ fn demo_config(root: str, name: str, bootstrap: str) -> Config
 
 fn launch(root: str, config: Config) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
-    let argv: Vec<str> = [std.sys.Process.self_path()?, "daemon", "--config", "$root/${config.name}.json"]
+    let argv: Vec<str> = [std.sys.Process.self_path()?, "daemon", "--application-socket", "$root/${config.name}.sock", "--config", "$root/${config.name}.json"]
     let opts = std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false,
     }
@@ -92,11 +92,11 @@ fn demo_membership(leader: Config, b: str, c: str) -> Reply needs { std.sys.Net,
         return failure("missing final replica status")
     }
     if !current.stable || current.voters != remaining { return failure("retry changed membership") }
-    success("verified SWIM recovery, files, failover, retry, packing job, restart, leadership transfer and membership receipts")
+    success("verified checkpoint transfer, application socket, records, scans, owned blobs, SWIM recovery, files, failover, retry, packing job, restart, leadership transfer and membership receipts")
 }
 
 fn demo(check: bool) -> Reply
-    needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
+    needs { SocketDial, std.tasks.Tasks, std.sys.Random, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let dir = std.r#test.TempDir.with_prefix("indra-demo")?
     defer dir.close_quiet()
@@ -112,6 +112,8 @@ fn demo(check: bool) -> Reply
                 return failure("cluster validation failed for $op")
             }
         }
+        let .Ok(ready) = try seed_checkpoint(root) else { return failure("could not write bootstrap checkpoint") }
+        if !ready.ok { return ready }
     }
     let b = demo_config(root, "beta", a.peer)?
     let beta = launch(root, b)?
@@ -129,13 +131,15 @@ fn demo(check: bool) -> Reply
     std.sys.Clock.sleep(std.time.millis(200))
     std.sys.Stdio.write_out("${monitor(scope_id, a.peer, ["nodes"]).body}\n")?
     if !check {
-        std.sys.Stdio.write_out("export INDRA_CONFIG=$root/alpha.json\nPress Enter to stop the demo.\n")?
+        std.sys.Stdio.write_out("export INDRA_CONFIG=$root/alpha.json\nApplication socket $root/alpha.sock (store $root)\nPress Enter to stop the demo.\n")?
         let input = std.bytes.Bytes.new()
         let _ = std.sys.Stdio.read_in(mut input)?
         return success("demo stopped")
     }
     let files = demo_files(a, root, b.peer)?
     if !files.ok { return files }
+    let saved = demo_application(root, c.peer) ?? failure("application or owned blob RPC failed")
+    if !saved.ok { return saved }
     if !demo_sees(b, a, "alive") { return failure("SWIM did not discover alpha") }
     let order = pack(scope_id, b.peer, ["pack", "42", "books"])
     if !order.ok { return order }
@@ -146,6 +150,8 @@ fn demo(check: bool) -> Reply
         let read = routed(scope_id, b.peer, ["store", "get", "demo"])
         if !read.ok { continue }
         if read.body != "replicated" { return failure("lost committed value") }
+        let restored = routed(scope_id, b.peer, ["store", "get", "notes/1"])
+        if !restored.ok || restored.body != checkpoint_record() { return failure("lost transferred value") }
         let retry = routed(scope_id, b.peer, cmd)
         if !retry.ok || retry.body != initial.body { return failure("lost request receipt") }
         let updated = routed(scope_id, c.peer, ["store", "put", "demo", "recovered", "--request-id", "after"])
@@ -156,6 +162,10 @@ fn demo(check: bool) -> Reply
         let .Ok(done) = try std.json.decode<Job>(job.body) else { return failure("job missing") }
         if done.state != "succeeded" || done.attempts != 1 { return failure("job failed") }
         if !demo_sees(b, a, "unreachable") { return failure("SWIM did not detect the stopped leader") }
+        let .Ok(offline) = try Client.direct(scope_id, c.peer).cluster() else { return failure("missing cluster status") }
+        if offline.unreachable != [a.peer.clone()] || offline.nodes.len() != 2 {
+            return failure("incorrect offline member")
+        }
         let .Ok(current) = try std.json.decode<Status>(rpc(scope_id, b.peer, ["status"]).body) else {
             return failure("missing replica status")
         }
@@ -176,6 +186,8 @@ fn demo(check: bool) -> Reply
                     if leader.leader == a.peer && leader.term > current.term {
                         let verified = rpc(scope_id, a.peer, ["store", "get", "demo"])
                         if verified.ok && verified.body == "recovered" {
+                            let restored = demo_recover_application(root, saved.body) ?? failure("application recovery failed")
+                            if !restored.ok { return restored }
                             return demo_membership(a, b.peer, c.peer)
                         }
                     }

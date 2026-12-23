@@ -71,7 +71,7 @@ test "job index keeps pending and expired work ordered across renewals, retries 
     let first = apply(mut s, claim)
     assert first.ok
     assert std.json.decode<Job>(read_jobs(s, query).body)?.submission.id == "a"
-    assert write_job(mut s, ["jobs", "renew", "a", "1", "1000", "1", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "a", "1", "1000", "1", "1", "0"]).ok
     assert !write_job(mut s, ["jobs", "expire", "a", "1", "16000", "1"]).ok
     s = std.json.decode<State>(std.json.encode(s))?
     assert apply(mut s, claim).body == first.body
@@ -169,7 +169,7 @@ test "verification: indexed scheduling matches a scan through arbitrary job tran
             } else if now >= j.expiresAt {
                 let _ = write_job(mut s, ["jobs", "expire", id, token, "$now", "${j.revision}"])
             } else if op == 1 {
-                let _ = write_job(mut s, ["jobs", "renew", id, token, "$now", "${j.revision}", "${j.progress + 1}"])
+                let _ = write_job(mut s, ["jobs", "renew", id, token, "$now", "${j.revision}", "${j.progress + 1}", "0"])
             } else {
                 let outcome = if op == 2 { "succeeded" } else { "retryable" }
                 let _ = write_job(mut s, ["jobs", "finish", id, token, "$now", outcome, "result"])

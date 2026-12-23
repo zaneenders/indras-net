@@ -50,7 +50,7 @@ test "crash: snapshot installation retains a matching suffix and discards a dive
             }
             raft_push(mut b.raft, entry.clone())
             persist(mut b)?
-            let chunk = snapshot_chunk(a, replica_id(target))
+            let chunk = snapshot_chunk(a, replica_id(target))?
             chunk.term = 3
             let ack = receive_snapshot(mut b, chunk)?
             assert std.json.decode<SnapshotAck>(ack.body)?.installed
@@ -162,14 +162,14 @@ test "checkpoint: admission snapshot supersedes a learner's pending local checkp
         persist(mut b)?
         let _ = replay(mut b)?
         let .Some(snap) = capture(b) else { assert false; return }
-        let prepared = prepare(target, snap)?
+        let prepared = prepare(target, move snap)?
         assert prepared.base.index == CHECKPOINT_INTERVAL
         for _ in 0..3 { raft_exchange(mut a.raft, mut b.raft)? }
         assert a.raft.commit == CHECKPOINT_INTERVAL + 3 && a.raft.voters == voters
         persist(mut a)?
         let _ = replay(mut a)?
         checkpoint(mut a)?
-        let chunk = snapshot_chunk(a, replica_id(target))
+        let chunk = snapshot_chunk(a, replica_id(target))?
         let result = receive_snapshot(mut b, chunk)?
         assert std.json.decode<SnapshotAck>(result.body)?.installed
         assert b.raft.base.index == CHECKPOINT_INTERVAL + 3

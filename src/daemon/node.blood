@@ -15,20 +15,22 @@ struct Node {
 }
 
 @derive(std.Json)
-struct Status {
-    metrics: Metrics,
-    stable: bool, config_index: u64,
-    name: str,
-    store: str,
-    peer: str,
-    replica_id: str,
-    voter_ids: Vec<str>,
-    leader: str,
-    term: u64,
-    commit: u64,
-    voters: Vec<str>,
-    uptime_ms: u64,
-    services: Vec<str>,
+pub struct Status {
+    pub workers: Vec<WorkerPresence>,
+    pub metrics: Metrics,
+    pub stable: bool, pub config_index: u64,
+    pub name: str,
+    pub store: str,
+    pub bootstrap: str,
+    pub peer: str,
+    pub replica_id: str,
+    pub voter_ids: Vec<str>,
+    pub leader: str,
+    pub term: u64,
+    pub commit: u64,
+    pub voters: Vec<str>,
+    pub uptime_ms: u64,
+    pub services: Vec<str>,
 }
 
 fn peers(n: Node) -> Vec<str> {
@@ -43,31 +45,43 @@ fn peers(n: Node) -> Vec<str> {
 fn status(n: Node) -> Reply needs { std.sys.Clock } {
     let services = n.discovery.members[0].services.clone()
     success(std.json.encode(Status {
+        workers: recent_workers(n.timings, std.sys.Clock.now()),
         metrics: metrics(n),
         stable: n.raft.old.is_empty() && n.raft.learners.is_empty() && n.raft.commit >= n.raft.config_index,
         config_index: n.raft.config_index,
-        name: n.config.name.clone(), store: n.config.store.clone(), peer: n.config.peer.clone(),
+        name: n.config.name.clone(), store: n.config.store.clone(), bootstrap: n.config.genesis.clone(),
+        peer: n.config.peer.clone(),
         replica_id: n.raft.id.clone(), voter_ids: n.raft.voters.clone(),
         leader: replica_endpoint(n.raft.leader), term: n.raft.term, commit: n.raft.commit,
         voters: voter_endpoints(n.raft.voters), uptime_ms: (std.sys.Clock.now() - n.started) / 1000000, services,
     }))
 }
 
-fn apply_next(mut n: Node) -> Reply fails { std.json.Bad } {
+fn apply_next(mut n: Node) -> Reply needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
     let entry = n.raft.log[n.applied - n.raft.base.index]
     let result = success("ok")
     if !entry.voters.is_empty() {
         apply_membership(mut n.state, entry)?
     } else if !entry.payload.is_empty() {
         let args = std.json.decode<Vec<str>>(entry.payload)?
+        let prior = n.state.revision
+        errdefer { n.state.revision = prior }
         n.state.revision = n.applied
-        result = apply(mut n.state, args)
+        if is_write(args) && args[0] == "store" && args[1] == "batch" && n.state.data.source.is_some() {
+            let image = map_values(n.config, n.state.data)?
+            defer { std.ReadMap.close(move image) ?? () }
+            let bytes = image.view_of()[value_start(n.state.data)..image.len()]
+            let .Ok(reply) = try apply_write(mut n.state, args, bytes) else {
+                fail std.sys.IoError { kind: .Invalid, path: segment_path(n.config, n.raft.base.index, 0) }
+            }
+            result = move reply
+        } else { result = apply(mut n.state, args) }
     }
     n.applied = n.applied + 1
     result
 }
 
-fn replay(mut n: Node) -> Reply fails { std.json.Bad } {
+fn replay(mut n: Node) -> Reply needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
     let result = success("ok")
     while n.applied < n.raft.commit { result = apply_next(mut n)? }
     result
@@ -97,7 +111,8 @@ fn transact(mut n: Node, args: Vec<str>) -> Reply
             !raft_responsive(n.raft, n.raft.voters) {
             return failure("could not confirm read quorum")
         }
-        return apply(mut n.state, args)
+        if args == ["jobs", "time"] { return success("${std.sys.Clock.wall().ns / 1000000}") }
+        return read_live(n, args)
     }
     if write {
         let data = std.json.encode(args)
@@ -160,6 +175,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     if args.is_empty() { return failure("missing command") }
+    if args[0] == "worker-presence" { return observe_worker(mut n.timings, args, std.sys.Clock.now()) }
     if args[0] == "replica" && !n.config.client { return success(n.raft.id) }
     if args[0] == "timeout-now" { return timeout_now(mut n, args)? }
     if args[0] == "pre-vote" || args[0] == "snapshot" || args[0] == "raft" {

@@ -60,27 +60,29 @@ test "membership cannot reuse the request ID of a committed or in-flight write" 
 }
 
 test "membership reservation outlives a full turnover of the write receipt ring" {
-    let n = fixture_node(discovery_fixture("7001", false))
-    raft_elect(mut n.raft)
-    let b = discovery_fixture("7002", false)
-    let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "held"])
-        else { assert false; return }
-    let voters: Vec<str> = [n.raft.id.clone(), replica_id(b)]
-    assert raft_change(mut n.raft, voters, .Some(req.key.clone())) == 2
-    let _ = replay(mut n)?
-    for i in 0..=RECEIPT_LIMIT {
-        assert apply(mut n.state, ["store", "put", "x", "value", "--request-id", "other-$i"]).ok
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        raft_elect(mut n.raft)
+        let b = discovery_fixture("7002", false)
+        let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "held"])
+            else { assert false; return }
+        let voters: Vec<str> = [n.raft.id.clone(), replica_id(b)]
+        assert raft_change(mut n.raft, voters, .Some(req.key.clone())) == 2
+        let _ = replay(mut n)?
+        for i in 0..=RECEIPT_LIMIT {
+            assert apply(mut n.state, ["store", "put", "x", "value", "--request-id", "other-$i"]).ok
+        }
+        assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-0")
+        let .Some(reply) = change_result(n, req.key) else { assert false; return }
+        assert !reply.ok && reply.body == CHANGE_PENDING
+        assert apply(mut n.state, ["store", "delete", "x", "--request-id", "held"]).body == REQUEST_CONFLICT
+        assert n.state.data.read("x").is_some()
+        for _ in 0..20 { raft_tick(mut n.raft) }
+        let _ = replay(mut n)?
+        let .Some(done) = change_result(n, req.key) else { assert false; return }
+        assert !done.ok && done.body == "membership change aborted"
+        assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-1")
     }
-    assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-0")
-    let .Some(reply) = change_result(n, req.key) else { assert false; return }
-    assert !reply.ok && reply.body == CHANGE_PENDING
-    assert apply(mut n.state, ["store", "delete", "x", "--request-id", "held"]).body == REQUEST_CONFLICT
-    assert n.state.data.read("x").is_some()
-    for _ in 0..20 { raft_tick(mut n.raft) }
-    let _ = replay(mut n)?
-    let .Some(done) = change_result(n, req.key) else { assert false; return }
-    assert !done.ok && done.body == "membership change aborted"
-    assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-1")
 }
 
 test "membership reserves its ID during admission, survives timeout and replays after compaction" {
@@ -115,7 +117,7 @@ test "membership reserves its ID during admission, survives timeout and replays 
         let _ = replay(mut n)?
         assert n.state.pending_change.is_none() && n.raft.voters == [replica_id(c)]
         let .Some(snapshot) = capture(n) else { assert false; return }
-        let prepared = prepare(c, snapshot)?
+        let prepared = prepare(c, move snapshot)?
         publish(mut n, move prepared)?
         std.sim.Disk.crash(0)
         assert recover(mut n)?.ok && n.raft.log.is_empty()

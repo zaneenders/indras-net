@@ -198,7 +198,7 @@ test "verification: lease fencing survives clock skew and abandoned attempts" (s
         let earlier = now - t.pick(1000) - 1
         if write_job(mut state, ["jobs", "finish", "k", "1", "$earlier", "succeeded", "early"]).ok { return false }
         let renewed = now + 1 + t.pick(8998)
-        if !write_job(mut state, ["jobs", "renew", "k", "1", "$renewed", "1", "1"]).ok { return false }
+        if !write_job(mut state, ["jobs", "renew", "k", "1", "$renewed", "1", "1", "1"]).ok { return false }
         let expiry = renewed + 9000
         if write_job(mut state, ["jobs", "expire", "k", "1", "$expiry", "1"]).ok { return false }
         if !write_job(mut state, ["jobs", "expire", "k", "1", "$expiry", "2"]).ok { return false }

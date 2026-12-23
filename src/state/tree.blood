@@ -1,0 +1,103 @@
+namespace indra
+
+@derive(std.Json, Eq)
+pub struct StoredValue { pub body: str, pub document: bool }
+
+@derive(std.Json, Eq)
+pub struct StateEntry { pub key: str, pub value: StoredValue }
+
+priv const INLINE_LIMIT: u64 = 4096
+
+@derive(std.Json, Eq)
+struct ValueSpan { offset: u64, length: u64, document: bool, digest: str }
+
+@derive(std.Json, Eq)
+enum ValueCell { Inline { value: StoredValue }, Body { span: ValueSpan } }
+
+// Only the local journal may bind spans to a particular generation. Paths
+// and offsets of the raw section never cross the wire in the state tree.
+@derive(Copy, Eq)
+priv struct ImageRef { index: u64, start: u64, size: u64 }
+struct StateTree { rows: std.BTreeMap<str, ValueCell>, source: Option<ImageRef> }
+
+@derive(Copy)
+priv struct ValueUnavailable {}
+
+fn ValueSpan.valid(span: ValueSpan, image: [u8]) -> bool {
+    span.offset <= image.len && span.length <= image.len - span.offset &&
+        file_digest(image[span.offset..span.offset + span.length]) == span.digest
+}
+
+fn ValueCell.resolve(cell: ValueCell, image: [u8]) -> StoredValue fails { ValueUnavailable } {
+    match cell {
+        .Inline { value } => value.clone(),
+        .Body { span } => {
+            if !span.valid(image) { fail ValueUnavailable {} }
+            let bytes = image[span.offset..span.offset + span.length]
+            let .Ok(body) = try std.text.from_utf8_slice(bytes) else { fail ValueUnavailable {} }
+            StoredValue { body: move body, document: span.document }
+        }
+    }
+}
+
+fn StateTree.empty() -> StateTree { StateTree { rows: std.BTreeMap.new(), source: .None } }
+
+fn StateTree.read(tree: StateTree, key: str) -> Option<view ValueCell> {
+    tree.rows.get_view(key)
+}
+
+fn StateTree.write(mut tree: StateTree, key: str, move value: StoredValue) {
+    tree.rows.insert(key.clone(), .Inline { value: move value })
+}
+
+fn StateTree.delete(mut tree: StateTree, key: str) -> bool {
+    tree.rows.remove(key).is_some()
+}
+
+// Snapshot the sorted rows directly. The decoder can rebuild the index one
+// row at a time without retaining a second vector or exposing tree internals.
+impl std.Json for StateTree {
+    fn to_json(tree: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, "{")
+        let first = true
+        tree.rows.for_each { key, value =>
+            if !first { std.json.put(mut out, mut at, ",") }
+            first = false
+            std.json.put_str(mut out, mut at, key)
+            std.json.put(mut out, mut at, ":")
+            std.Json.to_json(value, mut out, mut at)
+        }
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        std.Json.from_json_at<StateTree>(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let token = std.json.lex(bytes, mut at)
+        if token != .Open || depth >= std.json.MAX_DEPTH {
+            fail std.json.Bad { at, field: .None, expected: "state rows", found: token }
+        }
+        let tree = StateTree.empty()
+        at = std.json.skip_ws(bytes, at)
+        if at < bytes.len && bytes[at] == '}' { at += 1; return tree }
+        let prior = ""
+        loop {
+            let key = std.json.get_str(bytes, mut at)?
+            if !tree.rows.is_empty() && key <= prior {
+                fail std.json.Bad { at, field: .None, expected: "strictly ordered state keys", found: .Str }
+            }
+            let colon = std.json.lex(bytes, mut at)
+            if colon != .Colon { fail std.json.Bad { at, field: .None, expected: ":", found: colon } }
+            let value = std.Json.from_json_at<ValueCell>(bytes, mut at, depth + 1)?
+            tree.rows.insert(key.clone(), move value)
+            prior = move key
+            let next = std.json.lex(bytes, mut at)
+            if next == .Close { break }
+            if next != .Comma { fail std.json.Bad { at, field: .None, expected: "comma or closing brace", found: next } }
+        }
+        tree
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "state rows", found: .Missing }
+    }
+}

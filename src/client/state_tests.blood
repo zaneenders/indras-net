@@ -1,0 +1,86 @@
+namespace indra
+
+priv fn document_edit(keys: Vec<str>, reversed: bool) -> StoreBatch {
+    let fields = Map.new<str, Attribute>()
+    let nested = Map.new<str, Attribute>()
+    for key in keys {
+        fields.insert(key.clone(), .Text(key.clone()))
+        nested.insert(key.clone(), .Unsigned(std.u64.MAX))
+    }
+    let list: Vec<Attribute> = [.Null, .Map(move nested)]
+    if reversed { list.reverse() }
+    fields.insert("children", .List(move list))
+    let change = StoreBatch.new()
+    change.require("record", .None)
+    change.put("record", StoredValue.fields(fields))
+    change
+}
+
+priv fn submit_document(mut state: State, change: StoreBatch, id: RequestID) -> Reply {
+    let command: Vec<str> = ["store", "batch", std.json.encode(change)]
+    append_request_id(id, mut command)
+    apply(mut state, command)
+}
+
+test "typed retries preserve nested map order independence and list order significance" {
+    let state = new_state()
+    let initial = document_edit(["a", "b"], false)
+    let reordered = document_edit(["b", "a"], false)
+    let changed = document_edit(["b", "a"], true)
+    let id = RequestID.Session { name: "editor", sequence: 1 }
+    let first = submit_document(mut state, initial, id)
+    assert first.ok
+    let restored = std.json.decode<State>(std.json.encode(state))?
+    let retry = submit_document(mut restored, reordered, id)
+    assert retry.ok && retry.body == first.body && restored.revision == 1
+    assert (try state_result(submit_document(mut restored, changed, id))) is .Err(.RequestConflict)
+    assert (try state_result(submit_document(mut restored, reordered, .Id("another")))) is .Err(.ConditionFailed)
+}
+
+test "typed document attributes reject wrong types and preserve arbitrary bytes" {
+    let raw: Vec<u8> = [0, 255, 65, 128]
+    assert Attribute.bytes(raw).as_bytes()? == raw
+    assert (try Attribute.Bytes("!").as_bytes()) is .Err(.InvalidResponse)
+    assert (try Attribute.Text("string").as_bytes()) is .Err(.InvalidResponse)
+    assert (try StoredValue.text("{}").as_fields()) is .Err(.InvalidResponse)
+}
+
+test "client rejects out-of-range, unordered and stalled scan replies" {
+    let prior = StateCursor { queryDigest: "query", generation: 5, after: "b" }
+    let next = StateCursor { queryDigest: "query", generation: 5, after: "d" }
+    let c = StateEntry { key: "c", value: StoredValue.text("one") }
+    let d = StateEntry { key: "d", value: StoredValue.text("two") }
+    let page = StatePage { entries: [c.clone(), d.clone()], nextCursor: .Some(next.clone()) }
+    validate_page(page, "query", "a", "e", .Some(prior.clone()), 2)?
+    assert (try validate_page(page, "query", "a", "e", .Some(prior.clone()), 1)) is .Err(.InvalidResponse)
+    assert (try validate_page(page, "wrong", "a", "e", .Some(prior.clone()), 2)) is .Err(.InvalidResponse)
+    assert (try validate_page(page, "query", "a", "d", .Some(prior.clone()), 2)) is .Err(.InvalidResponse)
+    assert (try validate_page(page, "query", "a", "e", .Some(next.clone()), 2)) is .Err(.InvalidResponse)
+    next.generation = 6
+    page.nextCursor = .Some(next.clone())
+    assert (try validate_page(page, "query", "a", "e", .Some(prior.clone()), 2)) is .Err(.InvalidResponse)
+    page.nextCursor = .Some(prior.clone())
+    assert (try validate_page(page, "query", "a", "e", .None, 2)) is .Err(.InvalidResponse)
+    page.entries = []
+    assert (try validate_page(page, "query", "a", "e", .None, 2)) is .Err(.InvalidResponse)
+    page.entries = [d, c]
+    page.nextCursor = .None
+    assert (try validate_page(page, "query", "a", "e", .None, 2)) is .Err(.InvalidResponse)
+}
+
+test "application failures distinguish retryable transport, bounds, conflict and stale views" {
+    for reason in ["RPC failed for application socket", "leader unknown", "could not confirm read quorum", VALUE_UNAVAILABLE,
+        "commit unconfirmed, retry with the same request ID", "proposal refused"] {
+        assert (try state_result(failure(reason))) is .Err(.Unavailable)
+    }
+    assert (try state_result(failure("Sequence gap"))) is .Err(.SequenceGap)
+    assert (try state_result(failure("Sequence already processed"))) is .Err(.AlreadyProcessed)
+    assert (try state_result(failure("wrong cluster"))) is .Err(.WrongStore)
+    assert (try state_result(failure("invalidCursor"))) is .Err(.InvalidCursor)
+    assert (try state_result(failure("batchTooLarge"))) is .Err(.BatchTooLarge)
+    assert (try state_result(failure("snapshotChanged"))) is .Err(.SnapshotChanged)
+    assert (try state_result(failure("invalidRange"))) is .Err(.InvalidRange)
+    assert (try state_result(failure("invalidLimit"))) is .Err(.InvalidLimit)
+    assert (try state_result(failure("invalidKeys"))) is .Err(.InvalidKeys)
+    assert (try state_result(failure("queue full"))) is .Err(.Rejected("queue full"))
+}

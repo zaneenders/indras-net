@@ -1,0 +1,64 @@
+namespace indra
+
+@derive(std.Json)
+pub struct Cluster { pub nodes: Vec<Status>, pub unreachable: Vec<str> }
+
+priv fn status_rpc(scope_id: str, peer: str) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    exchange(scope_id, peer, ["status"], 500_000_000) ?? failure("RPC failed for $peer")
+}
+
+pub fn Client.peers(client: Client) -> Vec<str>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let body = state_result(client.request_at(client.peer, ["peers"]))?
+    let .Ok(nodes) = try std.json.decode<Vec<str>>(body) else { fail .InvalidResponse }
+    if nodes.is_empty() { fail .InvalidResponse }
+    let seen = Set.new<str>()
+    for peer in nodes {
+        if !valid_contact(peer) || !seen.insert(peer.clone()) { fail .InvalidResponse }
+    }
+    nodes
+}
+
+pub fn Client.discovery(client: Client) -> Vec<Member>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let body = state_result(client.request_at(client.peer, ["discovery"]))?
+    let .Ok(members) = try std.json.decode<Vec<Member>>(body) else { fail .InvalidResponse }
+    if members.is_empty() || members.len() > DISCOVERY_LIMIT || members[0].peer != client.peer { fail .InvalidResponse }
+    let seen = Set.new<str>()
+    for member in members {
+        if !valid_contact(member.peer) || !seen.insert(member.peer.clone()) ||
+            (member.state != "new" && swim_rank(member.state) == 0) { fail .InvalidResponse }
+    }
+    members
+}
+
+pub fn Client.status(client: Client) -> Status
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    let response = if client.socket.is_none() { status_rpc(client.scope_id, client.peer) }
+        else { client.request_at(client.peer, ["status"]) }
+    let body = state_result(move response)?
+    let .Ok(node) = try std.json.decode<Status>(body) else { fail .InvalidResponse }
+    if node.peer != client.peer || node.store.is_empty() || !valid_contact(node.bootstrap) { fail .InvalidResponse }
+    node
+}
+
+// Preserve roster order even when probes finish in a different order.
+pub fn Client.cluster(client: Client) -> Cluster
+    needs { SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { StateError } {
+    let peers = client.peers()?
+    let result = Cluster { nodes: [], unreachable: [] }
+    let start = 0u64
+    while start < peers.len() {
+        let count = std.num.min(peers.len() - start, 4)
+        let statuses = std.tasks.run_workers(count) { i => try client.at(peers[start + i]).status() }
+        for status in statuses {
+            match status {
+                .Ok(node) => result.nodes.push(node.clone()),
+                .Err(.Unavailable) => result.unreachable.push(peers[start].clone()),
+                .Err(error) => fail error.clone(),
+            }
+            start += 1
+        }
+    }
+    result
+}

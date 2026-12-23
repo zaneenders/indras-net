@@ -11,7 +11,8 @@ struct PendingMembership { key: ChangeKey, target: Vec<str> }
 
 @derive(std.Json)
 pub struct State {
-    data: Page,
+    data: StateTree,
+    data_generation: u64,
     catalog: Map<str, u64>,
     jobs: JobStore,
     queue_depths: Map<str, u64>,
@@ -29,7 +30,8 @@ pub struct State {
 
 pub fn new_state() -> State {
     State {
-        data: Page.empty(),
+        data: StateTree.empty(),
+        data_generation: 0,
         catalog: Map.new(),
         jobs: JobStore.new(),
         queue_depths: Map.new(),
@@ -58,23 +60,28 @@ fn parse_document(raw: str) -> Option<StoredValue> {
     .Some(StoredValue { body: v.encode(), document: true })
 }
 
-fn read_state(s: State, args: Vec<str>) -> Reply {
+priv const VALUE_UNAVAILABLE: str = "valueUnavailable"
+
+priv fn read_state(s: State, args: Vec<str>, scope_id: str, image: [u8]) -> Reply {
     if args.len() < 2 { return failure("Expected a store or jobs command") }
     if args[0] == "jobs" { return read_jobs(s, args) }
     if args[0] == "catalog" && args.len() == 3 && args[1] == "get" {
         let .Some(copies) = s.catalog.get_cloned(args[2]) else { return failure("Unknown blob") }
         return success("$copies")
     }
+    if args[0] == "store" && args[1] == "values" { return state_values(s, args, image) }
+    if args[0] == "store" && args[1] == "scan" { return state_scan(s, args, scope_id, image) }
     if args[0] != "store" || args[1] != "get" ||
         (args.len() != 3 && !(args.len() == 4 && args[3] == "--json")) {
         return failure("Expected store get KEY [--json]")
     }
-    let .Some(value) = s.data.read(args[2]) else { return failure("Key not found") }
+    let .Some(cell) = s.data.read(args[2]) else { return failure("Key not found") }
+    let .Ok(value) = try cell.resolve(image) else { return failure(VALUE_UNAVAILABLE) }
     if args.len() == 4 && !value.document { return success(std.json.encode(value.body)) }
     success(value.body)
 }
 
-fn write_state(mut s: State, args: Vec<str>, id: str) -> Reply {
+priv fn write_state(mut s: State, args: Vec<str>, id: str, image: [u8]) -> Reply fails { ValueUnavailable } {
     if args[0] == "jobs" { return write_job(mut s, args) }
     if args[0] == "catalog" {
         if args.len() != 4 { return failure("Expected catalog put DIGEST COPIES") }
@@ -87,11 +94,12 @@ fn write_state(mut s: State, args: Vec<str>, id: str) -> Reply {
     let receipt = "index=${s.revision} request_id=$id"
     if args[1] == "batch" {
         if args.len() != 3 { return failure("Expected store batch JSON") }
-        return write_batch(mut s, args[2], receipt)
+        return write_batch(mut s, args[2], receipt, image)?
     }
     if args[1] == "delete" {
         if args.len() != 3 { return failure("Expected store delete KEY") }
         let removed = s.data.delete(args[2])
+        if removed { s.data_generation = s.revision }
         return success("$receipt removed=$removed")
     }
     if args.len() != 4 && !(args.len() == 5 && args[4] == "--json") {
@@ -105,13 +113,20 @@ fn write_state(mut s: State, args: Vec<str>, id: str) -> Reply {
     } else {
         s.data.write(args[2], StoredValue { body: args[3].clone(), document: false })
     }
+    s.data_generation = s.revision
     success(receipt)
 }
 
-// The same command stream must produce the same receipts on replay, including
-// failed preconditions. All time observations come from the committed command.
+// Public in-memory states own all their values. Replicas use the same pure
+// command logic with bytes borrowed from their immutable checkpoint.
 pub fn apply(mut s: State, args: Vec<str>) -> Reply {
-    if !is_write(args) { return read_state(s, args) }
+    if !is_write(args) { return read_state(s, args, "", b"") }
+    apply_write(mut s, args, b"") ?? failure(VALUE_UNAVAILABLE)
+}
+
+// The same command stream must produce the same receipts on replay, including
+// failed preconditions. A storage fault must never become a recorded outcome.
+priv fn apply_write(mut s: State, args: Vec<str>, image: [u8]) -> Reply fails { ValueUnavailable } {
     let n = args.len()
     if n < 4 { return failure("Expected --request-id ID") }
     let end = if n >= 5 && args[n - 1] == "--json" &&
@@ -119,10 +134,11 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     let sequenced = end >= 6 && args[end - 4] == "--session" && args[end - 2] == "--sequence"
     let id = args[end - 1].clone()
     let cut = end - 2
+    let seq = 0u64
     if sequenced {
         cut = end - 4
         let session = args[cut + 1]
-        let seq = std.num.parse_u64(id) ?? 0
+        seq = std.num.parse_u64(id) ?? 0
         if session.is_empty() || session.len() > 128 || seq == 0 { return failure("Invalid session or sequence") }
         let high = s.sessions.get_cloned(session) ?? 0
         id = "session:$session:$seq"
@@ -130,7 +146,6 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
         if seq > high {
             if seq - high != 1 { return failure("Sequence gap") }
             if high == 0 && s.sessions.len() >= 4096 { return failure("Session capacity reached") }
-            s.sessions.insert(session.clone(), seq)
         }
     } else if args[end - 2] != "--request-id" || id.is_empty() || id.starts_with("session:") {
         return failure("Expected --request-id ID or --session NAME --sequence N")
@@ -140,8 +155,11 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     let command = std.json.encode(operation)
     if s.pending_change is .Some(pending) && pending.key.id == id { return failure(REQUEST_CONFLICT) }
     if saved_result(s, id, command) is .Some(reply) { return move reply }
-    s.revision = s.revision + 1
-    let reply = write_state(mut s, operation, id)
+    let prior = s.revision
+    errdefer { s.revision = prior }
+    s.revision = prior + 1
+    let reply = write_state(mut s, operation, id, image)?
+    if sequenced { s.sessions.insert(args[cut + 1].clone(), seq) }
     save_result(mut s, id, move command, move reply)
 }
 

@@ -1,0 +1,57 @@
+namespace indra
+
+pub struct Client { pub scope_id: str, pub peer: str, priv socket: Option<str> }
+
+pub fn Client.direct(scope_id: str, peer: str) -> Client {
+    Client { scope_id: scope_id.clone(), peer: peer.clone(), socket: .None }
+}
+
+pub fn Client.at(client: Client, host: str) -> Client {
+    Client { scope_id: client.scope_id.clone(), peer: host.clone(), socket: client.socket.clone() }
+}
+
+pub fn Client.connect(peer: str, store: str) -> Client
+    needs { std.sys.Net, std.sys.Clock } fails { StateError } {
+    let .Some(id) = identify(peer) else { fail .Unavailable }
+    if id.store != store { fail .WrongStore }
+    let scope_id = file_digest(std.json.encode(id))
+    let reply = rpc(scope_id, peer, ["status"])
+    if !reply.ok { fail .Unavailable }
+    let .Ok(node) = try std.json.decode<Status>(reply.body) else { fail .InvalidResponse }
+    if node.store != store || node.bootstrap != id.genesis || !valid_contact(node.peer) { fail .InvalidResponse }
+    Client.direct(scope_id, node.peer)
+}
+
+pub fn Client.request(client: Client, args: Vec<str>) -> Reply needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    if client.socket is .Some(path) { return application_rpc(path, client.scope_id, client.peer, args) }
+    routed(client.scope_id, client.peer, args)
+}
+
+pub fn Client.request_at(client: Client, host: str, args: Vec<str>) -> Reply needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    if client.socket is .Some(path) { return application_rpc(path, client.scope_id, host, args) }
+    rpc(client.scope_id, host, args)
+}
+
+priv fn transient_response(reason: str) -> bool {
+    reason.starts_with("RPC failed") || reason.starts_with("leader unknown") ||
+        reason.starts_with("redirect ") || reason.starts_with("no active Raft") ||
+        reason.starts_with("proposal refused") || reason.contains("quorum") || reason.contains("unconfirmed")
+}
+
+@derive(std.Show)
+pub enum StateError {
+    Unavailable, WrongStore, InvalidResponse, InvalidLimit, InvalidKeys, InvalidRange,
+    InvalidCursor, SnapshotChanged, BatchTooLarge, ConditionFailed, RequestConflict,
+    SequenceGap, AlreadyProcessed, Rejected { reason: str },
+}
+
+pub fn Client.local(path: str, store: str) -> Client
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    if !path.starts_with("/") { fail .Unavailable }
+    let reply = application_rpc(path, "", "", ["identity"])
+    if !reply.ok { fail .Unavailable }
+    let .Ok(id) = try std.json.decode<ApplicationIdentity>(reply.body) else { fail .InvalidResponse }
+    if store != id.store { fail .WrongStore }
+    if !file_id(id.scope_id) || !valid_contact(id.peer) { fail .InvalidResponse }
+    Client { peer: move id.peer, scope_id: move id.scope_id, socket: .Some(path.clone()) }
+}

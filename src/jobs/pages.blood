@@ -1,0 +1,37 @@
+namespace indra
+
+pub const JOB_PAGE_LIMIT: u64 = 100
+
+@derive(std.Json)
+pub struct JobSummary {
+    pub id: str, pub name: str, pub version: u64,
+    pub state: str, pub attempts: u64, pub eligibleAt: u64, pub expiresAt: u64,
+    pub stage: u8, pub progress: u64, pub lastAdvancedAt: Option<u64>,
+}
+
+@derive(std.Json)
+pub struct JobPage { pub entries: Vec<JobSummary>, pub next: Option<str> }
+
+@derive(Copy)
+priv struct JobPageFull {}
+
+priv fn collect_jobs(store: JobStore, queue: str, after: str, limit: u64, mut page: JobPage) fails { JobPageFull } {
+    let .Some(ids) = store.index.by_queue.get_view(queue) else { return }
+    ids.for_each_range(.Excluded(after.clone()), .Unbounded) { id =>
+        if page.entries.len() == limit { fail JobPageFull {} }
+        let .Some(job) = store.get_view(id) else { return }
+        page.entries.push(JobSummary {
+            id: id.clone(), name: job.submission.name.clone(), version: job.submission.version,
+            state: job.state.clone(), attempts: job.attempts, eligibleAt: job.eligibleAt,
+            expiresAt: job.expiresAt, stage: job.stage, progress: job.progress, lastAdvancedAt: job.lastAdvancedAt,
+        })
+    }
+}
+
+priv fn jobs_page(store: JobStore, queue: str, after: str, limit: u64) -> JobPage {
+    let page = JobPage { entries: [], next: .None }
+    if (try collect_jobs(store, queue, after, limit, mut page)).is_err() {
+        page.next = .Some(page.entries[limit - 1].id.clone())
+    }
+    page
+}

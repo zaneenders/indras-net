@@ -1,0 +1,47 @@
+namespace indra
+
+// Stages are part of a job's versioned wire format. IDs can be sparse,
+// including zero, and must be listed in strictly increasing order.
+@derive(std.Json, Eq, Copy)
+pub struct JobStageTimeout { pub stage: u8, pub milliseconds: u64 }
+
+@derive(std.Json, Eq)
+pub enum JobAttemptPolicy {
+    FixedTimeout { milliseconds: u64 },
+    WhileProgressing { startWithin: u64, stallAfter: Vec<JobStageTimeout> },
+}
+
+priv fn valid_window(ms: u64) -> bool {
+    // Keep the same positive whole-millisecond range as the Swift policy.
+    ms > 0 && ms <= std.i64.MAX.to_u64()
+}
+
+pub fn JobAttemptPolicy.valid(policy: JobAttemptPolicy) -> bool {
+    match policy {
+        .FixedTimeout(ms) => valid_window(ms),
+        .WhileProgressing { startWithin, stallAfter } => {
+            if !valid_window(startWithin) || stallAfter.is_empty() || stallAfter.len() > 256 { return false }
+            for i in 0..stallAfter.len() {
+                if !valid_window(stallAfter[i].milliseconds) ||
+                    (i > 0 && stallAfter[i].stage <= stallAfter[i - 1].stage) { return false }
+            }
+            true
+        }
+    }
+}
+
+pub fn JobAttemptPolicy.initial_ms(policy: JobAttemptPolicy) -> u64 {
+    match policy {
+        .FixedTimeout(ms) => ms,
+        .WhileProgressing { startWithin, .. } => startWithin,
+    }
+}
+
+pub fn JobAttemptPolicy.stall_ms(policy: JobAttemptPolicy, stage: u8) -> Option<u64> {
+    let .WhileProgressing { stallAfter, .. } = policy else { return .None }
+    for entry in stallAfter {
+        if entry.stage == stage { return .Some(entry.milliseconds) }
+        if entry.stage > stage { break }
+    }
+    .None
+}

@@ -176,7 +176,8 @@ priv layer AdmissionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Dis
         for _ in 0..5 {
             if (try raft_exchange(mut n.raft, mut other)).is_err() { fail wire_error(.Invalid) }
             persist(mut n)?
-            if (try replay(mut n)).is_err() { fail wire_error(.Invalid) }
+            let replayed: Option<Reply> = try replay(mut n)
+            if replayed.is_none() { fail wire_error(.Invalid) }
             if n.state.receipts.contains("admit") { published.set(true); return }
         }
         fail wire_error(.Invalid)

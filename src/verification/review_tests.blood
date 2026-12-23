@@ -51,7 +51,7 @@ test "review: a lagging voter makes progress across checkpoints" {
                     let _ = raft_submit(mut a.raft, std.json.encode(args))
                 }
                 raft_exchange(mut a.raft, mut other)?
-                let chunk = snapshot_chunk(a, replica_id(target))
+                let chunk = snapshot_chunk(a, replica_id(target))?
                 let reply = receive_snapshot(mut b, chunk)?
                 let ack = std.json.decode<SnapshotAck>(reply.body)?
                 snapshot_reply(mut a, replica_id(target), chunk, ack)

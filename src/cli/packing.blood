@@ -1,0 +1,91 @@
+namespace indra
+
+fn order_request(id: str, input: str) -> Vec<str> {
+    let key = "orders/$id"
+    let batch = StoreBatch {
+        conditions: [StoreRow { key: key.clone(), value: .None, document: false }],
+        writes: [StoreRow { key, value: .Some("accepted"), document: false }],
+        jobs: [Submission {
+            id: id.clone(), queue: "pack", name: "packing-slip", version: 2, input: input.clone(),
+            maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000,
+            notBefore: 0, attemptPolicy: .WhileProgressing {
+                startWithin: 9000, stallAfter: [JobStageTimeout { stage: 1, milliseconds: 9000 }],
+            },
+        }],
+    }
+    ["store", "batch", std.json.encode(batch), "--request-id", "order-$id"]
+}
+
+pub fn pack(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
+    if args.len() != 3 || args[1].is_empty() || args[2].is_empty() {
+        return failure("Expected pack JOB_ID INPUT")
+    }
+    routed(scope_id, peer, order_request(args[1], args[2]))
+}
+
+priv layer Packing: JobHandler needs { std.sys.Clock } {
+    fn run(context: JobContext) -> JobOutcome {
+        for step in 1u64..=2u64 {
+            if !context.report(1, step) { return .Retryable("lease-lost") }
+            std.sys.Clock.sleep(std.time.millis(4000))
+        }
+        .Succeeded("${context.worker} packed ${context.input} for order ${context.id}")
+    }
+}
+
+priv fn pack_orders(pool: Worker) -> Reply
+    needs { SocketDial, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let result = provide { Packing } { try pool.poll() }
+    let events = match move result {
+        .Ok(events) => events,
+        .Err(error) => return failure(std.text.show(error)),
+    }
+    let output: Vec<str> = []
+    let ok = true
+    for event in events {
+        match event {
+            .Err(.Contended) => (),
+            .Err(error) => {
+                output.push(std.text.show(error))
+                ok = false
+            },
+            .Ok(.Expired(id)) => output.push("expired $id"),
+            .Ok(.Finished { outcome, .. }) => {
+                let (kind, value) = job_result(outcome)
+                if kind != "succeeded" { ok = false }
+                output.push(move value)
+            }
+        }
+    }
+    Reply { ok, body: std.text.join(output, "\n") }
+}
+
+pub fn worker(scope_id: str, peer: str, args: Vec<str>) -> Reply
+    needs { SocketDial, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let queue = option(args, "--queue", "pack")
+    let name = option(args, "--name", peer)
+    let slots = job_number(option(args, "--slots", "1")) ?? 0
+    if slots == 0 || slots > LEASE_LIMIT { return failure("Expected 1 to $LEASE_LIMIT worker slots") }
+    if queue.is_empty() || name.is_empty() || name.len() > 128 { return failure("Expected queue and worker names") }
+    let queues: Vec<str> = if args.contains("--queues") { option(args, "--queues", "").split(",") } else { [queue] }
+    if queues.is_empty() || queues.any({ q => q.is_empty() || q.len() > 128 }) {
+        return failure("Expected nonempty queue names of up to 128 bytes")
+    }
+    let pool = Worker {
+        client: Client.direct(scope_id, peer), name, max_concurrent: slots,
+        definition: JobDefinition { queue: "", name: "packing-slip", version: 2 },
+    }
+    let cursor = 0u64
+    loop {
+        let result = success("")
+        for _ in 0..queues.len() {
+            pool.definition.queue = queues[cursor].clone()
+            cursor = (cursor + 1) % queues.len()
+            result = pack_orders(pool)
+            if !result.ok || !result.body.is_empty() { break }
+        }
+        if args.contains("--once") || std.tasks.scope_cancelled() { return result }
+        if !result.body.is_empty() { std.sys.Stdio.eprintln(result.body) }
+        if !result.ok || result.body.is_empty() { std.sys.Clock.sleep(std.time.millis(1000)) }
+    }
+}

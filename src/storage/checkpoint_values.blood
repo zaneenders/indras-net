@@ -1,0 +1,98 @@
+namespace indra
+
+// The first line is compact JSON. If any body is spilled, an LF and the
+// concatenated raw UTF-8 bodies follow, in the same order as the sorted index.
+priv fn decode_checkpoint(bytes: [u8]) -> Snapshot fails { std.json.Bad } {
+    let end = std.bytes.find_byte_opt(bytes, '\n') ?? bytes.len
+    let snap = std.json.decode_bytes<Snapshot>(bytes[0..end])?
+    let start = if end < bytes.len { end + 1 } else { end }
+    let raw = bytes[start..bytes.len]
+    let offset = 0u64
+    let valid = true
+    snap.state.data.rows.for_each { _, cell =>
+        match cell {
+            .Inline { value } => if value.body.len() > INLINE_LIMIT { valid = false },
+            .Body { span } => {
+                if span.offset != offset || span.length <= INLINE_LIMIT || !span.valid(raw) ||
+                    !std.bytes.is_valid_utf8(raw[span.offset..span.offset + span.length]) {
+                    valid = false
+                } else { offset += span.length }
+            }
+        }
+    }
+    if !valid || offset != raw.len || (start != end && offset == 0) { fail raft_bad() }
+    if offset > 0 {
+        snap.state.data.source = .Some(ImageRef { index: snap.base.index, start, size: bytes.len })
+    }
+    snap
+}
+
+priv fn map_values(c: Config, tree: StateTree) -> std.ReadMap needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(source) = tree.source else { return std.ReadMap.empty() }
+    let path = segment_path(c, source.index, 0)
+    let image = map_checkpoint(path)?
+    if image.len() != source.size || source.start > source.size {
+        std.ReadMap.close(move image) ?? ()
+        fail std.sys.IoError { kind: .Invalid, path }
+    }
+    move image
+}
+
+priv fn value_start(tree: StateTree) -> u64 {
+    if tree.source is .Some(source) { return source.start }
+    0
+}
+
+// Verify each still-backed row before any mutation or rename. Its location in
+// the new image can shift when rows preceding it were deleted.
+priv fn compatible_source(tree: StateTree, prepared: Prepared) -> bool {
+    if tree.source != prepared.source { return false }
+    if tree.source.is_none() { return true }
+    let next = 0u64
+    let valid = true
+    tree.rows.for_each { key, cell =>
+        if cell is .Body { span } {
+            while next < prepared.spills.len() && prepared.spills[next].key < key { next += 1 }
+            if next == prepared.spills.len() || prepared.spills[next].key != key { valid = false }
+            else {
+                let replacement = prepared.spills[next].span
+                if span.digest != replacement.digest || span.length != replacement.length ||
+                    span.document != replacement.document { valid = false }
+            }
+        }
+    }
+    valid
+}
+
+// Writes after capture may delete a row or replace it with a new inline
+// value. A matching payload with the same type can use the captured bytes.
+priv fn rebind_values(mut s: State, prepared: Prepared) -> u64 {
+    s.data.source = .None
+    if prepared.spills.is_empty() { return 0 }
+    let released = 0u64
+    let last = prepared.spills[prepared.spills.len() - 1].span
+    let start = prepared.bytes - (last.offset + last.length)
+    for row in prepared.spills {
+        let .Some(cell) = s.data.read(row.key) else { continue }
+        if cell is .Inline { value } {
+            if value.document != row.span.document || value.body.len() != row.span.length ||
+                file_digest(value.body) != row.span.digest { continue }
+            released += row.span.length
+        }
+        s.data.rows.insert(row.key.clone(), .Body { span: row.span.clone() })
+        if s.data.source.is_none() {
+            s.data.source = .Some(ImageRef { index: prepared.base.index, start, size: prepared.bytes })
+        }
+    }
+    released
+}
+
+priv fn read_live(n: Node, args: Vec<str>) -> Reply needs { std.sys.Fs } {
+    let scope_id = binding(n.config)
+    if n.state.data.source.is_none() || args.len() < 2 || args[0] != "store" {
+        return read_state(n.state, args, scope_id, b"")
+    }
+    let .Ok(image) = try map_values(n.config, n.state.data) else { return failure(VALUE_UNAVAILABLE) }
+    defer { std.ReadMap.close(move image) ?? () }
+    read_state(n.state, args, scope_id, image.view_of()[value_start(n.state.data)..image.len()])
+}

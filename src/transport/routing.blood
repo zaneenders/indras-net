@@ -1,0 +1,18 @@
+namespace indra
+
+pub fn routed(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    let current = peer.clone()
+    let response = rpc(scope_id, peer, args)
+    for _ in 0..3 {
+        if response.ok || !response.body.starts_with("redirect ") { break }
+        let target = response.body.split(" ")
+        if target.len() != 2 || !valid_peer(target[1]) { break }
+        current = target[1].clone()
+        response = rpc(scope_id, current, args)
+    }
+    if !response.ok && response.body == CHANGE_PENDING && args.len() >= 2 && args[0] == "store" &&
+        (args[1] == "add-node" || args[1] == "drop-node") {
+        return await_change(scope_id, current, args)
+    }
+    response
+}

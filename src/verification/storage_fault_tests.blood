@@ -151,11 +151,14 @@ priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Di
         let n = fixture_node(c)
         raft_elect(mut n.raft)
         let _ = raft_submit(mut n.raft, std.json.encode(order_request("before", "books")))
-        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        let put: Vec<str> = ["store", "put", "large", std.text.repeat("x", INLINE_LIMIT + 1), "--request-id", "write"]
+        let _ = raft_submit(mut n.raft, std.json.encode(put))
+        for _ in 3..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
         persist(mut n)?
-        if (try replay(mut n)).is_err() { fail std.sys.IoError { kind: .Invalid, path: c.directory.clone() } }
+        let replayed: Option<Reply> = try replay(mut n)
+        if replayed.is_none() { fail std.sys.IoError { kind: .Invalid, path: c.directory.clone() } }
         let .Some(snap) = capture(n) else { fail std.sys.IoError { kind: .Invalid, path: staged(c) } }
-        let _ = prepare(c, snap)?
+        let _ = prepare(c, move snap)?
         let _ = raft_submit(mut n.raft, std.json.encode(order_request("after", "shoes")))
         persist(mut n)?
         std.sim.Disk.faults(std.sim.SimFsFaults {
@@ -170,10 +173,16 @@ priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Di
         let result = recover(mut n) ?? failure("invalid journal")
         if !result.ok { fail std.sys.IoError { kind: .Invalid, path: c.directory.clone() } }
         let data = std.sys.Fs.read_text(staged(c)) ?? ""
-        let .Ok(snap) = try std.json.decode<Snapshot>(data) else {
+        let .Ok(snap) = try decode_checkpoint(data) else {
             fail std.sys.IoError { kind: .Invalid, path: staged(c) }
         }
-        publish(mut n, Prepared { base: move snap.base, digest: file_digest(data), data: move data })?
+        let .Some(.Body { span }) = snap.state.data.read("large") else {
+            fail std.sys.IoError { kind: .Invalid, path: staged(c) }
+        }
+        let spills: Vec<Spill> = [Spill { key: "large", span: span.clone() }]
+        publish(mut n, Prepared {
+            source: .None, spills: move spills, base: move snap.base, digest: file_digest(data), bytes: data.len(),
+        })?
     }
 
     fn verify() -> bool fails { std.sys.IoError } {
@@ -182,7 +191,8 @@ priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Di
         let result = recover(mut n) ?? failure("invalid journal")
         if !result.ok || n.raft.commit != CHECKPOINT_INTERVAL + 1 || n.applied != n.raft.commit { return false }
         if n.raft.base.index != 0 && n.raft.base.index != CHECKPOINT_INTERVAL { return false }
-        if n.state.jobs.len() != 2 || n.state.receipts.len() != 2 { return false }
+        if n.state.jobs.len() != 2 || n.state.receipts.len() != 3 { return false }
+        if read_live(n, ["store", "get", "large"]).body != std.text.repeat("x", INLINE_LIMIT + 1) { return false }
         if !apply(mut n.state, order_request("before", "books")).ok ||
             !apply(mut n.state, order_request("after", "shoes")).ok { return false }
         // The scheduler must see both the replayed suffix and the checkpoint.
@@ -201,6 +211,80 @@ test "storage: every cut around checkpoint publication retains the acknowledged 
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0 && sweep.checks() > sweep.edges() * 2
+        assert sweep.passed()
+    }
+}
+
+priv layer InstallCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    let acknowledged: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+
+    fn setup() fails { std.sys.IoError } {
+        acknowledged.set(false)
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let _ = raft_submit(mut n.raft, std.json.encode(order_request("first", "books")))
+        persist(mut n)?
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: true,
+        })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        let restored = recover(mut n) ?? failure("invalid journal")
+        if !restored.ok { fail std.sys.IoError { kind: .Invalid, path: n.config.directory.clone() } }
+        let state = n.state.clone()
+        let _ = apply(mut state, order_request("next", "shoes"))
+        let base = Base { index: 3, term: 2, voters: [n.raft.id.clone()], retired: [] }
+        let raw = std.json.encode(Snapshot { base, state })
+        let cut = raw.len() / 2
+        let piece = SnapshotChunk {
+            leader: "leader", term: 2, index: 3, digest: file_digest(raw),
+            offset: 0, total: raw.len(), data: std.enc.base64_str(raw[0..cut], .Standard),
+        }
+        let first = receive_snapshot(mut n, piece)?
+        let .Ok(progress) = try std.json.decode<SnapshotAck>(first.body) else {
+            fail std.sys.IoError { kind: .Invalid, path: incoming_path(n.config) }
+        }
+        if progress.installed || progress.next != cut {
+            fail std.sys.IoError { kind: .Invalid, path: incoming_path(n.config) }
+        }
+        piece.offset = cut
+        piece.data = std.enc.base64_str(raw[cut..raw.len()], .Standard)
+        let last = receive_snapshot(mut n, piece)?
+        let .Ok(ack) = try std.json.decode<SnapshotAck>(last.body) else {
+            fail std.sys.IoError { kind: .Invalid, path: incoming_path(n.config) }
+        }
+        if !ack.installed { fail std.sys.IoError { kind: .Invalid, path: incoming_path(n.config) } }
+        acknowledged.set(true)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let restored = recover(mut n) ?? failure("invalid journal")
+        if !restored.ok || n.applied != n.raft.commit || n.state.data_generation != n.applied ||
+            !n.state.jobs.contains("first") || !n.state.receipts.contains("order-first") ||
+            n.state.data.read("orders/first").is_none() || std.sys.Fs.exists(incoming_path(c))? {
+            return false
+        }
+        let installed = n.raft.base.index == 3
+        if acknowledged.get() && !installed { return false }
+        if installed {
+            if n.raft.commit != 3 { return false }
+        } else if n.raft.commit != 2 || n.raft.base.index != 0 { return false }
+        n.state.jobs.contains("next") == installed && n.state.receipts.contains("order-next") == installed &&
+            n.state.data.read("orders/next").is_some() == installed
+    }
+}
+
+test "storage: every crash during snapshot receipt keeps an entire committed generation" {
+    provide { std.sim.SimDisk, std.sys.SimFs, InstallCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
         assert sweep.passed()
     }
 }

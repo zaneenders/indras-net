@@ -1,0 +1,412 @@
+namespace indra
+
+priv shareable service WorkerProbe {
+    fn drop_reply(operation: str)
+    fn calls() -> u64
+    fn observations() -> u64
+    fn started()
+}
+
+priv struct WorkerFixture {
+    state: State,
+    drop: str,
+    calls: u64,
+    observed: u64,
+}
+
+// Use the real state machine under a single writer, with a leader clock far
+// ahead of the worker and one injectable lost response after commit.
+priv layer MemoryJobs: WorkerStore, WorkerProbe needs { std.sys.Clock } {
+    let data: Mutex<WorkerFixture> = Mutex.new(WorkerFixture { state: new_state(), drop: "", calls: 0, observed: 0 })
+
+    fn drop_reply(operation: str) { data.with { mut value => value.drop = operation.clone() } }
+    fn calls() -> u64 { data.with { value => value.calls } }
+    fn observations() -> u64 { data.with { value => value.observed } }
+    fn started() { data.with { mut value => value.calls += 1 } }
+
+    fn request(args: Vec<str>) -> Reply {
+        if args[0] == "worker-presence" {
+            data.with { mut value => value.observed += 1 }
+            return failure("telemetry offline")
+        }
+        if args == ["jobs", "time"] { return success("${1_000_000 + std.sys.Clock.now() / 1_000_000}") }
+        data.with { mut value =>
+            let reply = apply(mut value.state, args)
+            if reply.ok && value.drop == args[1] {
+                value.drop = ""
+                return failure("RPC failed after committing write")
+            }
+            reply
+        }
+    }
+}
+
+priv layer VideoHandler: JobHandler needs { WorkerProbe, WorkerStore, std.sys.Clock } {
+    fn run(context: JobContext) -> JobOutcome {
+        WorkerProbe.started()
+        if context.input == "fixed" {
+            if context.report(1, 1) { return .Permanent("fixed job allowed progress") }
+            return .Succeeded("repeated")
+        }
+        if context.input == "short" {
+            if context.report(7, 1) || !context.report(0, 0) { return .Permanent("invalid stages") }
+            return .Succeeded("stage zero")
+        }
+        if context.input == "retry" && context.attempt == 1 { return .Retryable("busy") }
+        if context.input == "broken" { return .Permanent("invalid-source") }
+        if context.input == "stalled" { std.sys.Clock.sleep(std.time.seconds(16)) }
+        if context.input == "long-video" {
+            for step in 1..=8 {
+                if !context.report(1, step) { return .Retryable("lost-lease") }
+                std.sys.Clock.sleep(std.time.seconds(5))
+            }
+        }
+        if context.input == "cancel" {
+            let now = WorkerStore.request(["jobs", "time"])
+            let _ = WorkerStore.request(["jobs", "cancel", context.id.clone(), now.body.clone(), "--request-id", "cancel"])
+        }
+        if context.input == "huge" {
+            let text = "x"
+            while text.len() <= JOB_RESULT_BYTES { text.push(text.clone()) }
+            return .Succeeded(move text)
+        }
+        if !context.report(1, 99) || !context.report(2, 0) || !context.report(1, 100) ||
+            !context.report(2, 5) || !context.report(2, 4) { return .Retryable("lost-lease") }
+        .Succeeded("transcoded ${context.id} on attempt ${context.attempt}")
+    }
+}
+
+priv fn video_pool(slots: u64) -> Worker {
+    Worker {
+        client: Client.direct("local", "127.0.0.1:1"),
+        definition: JobDefinition { queue: "workspace.video", name: "transcode", version: 4 },
+        name: "media", max_concurrent: slots,
+    }
+}
+
+priv fn video_job(id: str, input: str, timeout: u64) -> Submission {
+    Submission {
+        id: id.clone(), queue: "workspace.video", name: "transcode", version: 4, input: input.clone(),
+        maximumAttempts: 3, initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1_000_000,
+        attemptPolicy: .WhileProgressing {
+            startWithin: timeout, stallAfter: [
+                JobStageTimeout { stage: 0, milliseconds: timeout },
+                JobStageTimeout { stage: 1, milliseconds: timeout },
+                JobStageTimeout { stage: 2, milliseconds: timeout },
+            ],
+        },
+    }
+}
+
+priv fn submit_video(job: Submission) -> bool needs { WorkerStore } {
+    WorkerStore.request(["jobs", "enqueue", std.json.encode(job), "--request-id", "enqueue-${job.id}"]).ok
+}
+
+priv fn video_status(id: str) -> Job needs { WorkerStore } fails { JobError } {
+    decode_job(WorkerStore.request(["jobs", "show", id.clone()]))?
+}
+
+@tag("deterministic")
+test "worker: long attempts keep advertising without depending on observation replies" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        assert submit_video(video_job("long", "long-video", 60_000))
+        let result = poll_slots(video_pool(1))?
+        assert result.len() == 1 && result[0].is_ok()
+        assert WorkerProbe.observations() >= 4 && WorkerProbe.calls() == 1
+        assert video_status("long")?.state == "succeeded"
+        let stopped = WorkerProbe.observations()
+        std.sys.Clock.sleep(std.time.seconds(30))
+        assert WorkerProbe.observations() == stopped
+    }
+}
+
+@tag("deterministic")
+test "worker: lost claim, progress and completion replies replay exact request IDs" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        for operation in ["claim", "renew", "finish"] {
+            assert submit_video(video_job(operation, "ok", 60_000))
+            WorkerProbe.drop_reply(operation)
+            let result = poll_slots(pool)?
+            assert result.len() == 1 && result[0].is_ok()
+            let job = video_status(operation)?
+            assert job.state == "succeeded" && job.attempts == 1
+            assert job.history[0].result == "transcoded $operation on attempt 1"
+            assert job.progress == 5 && job.stage == 2 && job.lastAdvancedAt.is_some()
+            assert job.history[0].startedAt >= 1_000_000
+        }
+        assert WorkerProbe.calls() == 3 && poll_slots(pool)?.is_empty()
+    }
+}
+
+@tag("deterministic")
+test "worker: fixed attempts reject reports and stage zero can shorten the confirmed lease" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        let fixed = video_job("fixed", "fixed", 15_000)
+        fixed.attemptPolicy = .FixedTimeout(15_000)
+        assert submit_video(fixed)
+        assert poll_slots(pool)?[0] is .Ok(.Finished { outcome: .Succeeded("repeated"), .. })
+        let repeat = video_status("fixed")?
+        assert repeat.lastAdvancedAt.is_none() && repeat.deadline == repeat.history[0].startedAt + 15_000
+        let video = video_job("short", "short", 300_000)
+        video.attemptPolicy = .WhileProgressing {
+            startWithin: 300_000, stallAfter: [JobStageTimeout { stage: 0, milliseconds: 10 }],
+        }
+        assert submit_video(video)
+        assert poll_slots(pool)?[0] is .Ok(.Finished { outcome: .Succeeded("stage zero"), .. })
+        let short = video_status("short")?
+        assert short.lastAdvancedAt.is_some() && short.deadline == short.expiresAt && short.revision == 2
+        assert short.lastAdvancedAt == .Some(short.deadline - 10)
+        video.id = "lost"
+        assert submit_video(video)
+        WorkerProbe.drop_reply("renew")
+        assert poll_slots(pool)?[0] is .Err(.LeaseLost)
+        let lost = video_status("lost")?
+        assert lost.state == "running" && lost.revision == 2 && lost.history[0].result.is_empty()
+        assert lost.lastAdvancedAt == .Some(lost.expiresAt - 10)
+        assert poll_slots(pool)?[0] is .Ok(.Expired("lost"))
+    }
+}
+
+test "worker: parallel slots respect queue limits and skip other definitions" {
+    provide { std.sys.Host, std.tasks.PoolTasks, MemoryJobs, VideoHandler } {
+        let pool = video_pool(4)
+        let other = video_job("000", "other", 60_000)
+        other.version = 3
+        assert submit_video(other)
+        for id in ["c", "e", "a", "b", "d"] { assert submit_video(video_job(id, "ok", 60_000)) }
+        assert WorkerStore.request(["jobs", "limit", "workspace.video", "2", "--request-id", "limit"]).ok
+        for count in [2u64, 2, 1, 0] {
+            let result = poll_slots(pool)?
+            assert result.len() == count
+            for activity in result { assert activity.is_ok() }
+        }
+        assert WorkerProbe.calls() == 5
+        assert video_status("000")?.state == "queued"
+        for id in ["a", "b", "c", "d", "e"] {
+            let job = video_status(id)?
+            assert job.state == "succeeded" && job.attempts == 1
+        }
+    }
+}
+
+@tag("deterministic")
+test "worker: delayed claim receipt never starts a stale handler" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        assert submit_video(video_job("late", "ok", 20))
+        WorkerProbe.drop_reply("claim")
+        let first = poll_slots(pool)?
+        assert first.len() == 1 && first[0] is .Err(.LeaseLost)
+        assert WorkerProbe.calls() == 0
+        let recovery = poll_slots(pool)?
+        assert recovery.len() == 1 && recovery[0] is .Ok(.Expired("late"))
+        assert poll_slots(pool)?.is_empty()
+        std.sys.Clock.sleep(std.time.millis(100))
+        let retry = poll_slots(pool)?
+        assert retry.len() == 1 && retry[0].is_ok()
+        let job = video_status("late")?
+        assert job.attempts == 2 && job.state == "succeeded" && WorkerProbe.calls() == 1
+        assert job.history[0].outcome == "leaseExpired" && job.history[1].outcome == "succeeded"
+    }
+}
+
+@tag("deterministic")
+test "worker: a scheduler pause longer than the lease discards an unconfirmed result" {
+    // Advance the application clock without running any intervening timers.
+    provide { std.sys.Clock.Test, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        assert submit_video(video_job("paused", "stalled", 60_000))
+        let result = poll_slots(pool)?
+        assert result.len() == 1 && result[0] is .Err(.LeaseLost)
+        assert video_status("paused")?.history[0].result.is_empty()
+        assert poll_slots(pool)?[0] is .Ok(.Expired("paused"))
+    }
+}
+
+@tag("deterministic")
+test "worker: timeout and cancellation discard in-flight handler results" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        assert submit_video(video_job("stalled", "stalled", 10_000))
+        let stale = poll_slots(pool)?
+        assert stale.len() == 1 && stale[0] is .Err(.LeaseLost)
+        assert video_status("stalled")?.state == "running"
+        assert poll_slots(pool)?[0] is .Ok(.Expired("stalled"))
+        assert submit_video(video_job("cancelled", "cancel", 60_000))
+        let cancelled = poll_slots(pool)?
+        assert cancelled.len() == 1 && cancelled[0].is_err()
+        let job = video_status("cancelled")?
+        assert job.state == "cancelled" && job.history[0].result.is_empty()
+        assert WorkerProbe.calls() == 2
+    }
+}
+
+@tag("deterministic")
+test "worker: retries are delayed and permanent or oversized results close their attempt" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        for input in ["broken", "huge", "retry"] {
+            assert submit_video(video_job(input, input, 60_000))
+            assert poll_slots(pool)?[0].is_ok()
+        }
+        let broken = video_status("broken")?
+        assert broken.state == "failed" && broken.history[0].result == "invalid-source"
+        let huge = video_status("huge")?
+        assert huge.state == "failed" && huge.history[0].result == "result-too-large"
+        let waiting = video_status("retry")?
+        assert waiting.state == "queued" && waiting.history[0].result == "busy"
+        std.sys.Clock.sleep(std.time.millis(99))
+        assert poll_slots(pool)?.is_empty()
+        std.sys.Clock.sleep(std.time.millis(1))
+        assert poll_slots(pool)?[0].is_ok()
+        let done = video_status("retry")?
+        assert done.attempts == 2 && done.history[1].result == "transcoded retry on attempt 2"
+        assert WorkerProbe.calls() == 4
+    }
+}
+
+test "worker: queue pages are bounded and ordered across restore and cancellation" {
+    let s = new_state()
+    for i in 0..104 {
+        assert enqueue(mut s, [video_job("j-${103 - i}", "private", 60_000)]).ok
+    }
+    let other = video_job("wrong", "private", 60_000)
+    other.queue = "elsewhere"
+    assert enqueue(mut s, [other]).ok
+    assert write_job(mut s, ["jobs", "cancel", "j-0", "1"]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    assert !read_jobs(s, ["jobs", "page", "workspace.video", "", "0"]).ok
+    assert !read_jobs(s, ["jobs", "page", "workspace.video", "", "101"]).ok
+    let first = read_jobs(s, ["jobs", "page", "workspace.video", "", "100"])
+    assert first.ok && !first.body.contains("private")
+    let page = std.json.decode<JobPage>(first.body)?
+    assert page.entries.len() == 100 && page.entries[0].state == "cancelled"
+    for i in 1..100 { assert page.entries[i - 1].id < page.entries[i].id }
+    let .Some(after) = page.next else { assert false; return }
+    assert after == page.entries[99].id
+    let second = read_jobs(s, ["jobs", "page", "workspace.video", after.clone(), "4"])
+    let tail = std.json.decode<JobPage>(second.body)?
+    assert tail.entries.len() == 4 && tail.next.is_none()
+    assert tail.entries[0].id > after && tail.entries[3].id == "j-99"
+}
+
+test "worker: only advancing progress extends a deadline and the next attempt starts clean" {
+    let s = new_state()
+    assert enqueue(mut s, [video_job("short", "ok", 1000)]).ok
+    assert write_job(mut s, ["jobs", "claim", "short", "0", "1000000", "worker"]).ok
+    assert write_job(mut s, ["jobs", "renew", "short", "1", "1000500", "1", "8", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "short", "1", "1000600", "2", "8", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "short", "1", "1000900", "2", "9", "0"]).ok
+    let first = s.jobs.records.get("short")?
+    assert first.deadline == 1_001_500 && first.revision == 2 && first.lastAdvancedAt == .Some(1_000_500)
+    assert write_job(mut s, ["jobs", "renew", "short", "1", "1001000", "2", "0", "2"]).ok
+    let next = s.jobs.records.get("short")?
+    assert next.deadline == 1_002_000 && next.revision == 3 && next.stage == 2 && next.progress == 0
+    assert !write_job(mut s, ["jobs", "expire", "short", "1", "1002000", "2"]).ok
+    assert write_job(mut s, ["jobs", "expire", "short", "1", "1002000", "3"]).ok
+    assert write_job(mut s, ["jobs", "claim", "short", "1", "1002100", "worker"]).ok
+    let retry = s.jobs.records.get("short")?
+    assert retry.lastAdvancedAt.is_none() && retry.stage == 0 && retry.progress == 0 && retry.revision == 1
+    assert !write_job(mut s, ["jobs", "finish", "short", "1", "1002101", "succeeded", "late"]).ok
+}
+
+
+test "worker: snapshot recovery validates retained attempts, running leases and queue counters" {
+    let s = new_state()
+    let submission = video_job("again", "retry", 1000)
+    submission.maximumAttempts = 18
+    submission.initialRetryDelay = 0
+    assert enqueue(mut s, [submission, video_job("another", "ok", 1000)]).ok
+    for i in 0..17 {
+        assert write_job(mut s, ["jobs", "claim", "again", "$i", "1000000", "worker"]).ok
+        assert write_job(mut s, ["jobs", "finish", "again", "${i + 1}", "1000000", "retryable", "busy"]).ok
+    }
+    assert write_job(mut s, ["jobs", "claim", "again", "17", "1000000", "worker"]).ok
+    assert write_job(mut s, ["jobs", "claim", "another", "0", "1000000", "other"]).ok
+    assert write_job(mut s, ["jobs", "limit", "workspace.video", "1"]).ok
+    assert write_job(mut s, ["jobs", "renew", "another", "1", "1000090", "1", "88", "2"]).ok
+    assert !write_job(mut s, ["jobs", "renew", "another", "1", "1000089", "2", "99", "2"]).ok
+    assert !write_job(mut s, ["jobs", "cancel", "another", "1000089"]).ok
+    assert !write_job(mut s, ["jobs", "finish", "another", "1", "1000089", "succeeded", "done"]).ok
+    let recovered = std.json.decode<State>(std.json.encode(s))?
+    assert valid_job_counts(recovered)
+    let active = recovered.jobs.records.get("again")?
+    assert active.history.len() == 16 && active.history[0].number == 3 && active.history[15].number == 18
+    recovered.leases = 1
+    assert !valid_job_counts(recovered)
+    recovered.leases = 2
+    recovered.queue_leases.insert("workspace.video", 1)
+    assert !valid_job_counts(recovered)
+    recovered.queue_leases.insert("workspace.video", 2)
+    recovered.queue_depths.insert("workspace.video", 1)
+    assert !valid_job_counts(recovered)
+    active.history = []
+    s.jobs.records.insert("again", move active)
+    assert (try std.json.decode<State>(std.json.encode(s))).is_err()
+}
+
+test "worker: malformed slot counts and invalid definitions do not contact the daemon" {
+    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks, Packing } {
+        for slots in [0u64, LEASE_LIMIT + 1] {
+            let invalid = video_pool(slots)
+            assert (try invalid.poll()) is .Err(.InvalidWorker)
+        }
+        let valid = video_pool(1)
+        valid.definition.name = ""
+        assert (try valid.poll()) is .Err(.InvalidWorker)
+        valid.definition.name = "job"
+        valid.name = ""
+        assert (try valid.poll()) is .Err(.InvalidWorker)
+        assert (try valid.client.jobs_page("queue", "", 0)) is .Err(.InvalidLimit)
+        assert (try valid.client.jobs_page("queue", "", 101)) is .Err(.InvalidLimit)
+    }
+}
+
+
+@tag("deterministic")
+test "worker: racing claims run one handler even after a lost reply" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let worker = video_pool(1)
+        let other = video_pool(1)
+        other.name = "other"
+        assert submit_video(video_job("race", "ok", 60_000))
+        let response = WorkerStore.request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "1"])
+        let offers = std.json.decode<Vec<JobOffer>>(response.body)?
+        assert offers.len() == 1
+        WorkerProbe.drop_reply("claim")
+        scope {
+            let a = fork { try process_offer(worker, offers[0]) }
+            let b = fork { try process_offer(other, offers[0]) }
+            let left = a.join_ok()
+            let right = b.join_ok()
+            assert (left.is_ok() && right is .Err(.Contended)) || (right.is_ok() && left is .Err(.Contended))
+        }
+        let job = video_status("race")?
+        assert WorkerProbe.calls() == 1 && job.state == "succeeded" && job.attempts == 1
+    }
+}
+
+@tag("deterministic")
+test "worker: competing polls fence the loser and never run the same offer twice" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(2)
+        assert submit_video(video_job("retry", "retry", 60_000))
+        assert submit_video(video_job("succeed", "ok", 60_000))
+        let response = WorkerStore.request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "2"])
+        let earlier = std.json.decode<Vec<JobOffer>>(response.body)?
+        assert earlier.len() == 2
+        let winner = poll_slots(pool)?
+        assert winner.len() == 2 && winner[0].is_ok() && winner[1].is_ok()
+        std.sys.Clock.sleep(std.time.millis(100))
+        for offer in earlier { assert (try process_offer(pool, offer)) is .Err(.Contended) }
+        assert WorkerProbe.calls() == 2
+        let retry = poll_slots(pool)?
+        assert retry.len() == 1 && retry[0].is_ok()
+        assert WorkerProbe.calls() == 3 && video_status("retry")?.attempts == 2
+        assert video_status("succeed")?.attempts == 1
+    }
+}

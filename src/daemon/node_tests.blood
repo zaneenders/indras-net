@@ -18,7 +18,7 @@ test "configuration is exclusive and rejects overlapping service roots" {
 }
 
 test "recover a durable command and its receipt after a restart" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let config = demo_config(tmp.path(), "single", "")?
@@ -58,7 +58,7 @@ test "recover a durable command and its receipt after a restart" {
         assert before == n.raft.log.len()
         assert !handle(mut n, ["raft", "other-store", "{}"])?.ok
         durable(path, std.sys.Fs.read_text(path)?.replace("original", "tampered"))?
-        assert serve(config, n.config_path)?.body == "replica checksum mismatch"
+        assert serve(config, n.config_path, "")?.body == "replica checksum mismatch"
     }
 }
 

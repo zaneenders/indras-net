@@ -1,0 +1,7 @@
+Package {
+    name: "workspace"
+    src: "src"
+    entry: "workspace.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "indra", allow_ffi: true }]
+}

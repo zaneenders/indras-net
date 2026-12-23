@@ -101,10 +101,14 @@ fn respond(move fd: std.os.Fd, response: Reply) needs { std.sys.Net, std.sys.Clo
 
 fn file_loop(queue: std.sync.Channel<FileWork>, config: Config)
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let uploads = new_owned_transfers()
     loop {
-        let work = try { queue.recv()? } catch { std.sync.ChannelClosed { .. } => return }
-        match move work {
-            .Request { fd, args } => respond(move fd, file_server(config.blob, config.shared, [], args)),
+        match move queue.recv_timeout(30_000_000_000) {
+            .Err(.Closed) => return,
+            .Err(.Timeout) => expire_owned(mut uploads, config.blob, std.sys.Clock.now()),
+            .Ok(.Request { fd, args }) => {
+                respond(move fd, file_server(config.blob, config.shared, config.peer, mut uploads, args))
+            },
         }
     }
 }
@@ -188,7 +192,7 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
     let swim = open_swim(n.config)?
     defer close_swim(move swim)
     let buffered = 0u64
-    let started: Option<u64> = .None
+    let started: Option<CheckpointStart> = .None
     while true {
         tick(mut n)?
         swim_tick(mut n, mut swim, mut out)
@@ -267,11 +271,12 @@ fn discard_incoming(move item: Incoming) needs { std.sys.Net } {
     match move item { .Frame { fd, .. } => std.sys.Net.close_quiet(move fd) }
 }
 
-fn serve(c: Config, config_path: str) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+fn serve(c: Config, config_path: str, application: str) -> Reply
+    needs { SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
-    if !c.blob.is_empty() { std.sys.Fs.make_dir_all(c.blob)? }
     if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
+    let owned = open_owned_storage(c)?
+    defer close_owned_storage(move owned)
     let n = Node {
         timings: new_timings(), journal: new_journal(),
         config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
@@ -279,7 +284,7 @@ fn serve(c: Config, config_path: str) -> Reply
     }
     restore_members(mut n)
     if c.client {
-        event_loop(mut n)?
+        run_service(mut n, application)?
         return success("stopped")
     }
     std.sys.Fs.make_dir_all(c.directory)?
@@ -290,6 +295,6 @@ fn serve(c: Config, config_path: str) -> Reply
     n.timings.recovery = std.sys.Clock.now() - n.started
     if !recovered.ok { return recovered }
     if n.raft.voters.len() > 1 { reset_election(mut n)? }
-    event_loop(mut n)?
+    run_service(mut n, application)?
     success("stopped")
 }

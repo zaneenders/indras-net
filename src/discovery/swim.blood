@@ -6,9 +6,9 @@ const SWIM_HELPERS: u64 = 3
 const SWIM_MAX_HEALTH: u64 = 4
 
 @derive(std.Json, Copy)
-struct SwimStats {
-    probes: u64, direct_acks: u64, indirect: u64, indirect_acks: u64,
-    relays: u64, missed: u64, refutations: u64, health: u64,
+pub struct SwimStats {
+    pub probes: u64, pub direct_acks: u64, pub indirect: u64, pub indirect_acks: u64,
+    pub relays: u64, pub missed: u64, pub refutations: u64, pub health: u64,
 }
 
 struct Suspicion {

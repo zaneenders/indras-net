@@ -1,0 +1,26 @@
+namespace indra
+
+priv fn usage() -> str {
+    std.text.join([
+        "indra demo [--check]",
+        "indra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]",
+        "indra daemon [--application-socket /private/app.sock]",
+        "Use a private socket directory and separate --replica-directory, --blob-directory and --setu-directory roots.",
+        "indra config check | configure | health | status | nodes | services | monitor | ping IP:PORT",
+        "indra configure [--seed IP:PORT ... | --clear-seeds] [--probe-interval-milliseconds N] [--request-timeout-milliseconds N]",
+        "indra discovery | join IP:PORT | retire IP:PORT ...",
+        "indra store status | get KEY | values KEYS_JSON | scan LOWER UPPER LIMIT [CURSOR_JSON]",
+        "Read up to 100 keys or scan [LOWER, UPPER) in pages of 1 to 100. Restart a scan on snapshotChanged.",
+        "indra store put KEY VALUE | delete KEY | batch BATCH_JSON",
+        "Append --request-id ID or --session NAME --sequence N to each store write.",
+        "indra store transfer IP:PORT",
+        "indra store add-node IP:PORT [--replace OLD] --request-id ID",
+        "indra store drop-node IP:PORT ... --request-id ID",
+        "indra pack JOB_ID INPUT | worker [--once] [--slots N] [--name NAME] [--queue NAME]",
+        "indra jobs list --queue NAME | show ID | dead --queue NAME | page QUEUE AFTER LIMIT",
+        "indra jobs cancel ID TIME_MS --request-id ID | limit QUEUE N --request-id ID",
+        "indra blob put PATH [--copies N] | get DIGEST --bytes SIZE --output PATH | replicas DIGEST | repair DIGEST | inventory IP:PORT",
+        "indra setu list | send PATH | get NAME --output PATH",
+        "Use --config PATH or INDRA_CONFIG to select a node, or --endpoint IP:PORT to connect directly.",
+    ], "\n")
+}

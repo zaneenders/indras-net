@@ -1,10 +1,6 @@
 namespace indra
 
-fn usage() -> str {
-    "indra demo [--check]\nindra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]\nindra daemon | config check | configure | health | status | nodes | services | monitor | ping IP:PORT\nindra configure [--seed IP:PORT ... | --clear-seeds] [--probe-interval-milliseconds N] [--request-timeout-milliseconds N]\nindra discovery | join IP:PORT | retire IP:PORT ...\nindra store status | get KEY | put KEY VALUE --request-id ID | delete KEY --request-id ID | transfer IP:PORT\nindra store add-node IP:PORT [--replace OLD] --request-id ID\nindra store drop-node IP:PORT ... --request-id ID\nindra pack JOB_ID INPUT | worker [--once]\nindra jobs list --queue NAME | show ID | dead --queue NAME | cancel ID TIME_MS --request-id ID | limit QUEUE N --request-id ID\nindra blob put PATH | get DIGEST --bytes SIZE --output PATH\nindra setu list | send PATH | get NAME --output PATH\nUse --config PATH or INDRA_CONFIG to select a node, or --endpoint IP:PORT to connect directly."
-}
-
-fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { SocketDial, std.tasks.Tasks, std.sys.Random, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args[0] == "worker" { return worker(scope_id, peer, args) }
     if args[0] == "pack" { return pack(scope_id, peer, args) }
     if args[0] == "monitor" || args[0] == "nodes" || args[0] == "services" {
@@ -29,25 +25,8 @@ fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net
     routed(scope_id, peer, args)
 }
 
-pub fn routed(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
-    let current = peer.clone()
-    let response = rpc(scope_id, peer, args)
-    for _ in 0..3 {
-        if response.ok || !response.body.starts_with("redirect ") { break }
-        let target = response.body.split(" ")
-        if target.len() != 2 || !valid_peer(target[1]) { break }
-        current = target[1].clone()
-        response = rpc(scope_id, current, args)
-    }
-    if !response.ok && response.body == CHANGE_PENDING && args.len() >= 2 && args[0] == "store" &&
-        (args[1] == "add-node" || args[1] == "drop-node") {
-        return await_change(scope_id, current, args)
-    }
-    response
-}
-
-fn run(args: Vec<str>) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+priv fn run(args: Vec<str>) -> Reply
+    needs { SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if args.is_empty() || args.contains("--help") { return success(usage()) }
     if args[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
@@ -73,16 +52,22 @@ fn run(args: Vec<str>) -> Reply
     }
     if cmd[0] == "init" { return initialize(path, cmd)? }
     let config = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
-    if !valid_config(config) { return failure("invalid config at $path") }
+    if !valid_config(config, path) { return failure("invalid config at $path") }
     if cmd[0] == "config" && (cmd.get(1) ?? "") == "check" { return success(std.json.encode(config)) }
     if cmd[0] == "configure" { return configure(path, mut config, cmd)? }
-    if cmd[0] == "daemon" { return serve(config, path)? }
+    if cmd[0] == "daemon" {
+        if cmd.len() == 1 { return serve(config, path, std.sys.Env.var("INDRA_APPLICATION_SOCKET") ?? "")? }
+        if cmd.len() != 3 || cmd[1] != "--application-socket" || !cmd[2].starts_with("/") {
+            return failure("expected daemon [--application-socket /absolute/app.sock]")
+        }
+        return serve(config, path, cmd[2])?
+    }
     remote(binding(config), config.peer, cmd)
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
-    let reply = try { provide { std.tasks.PoolTasks } { run(std.os.args())? } } catch {
+    let reply = try { provide { LocalSockets, std.tasks.PoolTasks } { run(std.os.args())? } } catch {
         std.sys.IoError { kind, path } => failure("I/O error ${std.text.show(kind)} at $path"),
         std.Malformed { .. } => failure("invalid address or text"),
         std.json.Bad { at, expected, .. } => failure("invalid JSON at $at, expected $expected"),
