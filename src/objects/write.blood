@@ -1,0 +1,113 @@
+namespace indra
+
+priv fn allocate_object(ref: ObjectRef) -> ObjectPlacement needs { Blobs } fails { ObjectError } {
+    let peers = try { Blobs.storage_peers()? } catch { e => fail ObjectError.State(e) }
+    let locations: Vec<OwnedBlobRef> = []
+    let seen = Set.new<str>()
+    for host in peers {
+        if !seen.insert(host.clone()) { continue }
+        let result = try Blobs.owned_reference(host, ref.version, ref.sha256, ref.byte_count)
+        if result is .Ok(location) { locations.push(location.clone()) }
+        if locations.len() == ref.copies { return ObjectPlacement { ref: ref.clone(), locations } }
+    }
+    fail .InsufficientReplicas
+}
+
+priv enum ObjectUpload {
+    File { path: str },
+    Replica { source: OwnedBlobRef, expected: ObjectPlacement },
+}
+
+priv fn object_put(root: str, name: str, source: str, copies: u64, id: RequestID)
+    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    let key = object_key(name)?
+    if copies == 0 || copies > OBJECT_MAX_COPIES { fail .InvalidCopies }
+    let info = try { file_info(source, "")? } catch {
+        std.sys.IoError { kind, path } => fail ObjectError.Local { kind, path },
+    }
+    object_write(root, key, info.sha256, info.byteCount, copies, id, .File(source.clone()))?
+}
+
+// Reserve directory identities before sending bytes. An identical retry
+// must resume those allocations even if discovery has since changed.
+priv fn reserve_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ref: ObjectRef, id: RequestID,
+    input: ObjectUpload) needs { Store, Blobs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    if rows.receipt.is_some() && id is .Id(_) { fail .State(.RequestConflict) }
+    let previous: Option<ObjectPlacement> = .None
+    if rows.pending is .Some(value) {
+        let prior = decode_intent(value)?
+        // Repair may supersede another interrupted repair, never a user upload.
+        if input is .Replica { .. } && !prior.repair { fail .Conflict }
+        previous = .Some(move prior.placement)
+    }
+    if input is .Replica { expected, .. } &&
+        rows.current != .Some(StoredValue.text(std.json.encode(expected))) { fail .Conflict }
+    let intent = ObjectIntent {
+        placement: allocate_object(ref)?, started_ms: leader_millis(), repair: input is .Replica { .. },
+    }
+    let batch = object_batch(op, rows)
+    if previous is .Some(old) { retire_object(root, old, mut batch) }
+    batch.put(op.pending, StoredValue.text(std.json.encode(intent)))
+    batch.put(op.receipt, StoredValue.text("started/${op.version}"))
+    object_commit(batch, id)?
+    if previous is .Some(old) { release_object(root, old) ?? () }
+}
+
+priv fn publish_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, item: ObjectPlacement)
+    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    let batch = object_batch(op, rows)
+    let done = StoredValue.text("done/${op.version}")
+    batch.put(op.current, StoredValue.text(std.json.encode(item)))
+    batch.put(op.receipt, done.clone())
+    batch.delete(op.pending)
+    let previous: Option<ObjectPlacement> = .None
+    if rows.current is .Some(value) {
+        let old = decode_placement(value)?
+        retire_object(root, old, mut batch)
+        previous = .Some(move old)
+    }
+    try { object_commit(batch, object_id()?)? } catch {
+        ObjectError.Conflict => {
+            if object_snapshot(op)?.receipt == .Some(done) { return }
+            fail .Superseded
+        },
+        _ => ?,
+    }
+    if previous is .Some(old) { release_object(root, old) ?? () }
+}
+
+priv fn object_write(root: str, key: str, sha256: str, byte_count: u64, copies: u64, id: RequestID, input: ObjectUpload)
+    -> ObjectRef needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    let op = object_operation(root, key, id, sha256, copies)
+    let ref = ObjectRef { version: op.version.clone(), sha256: sha256.clone(), byte_count, copies }
+    let rows = object_snapshot(op)?
+    let done = StoredValue.text("done/${op.version}")
+    let started = StoredValue.text("started/${op.version}")
+    if rows.receipt == .Some(done.clone()) { return ref }
+    if rows.receipt != .Some(started.clone()) {
+        try { reserve_object(root, op, rows, ref, id, input)? } catch {
+            ObjectError.State(.RequestConflict) => {
+                // Concurrent identical callers can sample different clocks.
+                let saved = object_snapshot(op)?
+                if saved.receipt == .Some(done.clone()) { return ref }
+                if saved.receipt != .Some(started.clone()) { fail .State(.RequestConflict) }
+            },
+            _ => ?,
+        }
+        rows = object_snapshot(op)?
+        if rows.receipt == .Some(done) { return ref }
+    }
+    let .Some(value) = rows.pending else { fail .Superseded }
+    let intent = decode_intent(value)?
+    if intent.placement.ref != ref || rows.receipt != .Some(started) { fail .Superseded }
+    for r in intent.placement.locations {
+        try {
+            match input {
+                .File(path) => Blobs.owned_put(r, path, { _ => true })?,
+                .Replica { source, .. } => copy_owned_object(source, r)?,
+            }
+        } catch { e => fail .Blob(e) }
+    }
+    publish_object(root, op, rows, intent.placement)?
+    ref
+}

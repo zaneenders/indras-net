@@ -92,7 +92,7 @@ fn demo_membership(leader: Config, b: str, c: str) -> Reply needs { std.sys.Net,
         return failure("missing final replica status")
     }
     if !current.stable || current.voters != remaining { return failure("retry changed membership") }
-    success("verified checkpoint transfer, application socket, records, scans, owned blobs, SWIM recovery, files, failover, atomic completion retry, packing job, restart, leadership transfer and membership receipts")
+    success("verified checkpoint transfer, application socket, records, scans, replicated objects, owned blobs, SWIM recovery, files, failover, atomic completion retry, packing job, restart, leadership transfer and membership receipts")
 }
 
 // Close immediately after sending the completion. Check the edit independently

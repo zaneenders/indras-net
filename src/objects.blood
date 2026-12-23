@@ -1,0 +1,75 @@
+namespace indra
+
+// A version identifies a particular publication, even for identical content.
+@derive(std.Json, Eq)
+pub struct ObjectRef {
+    pub version: str,
+    pub sha256: str,
+    pub byte_count: u64,
+    pub copies: u64,
+}
+
+pub enum ObjectError {
+    InvalidKey, InvalidCopies, InvalidRecord, NotFound, TooLarge, InsufficientReplicas,
+    Conflict, Superseded, NoHealthyReplica, Random,
+    State { error: StateError },
+    Blob { error: OwnedBlobError },
+    Local { kind: std.sys.IoKind, path: str },
+}
+
+pub const OBJECT_MAX_COPIES: u64 = 16
+
+pub struct ObjectSweep {
+    pub next: Option<str>,
+    pub deferred: u64,
+}
+
+pub shareable service Objects {
+    fn put(key: str, source: str, copies: u64, id: RequestID) -> ObjectRef fails { ObjectError }
+    fn head(key: str) -> Option<ObjectRef> fails { ObjectError }
+    fn get(key: str, output: str, max_bytes: u64) -> ObjectRef fails { ObjectError }
+    fn delete(key: str, id: RequestID) fails { ObjectError }
+    fn repair(key: str) -> ObjectRef fails { ObjectError }
+    // Use a Unix millisecond cutoff, or zero to keep pending uploads.
+    // Resume at next, then revisit deferred releases on the next pass.
+    fn sweep(after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep fails { ObjectError }
+}
+
+pub layer ObjectStore(namespace_id: str): Objects
+    needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    let root: str = object_root(namespace_id)?
+
+    fn put(key: str, source: str, copies: u64, id: RequestID) -> ObjectRef fails { ObjectError } {
+        object_put(root, key, source, copies, id)?
+    }
+    fn head(key: str) -> Option<ObjectRef> fails { ObjectError } {
+        let current = object_current(root, object_key(key)?)?
+        if current is .Some(item) { return .Some(item.ref.clone()) }
+        .None
+    }
+    fn get(key: str, output: str, max_bytes: u64) -> ObjectRef fails { ObjectError } {
+        let .Some(item) = object_current(root, object_key(key)?)? else { fail .NotFound }
+        if item.ref.byte_count > max_bytes { fail .TooLarge }
+        let last = OwnedBlobError.Missing
+        for location in item.locations {
+            let result = try Blobs.owned_get(location, output, { _ => true })
+            match result {
+                .Ok(_) => { return item.ref.clone() },
+                .Err(error) => {
+                    if error is .Local { .. } { fail .Blob(error.clone()) }
+                    last = error.clone()
+                },
+            }
+        }
+        fail .Blob(move last)
+    }
+    fn delete(key: str, id: RequestID) fails { ObjectError } {
+        object_delete(root, object_key(key)?, id)?
+    }
+    fn repair(key: str) -> ObjectRef fails { ObjectError } {
+        object_repair(root, object_key(key)?)?
+    }
+    fn sweep(after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep fails { ObjectError } {
+        object_sweep(root, after, limit, expire_before_ms)?
+    }
+}

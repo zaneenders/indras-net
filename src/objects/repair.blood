@@ -1,0 +1,30 @@
+namespace indra
+
+priv fn object_repair(root: str, key: str) -> ObjectRef
+    needs { Store, Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ObjectError } {
+    let .Some(item) = object_current(root, key)? else { fail .NotFound }
+    let source: Option<OwnedBlobRef> = .None
+    let missing: Vec<OwnedBlobRef> = []
+    let replace = false
+    for location in item.locations {
+        let status = try Blobs.owned_present(location)
+        match status {
+            .Ok(true) => { source = .Some(location.clone()) },
+            .Ok(false) => missing.push(location.clone()),
+            .Err(_) => { replace = true },
+        }
+    }
+    let .Some(r) = source else { fail .NoHealthyReplica }
+    // A missing file on the original storage can be filled in place. Release
+    // fences a concurrent delete even if the transfer is already in flight.
+    if !replace {
+        for target in missing {
+            try { copy_owned_object(r, target)? } catch { e => fail .Blob(e) }
+        }
+        return item.ref.clone()
+    }
+    // A changed directory, corrupt file or released allocation needs a fresh
+    // placement. Compare the original publication again before reserving it.
+    object_write(root, key, item.ref.sha256, item.ref.byte_count, item.ref.copies, object_id()?,
+        .Replica { source: r, expected: item.clone() })?
+}

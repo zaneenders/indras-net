@@ -66,7 +66,8 @@ priv fn check_records(client: Client) -> Reply
 }
 
 priv fn demo_application(root: str, peer: str) -> Reply
-    needs { SocketDial, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { StateError, OwnedBlobError, std.sys.IoError } {
+    needs { SocketDial, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { StateError, OwnedBlobError, ObjectError, std.sys.IoError } {
     let client = Client.local("$root/beta.sock", root)?
     let view = provide { Remote(client) } {
         if Store.value("notes/2")?.is_some() { return failure("lost deletion after checkpoint") }
@@ -103,6 +104,12 @@ priv fn demo_application(root: str, peer: str) -> Reply
     if !(restricted is .Err(.Rejected("application operation denied"))) {
         return failure("application socket bypassed blob catalog restrictions")
     }
+    provide { Remote(client), ObjectStore("media") } {
+        let ref = Objects.put("attachment", "$root/sample", 3, .Id("upload-attachment"))?
+        if ref.sha256 != digest || Objects.repair("attachment")? != ref {
+            return failure("incomplete object placement")
+        }
+    }
     let batch = workspace_save()
     let id = RequestID.Id("save-item")
     let receipt = client.commit(batch, id)?
@@ -118,9 +125,17 @@ priv fn demo_application(root: str, peer: str) -> Reply
 }
 
 priv fn demo_recover_application(root: str, receipt: str) -> Reply
-    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock }
-    fails { StateError, JobError, OwnedBlobError, std.sys.IoError } {
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random }
+    fails { StateError, JobError, OwnedBlobError, ObjectError, std.sys.IoError } {
     let client = Client.local("$root/alpha.sock", root)?
+    provide { Remote(client), ObjectStore("media") } {
+        let ref = Objects.get("attachment", "$root/attachment", FILE_CHUNK)?
+        if ref.copies != 3 || std.sys.Fs.read("$root/attachment")? != std.sys.Fs.read("$root/sample")? {
+            return failure("object lost after failover")
+        }
+        Objects.delete("attachment", .Id("delete-attachment"))?
+        if Objects.head("attachment")?.is_some() { return failure("object still published") }
+    }
     if client.commit(workspace_save(), .Id("save-item"))? != receipt { return failure("lost application receipt") }
     let def = JobDefinition { queue: "repeat", name: "generate", version: 1 }
     let .Some(job) = client.job_status(def, "repeat-1")? else { return failure("lost enqueued job") }

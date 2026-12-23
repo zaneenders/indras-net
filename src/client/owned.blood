@@ -107,6 +107,20 @@ pub fn Blobs.owned_put(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
     }
 }
 
+priv fn read_owned_chunk(r: OwnedBlobRef, encoded: str, at: u64) -> Vec<u8>
+    needs { Blobs } fails { OwnedBlobError } {
+    let chunk = owned_response(Blobs.blob_request(r.host, ["files", "owned", "read", encoded.clone(), "$at"]))?
+    let .Ok(.Some(data)) = try decode_chunk(chunk, at, r.byte_count) else { fail .InvalidResponse }
+    move data
+}
+
+priv fn copy_owned_object(source: OwnedBlobRef, target: OwnedBlobRef) needs { Blobs } fails { OwnedBlobError } {
+    let encoded = std.json.encode(source)
+    Blobs.owned_put_from(target, |at: u64, _limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
+        try read_owned_chunk(source, encoded, at)
+    }, { _ => true })?
+}
+
 pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
     needs { Blobs, std.sys.Fs } fails { OwnedBlobError } {
     if !valid_owned(r) { fail .InvalidReference }
@@ -127,8 +141,7 @@ pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
         }
         let at = 0u64
         while at < r.byte_count {
-            let chunk = owned_response(Blobs.blob_request(r.host, ["files", "owned", "read", encoded.clone(), "$at"]))?
-            let .Some(data) = decode_chunk(chunk, at, r.byte_count)? else { fail OwnedBlobError.InvalidResponse }
+            let data = read_owned_chunk(r, encoded, at)?
             std.sys.Fs.write_all(fd, data)?
             at += data.len()
             if !progress(at) { fail OwnedBlobError.Cancelled }
@@ -146,7 +159,6 @@ pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
         std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
     } catch {
         std.sys.IoError { kind, path: failed } => fail .Local { kind, path: failed },
-        std.Malformed { .. } => fail .InvalidResponse,
         _ => ?
     }
 }

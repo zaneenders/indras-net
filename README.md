@@ -7,8 +7,12 @@
 blood build --release
 # Check types and ownership, lint both packages, then run the tests.
 blood check && blood lint src examples/workspace/src && blood test
-# Inspect the five services and their typed operations.
+# Inspect the five provider services and their typed operations.
 blood show --sig indra.Store 'indra.Store.*' indra.Jobs 'indra.Jobs.*' indra.Blobs 'indra.Blobs.*' indra.Discovery indra.Cluster 'indra.Cluster.*'
+# Inspect the namespaced Objects layer over Store and owned blobs.
+blood show indra.Objects indra.ObjectStore indra.ObjectRef indra.ObjectError indra.ObjectSweep
+# Exercise publication, replica repair, interrupted uploads and cleanup.
+blood test -k 'objects:'
 # Inspect the providers and the single-node configuration.
 blood show indra.Remote indra.Memory indra.Embedded indra.EmbeddedConfig
 # Exercise Memory and Embedded with workspace operations and recovery tests.
@@ -27,7 +31,7 @@ blood test -k "coverage:"
 blood test src/verification
 # Run microbenchmarks for updates, snapshot encoding and Raft.
 blood bench --samples 10
-# Check cluster failover, application reads, owned files, jobs and retries.
+# Check cluster failover, application reads, replicated objects, jobs and retries.
 ./indra demo --check
 # Run the workspace through Remote and resume a saved job after daemon restart.
 blood run workspace.main -- ./indra

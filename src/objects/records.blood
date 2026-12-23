@@ -1,0 +1,118 @@
+namespace indra
+
+// The application key and request ID are hashed separately. A user-supplied
+// key cannot alias the work queue, receipts or a different namespace.
+priv fn object_root(name: str) -> str fails { ObjectError } {
+    if name.is_empty() || name.len() > 256 { fail .InvalidKey }
+    "indra/objects/${file_digest(name)}/"
+}
+
+priv fn object_key(key: str) -> str fails { ObjectError } {
+    if key.is_empty() || key.len() > 65534 { fail .InvalidKey }
+    file_digest(key)
+}
+
+@derive(std.Json, Eq)
+priv struct ObjectPlacement {
+    ref: ObjectRef,
+    locations: Vec<OwnedBlobRef>,
+}
+
+@derive(std.Json)
+priv struct ObjectIntent {
+    placement: ObjectPlacement,
+    started_ms: u64,
+    repair: bool,
+}
+
+priv struct ObjectOperation {
+    current: str,
+    pending: str,
+    receipt: str,
+    version: str,
+}
+
+priv fn object_operation(root: str, key: str, id: RequestID, sha256: str, copies: u64) -> ObjectOperation {
+    let token: Vec<str> = match id {
+        .Id(value) => ["id", value.clone()],
+        .Session { name, sequence } => ["session", name.clone(), "$sequence"],
+    }
+    let identity: Vec<str> = [root.clone(), key.clone(), std.json.encode(token), sha256.clone(), "$copies"]
+    let version = file_digest(std.json.encode(identity))
+    // Sequential writers need only the latest receipt. The Store high-water
+    // mark prevents a previous sequence from being applied again.
+    if id is .Session { name, .. } { token = ["session", name.clone()] }
+    ObjectOperation {
+        current: "${root}current/$key", pending: "${root}work/p/$key",
+        receipt: "${root}receipt/${file_digest(std.json.encode(token))}", version,
+    }
+}
+
+priv struct ObjectSnapshot {
+    current: Option<StoredValue>,
+    pending: Option<StoredValue>,
+    receipt: Option<StoredValue>,
+}
+
+priv fn object_snapshot(op: ObjectOperation) -> ObjectSnapshot needs { Store } fails { ObjectError } {
+    let rows = object_rows([op.current.clone(), op.pending.clone(), op.receipt.clone()])?
+    ObjectSnapshot {
+        current: rows.remove(op.current), pending: rows.remove(op.pending), receipt: rows.remove(op.receipt),
+    }
+}
+
+// Every transition checks the same three rows, including the receipt when a
+// later session sequence has already started on a different key.
+priv fn object_batch(op: ObjectOperation, rows: ObjectSnapshot) -> StoreBatch {
+    let batch = StoreBatch.new()
+    batch.require(op.current, rows.current)
+    batch.require(op.pending, rows.pending)
+    batch.require(op.receipt, rows.receipt)
+    batch
+}
+
+priv fn valid_placement(item: ObjectPlacement) -> bool {
+    if !file_id(item.ref.version) || item.ref.copies == 0 || item.ref.copies > OBJECT_MAX_COPIES ||
+        item.locations.len() != item.ref.copies { return false }
+    let seen = Set.new<str>()
+    for r in item.locations {
+        if !valid_owned(r) || r.allocation != item.ref.version || r.sha256 != item.ref.sha256 ||
+            r.byte_count != item.ref.byte_count || !seen.insert(r.host.clone()) { return false }
+    }
+    true
+}
+
+priv fn decode_placement(value: StoredValue) -> ObjectPlacement fails { ObjectError } {
+    let .Ok(item) = try std.json.decode<ObjectPlacement>(value.body) else { fail .InvalidRecord }
+    if value.document || !valid_placement(item) { fail .InvalidRecord }
+    item
+}
+
+priv fn decode_intent(value: StoredValue) -> ObjectIntent fails { ObjectError } {
+    let .Ok(intent) = try std.json.decode<ObjectIntent>(value.body) else { fail .InvalidRecord }
+    if value.document || !valid_placement(intent.placement) { fail .InvalidRecord }
+    intent
+}
+
+priv fn object_rows(keys: Vec<str>) -> Map<str, StoredValue> needs { Store } fails { ObjectError } {
+    try { Store.values(keys)? } catch { e => fail .State(e) }
+}
+
+priv fn object_current(root: str, key: str) -> Option<ObjectPlacement> needs { Store } fails { ObjectError } {
+    let path = "${root}current/$key"
+    let rows = object_rows([path.clone()])?
+    let .Some(value) = rows.get_view(path) else { return .None }
+    .Some(decode_placement(value)?)
+}
+
+priv fn object_commit(batch: StoreBatch, id: RequestID) needs { Store } fails { ObjectError } {
+    try { let _ = Store.commit(batch, id)? } catch {
+        StateError.ConditionFailed => fail .Conflict,
+        e => fail .State(e),
+    }
+}
+
+priv fn object_id() -> RequestID needs { std.sys.Random } fails { ObjectError } {
+    let .Ok(id) = try std.Uuid.v4() else { fail .Random }
+    .Id("objects/${id.text()}")
+}

@@ -1,0 +1,190 @@
+namespace indra
+
+priv layer ObjectPair(a: EmbeddedConfig, b: EmbeddedConfig): Blobs
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let first: Mutex<LocalNode> = open_local(a)?
+    defer close_local(move first)
+    let second: Mutex<LocalNode> = open_local(b)?
+    defer close_local(move second)
+    fn storage_peers() -> Vec<str> {
+        [first.with { n => n.node.config.peer.clone() }, second.with { n => n.node.config.peer.clone() }]
+    }
+    fn catalog_request(_args: Vec<str>) -> Reply { failure("unexpected catalog request") }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        if host == first.with({ n => n.node.config.peer.clone() }) { return local_file(first, host, args) }
+        local_file(second, host, args)
+    }
+}
+
+priv layer BlockOwned(op: str): Blobs needs { Blobs } {
+    fn storage_peers() -> Vec<str> fails { StateError } { Blobs.storage_peers()? }
+    fn catalog_request(args: Vec<str>) -> Reply { Blobs.catalog_request(args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        if args[2] == op { return failure("interrupted") }
+        Blobs.blob_request(host, args)
+    }
+}
+
+test "objects: verified replica fallback and streaming repair after data loss" {
+    provide { std.sys.Host, Memory() } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let first = EmbeddedConfig {
+            store: "pair", name: "one", peer: "127.0.0.1:7011", directory: dir.join("one")?,
+        }
+        let second = EmbeddedConfig {
+            store: "pair", name: "two", peer: "127.0.0.1:7012", directory: dir.join("two")?,
+        }
+        let source = dir.join("source")?
+        let output = dir.join("output")?
+        let data = std.bytes.Bytes.with_capacity(FILE_CHUNK + 1)
+        for _ in 0..65536 { data.push_str("0123456789abcdef") }
+        data.push_byte(97)
+        std.sys.Fs.write(source, data.into_vec())?
+        provide { ObjectPair(first, second), ObjectStore("photos") } {
+            let original = Objects.put("one", source, 2, .Id("pair"))?
+            let .Some(item) = object_current(object_root("photos")?, object_key("one")?)? else { assert false; return }
+            assert item.locations.len() == 2 && item.locations[0].host != item.locations[1].host
+            let path = dir.join("one/blobs/.owned/data-${owned_key(item.locations[0])}")?
+            std.sys.Fs.remove(path)?
+            assert Objects.get("one", output, FILE_LIMIT)? == original
+            assert file_info(output, "")?.sha256 == original.sha256
+            assert Objects.repair("one")? == original
+            assert Blobs.owned_present(item.locations[0])?
+            Blobs.owned_release(item.locations[0])?
+            provide { BlockOwned("write"), ObjectStore("photos") } {
+                assert (try Objects.repair("one")) is .Err(.Blob(.Unavailable(_)))
+                assert Objects.head("one")? == .Some(original.clone())
+            }
+            let repaired = Objects.repair("one")?
+            assert repaired.copies == 2 && repaired.sha256 == original.sha256
+            let .Some(fresh) = object_current(object_root("photos")?, object_key("one")?)? else { assert false; return }
+            for r in fresh.locations { assert Blobs.owned_present(r)? }
+            for r in item.locations { assert (try Blobs.owned_present(r)) is .Err(.Released) }
+            for r in fresh.locations { Blobs.owned_release(r)? }
+            assert (try Objects.repair("one")) is .Err(.NoHealthyReplica)
+        }
+    }
+}
+
+test "objects: resume an interrupted replacement and defer unreachable releases across reopen" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let config = EmbeddedConfig {
+            store: "photos", name: "one", peer: "127.0.0.1:7001", directory: dir.join("one")?,
+        }
+        let source = dir.join("source")?
+        let root = object_root("media")?
+        let key = object_key("photo")?
+        let original = provide { Embedded(config), ObjectStore("media") } {
+            std.sys.write_text(source, "original")?
+            let ref = Objects.put("photo", source, 1, .Id("first"))?
+            std.sys.write_text(source, "replacement")?
+            provide { BlockOwned("write"), ObjectStore("media") } {
+                assert (try Objects.put("photo", source, 1, .Id("second"))) is .Err(.Blob(.Unavailable(_)))
+            }
+            assert Objects.head("photo")? == .Some(ref)
+            let .Some(current) = object_current(root, key)? else { assert false; return }
+            current.locations[0].clone()
+        }
+        provide { Embedded(config), BlockOwned("release"), ObjectStore("media") } {
+            let ref = Objects.put("photo", source, 1, .Id("second"))?
+            assert ref.sha256 == file_digest("replacement")
+            assert Blobs.owned_present(original)?
+            Objects.delete("photo", .Id("delete"))?
+            assert Objects.sweep(.None, 2, 0)?.deferred == 2
+            assert Objects.head("photo")?.is_none()
+        }
+        provide { Embedded(config), ObjectStore("media") } {
+            let cursor = Objects.sweep(.None, 1, 0)?.next.clone()
+            assert cursor.is_some()
+            assert Objects.sweep(cursor, 1, 0)?.next.is_none()
+            assert (try Blobs.owned_present(original)) is .Err(.Released)
+            assert Objects.sweep(.None, 1, 0)?.next.is_none()
+            assert Objects.head("photo")?.is_none()
+        }
+    }
+}
+
+test "objects: expiry fences late uploads without retiring the published version" {
+    provide { std.sys.Host, Memory(), ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("source")?
+        std.sys.write_text(source, "old")?
+        let old = Objects.put("key", source, 1, .Id("old"))?
+        std.sys.write_text(source, "pending")?
+        provide { BlockOwned("commit"), ObjectStore("media") } {
+            assert (try Objects.put("key", source, 1, .Id("pending"))).is_err()
+        }
+        let path = "${object_root("media")?}work/p/${object_key("key")?}"
+        let .Some(value) = Store.value(path)? else { assert false; return }
+        let intent = decode_intent(value)?
+        assert Objects.sweep(.None, 1, intent.started_ms)?.next.is_none()
+        assert Store.value(path)?.is_some()
+        assert Objects.sweep(.None, 1, intent.started_ms + 1)?.next.is_none()
+        assert Store.value(path)?.is_none()
+        assert (try Objects.put("key", source, 1, .Id("pending"))) is .Err(.Superseded)
+        assert (try Blobs.owned_put(intent.placement.locations[0], source, { _ => true })) is .Err(.Released)
+        assert Objects.get("key", dir.join("old")?, 3)? == old
+    }
+}
+
+// Execute another writer after all transfers but before the publication CAS,
+// or drop the acknowledgement after a real commit.
+priv layer PublicationFault(path: str, delete_first: bool): Store needs { Store, Blobs, std.sys.Random } {
+    fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError } {
+        if !batch.writes.any({ row => row.key == path }) { return Store.commit(batch, id)? }
+        if delete_first {
+            let deleted = try { object_delete(object_root("media")?, object_key("photo")?, .Id("concurrent-delete"))? }
+            if deleted.is_err() { fail .Unavailable }
+            return Store.commit(batch, id)?
+        }
+        let _ = Store.commit(batch, id)?
+        fail .Unavailable
+    }
+    ..
+}
+
+test "objects: delete between transfer and publication fences a stale writer" {
+    provide { std.sys.Host, Memory(), ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("a")?
+        std.sys.write_text(source, "new")?
+        let path = "${object_root("media")?}current/${object_key("photo")?}"
+        provide { PublicationFault(path, true), ObjectStore("media") } {
+            assert (try Objects.put("photo", source, 1, .Id("writer"))) is .Err(.Superseded)
+        }
+        assert Objects.head("photo")?.is_none()
+        assert (try Objects.put("photo", source, 1, .Id("writer"))) is .Err(.Superseded)
+        let next = Objects.put("photo", source, 1, .Id("later"))?
+        Objects.delete("photo", .Id("concurrent-delete"))?
+        assert Objects.head("photo")? == .Some(next)
+    }
+}
+
+test "objects: lost publish and delete replies replay without restoring old versions" {
+    provide { std.sys.Host, Memory(), ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("source")?
+        std.sys.write_text(source, "hello")?
+        let path = "${object_root("media")?}current/${object_key("photo")?}"
+        provide { PublicationFault(path, false), ObjectStore("media") } {
+            assert (try Objects.put("photo", source, 1, .Id("put"))) is .Err(.State(.Unavailable))
+        }
+        let .Some(saved) = Objects.head("photo")? else { assert false; return }
+        assert Objects.put("photo", source, 1, .Id("put"))? == saved
+        provide { PublicationFault(path, false), ObjectStore("media") } {
+            assert (try Objects.delete("photo", .Id("delete"))) is .Err(.State(.Unavailable))
+        }
+        assert Objects.head("photo")?.is_none()
+        let replacement = Objects.put("photo", source, 1, .Id("put-again"))?
+        Objects.delete("photo", .Id("delete"))?
+        assert Objects.put("photo", source, 1, .Id("put"))? == saved
+        assert Objects.sweep(.None, 10, 0)?.deferred == 0
+        assert Objects.get("photo", dir.join("copy")?, 5)? == replacement
+    }
+}

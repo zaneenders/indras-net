@@ -1,0 +1,96 @@
+namespace indra
+
+// Retirement is durable in the same commit that removes the last reference.
+// Only retired versions can be released. A failed release leaves the whole
+// item queued, since repeating release is safe even after a restart.
+priv fn retire_object(root: str, item: ObjectPlacement, mut batch: StoreBatch) {
+    let path = "${root}work/r/${item.ref.version}"
+    batch.put(path, StoredValue.text(std.json.encode(item)))
+}
+
+priv fn release_object(root: str, item: ObjectPlacement)
+    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    let path = "${root}work/r/${item.ref.version}"
+    let blocked: Option<OwnedBlobError> = .None
+    for r in item.locations {
+        if (try Blobs.owned_release(r)) is .Err(e) { blocked = .Some(e.clone()) }
+    }
+    if blocked is .Some(error) { fail .Blob(error.clone()) }
+    let batch = StoreBatch.new()
+    batch.require(path, .Some(StoredValue.text(std.json.encode(item))))
+    batch.delete(path)
+    try { object_commit(batch, object_id()?)? } catch {
+        ObjectError.Conflict => { return },
+        _ => ?,
+    }
+}
+
+priv fn object_delete(root: str, key: str, id: RequestID)
+    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    let op = object_operation(root, key, id, "", 0)
+    let rows = object_snapshot(op)?
+    let done = StoredValue.text("done/${op.version}")
+    if rows.receipt == .Some(done.clone()) { return }
+    let batch = object_batch(op, rows)
+    let retired: Vec<ObjectPlacement> = []
+    if rows.current is .Some(value) { retired.push(decode_placement(value)?) }
+    if rows.pending is .Some(value) { retired.push(decode_intent(value)?.placement.clone()) }
+    for item in retired { retire_object(root, item, mut batch) }
+    batch.delete(op.current)
+    batch.delete(op.pending)
+    batch.put(op.receipt, move done)
+    object_commit(batch, id)?
+    for item in retired { release_object(root, item) ?? () }
+}
+
+priv fn expire_object(root: str, row: StateEntry, before: u64)
+    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    let intent = decode_intent(row.value)?
+    if intent.started_ms >= before { return }
+    let batch = StoreBatch.new()
+    batch.require(row.key, .Some(row.value.clone()))
+    batch.delete(row.key)
+    retire_object(root, intent.placement, mut batch)
+    try { object_commit(batch, object_id()?)? } catch {
+        ObjectError.Conflict => { return },
+        _ => ?,
+    }
+    release_object(root, intent.placement)?
+}
+
+priv fn valid_work_key(base: str, path: str) -> bool {
+    if path.len() != base.len() + 66 ||
+        !(path.starts_with("${base}p/") || path.starts_with("${base}r/")) { return false }
+    let parts = path.split("/")
+    file_id(parts[parts.len() - 1])
+}
+
+// Resume by key because every successful cleanup changes the Store generation.
+priv fn object_sweep(root: str, after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep
+    needs { Store, Blobs, std.sys.Random } fails { ObjectError } {
+    let base = "${root}work/"
+    let lower = base.clone()
+    if after is .Some(cursor) {
+        if !valid_work_key(base, cursor) { fail .State(.InvalidCursor) }
+        lower = "$cursor\0"
+    }
+    let page = try { Store.scan(lower, "$base~", .None, limit)? } catch { e => fail ObjectError.State(e) }
+    let deferred = 0u64
+    for row in page.entries {
+        if !valid_work_key(base, row.key) { fail .InvalidRecord }
+        try {
+            if row.key.starts_with("${base}p/") {
+                expire_object(root, row, expire_before_ms)?
+            } else {
+                let item = decode_placement(row.value)?
+                if row.key != "${base}r/${item.ref.version}" { fail ObjectError.InvalidRecord }
+                release_object(root, item)?
+            }
+        } catch {
+            ObjectError.Blob(_) => { deferred += 1 },
+            _ => ?,
+        }
+    }
+    let next = page.nextCursor.map({ move cursor => move cursor.after })
+    ObjectSweep { next, deferred }
+}

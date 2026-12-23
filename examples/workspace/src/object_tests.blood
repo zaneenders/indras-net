@@ -1,0 +1,87 @@
+namespace workspace
+
+test "objects: independent lifetimes, replay after replacement and deletion, byte limits" {
+    provide { std.sys.Host, indra.Memory(), indra.ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let a = dir.join("a")?
+        let b = dir.join("b")?
+        let out = dir.join("out")?
+        std.sys.write_text(a, "abc")?
+        std.sys.write_text(b, "new")?
+        assert indra.Objects.head("photo")?.is_none()
+        assert (try indra.Objects.get("photo", out, 3)) is .Err(.NotFound)
+        let first = indra.Objects.put("photo", a, 1, .Id("publish"))?
+        let other = indra.Objects.put("copy", a, 1, .Id("independent"))?
+        assert first.byte_count == 3 && first.copies == 1 && first.sha256 == other.sha256 && first.version != other.version
+        assert indra.Objects.head("photo")? == .Some(first.clone())
+        assert indra.Objects.repair("photo")? == first
+        assert (try indra.Objects.put("photo", b, 1, .Id("publish"))) is .Err(.State(.RequestConflict))
+        assert (try indra.Objects.get("photo", out, 2)) is .Err(.TooLarge)
+        assert !std.sys.Fs.exists(out)?
+        let next = indra.Objects.put("photo", b, 1, .Id("replace"))?
+        assert indra.Objects.put("photo", a, 1, .Id("publish"))? == first
+        assert indra.Objects.get("photo", out, 3)? == next
+        assert std.sys.Fs.read_text(out)? == "new"
+        assert (try indra.Objects.get("copy", out, 3)) is .Err(.Blob(.Local { kind: .Exists, .. }))
+        assert std.sys.Fs.read_text(out)? == "new"
+        indra.Objects.delete("photo", .Id("delete"))?
+        assert indra.Objects.put("photo", b, 1, .Id("replace"))? == next
+        assert indra.Objects.head("photo")?.is_none()
+        assert indra.Objects.get("copy", dir.join("still-here")?, 3)? == other
+        let latest = indra.Objects.put("photo", a, 1, .Id("recreated"))?
+        indra.Objects.delete("photo", .Id("delete"))?
+        assert indra.Objects.head("photo")? == .Some(latest)
+        assert indra.Objects.sweep(.None, 1, 0)?.next.is_none()
+    }
+}
+
+test "objects: namespace isolation, empty objects, placement and session limits" {
+    provide { std.sys.Host, indra.Memory() } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("empty")?
+        std.sys.write_text(source, "")?
+        let first = indra.RequestID.Session { name: "photos", sequence: 1 }
+        provide { indra.ObjectStore("files") } {
+            assert (try indra.Objects.head("")) is .Err(.InvalidKey)
+            assert (try indra.Objects.put("x", source, 0, first)) is .Err(.InvalidCopies)
+            assert (try indra.Objects.put("x", source, indra.OBJECT_MAX_COPIES + 1, first)) is .Err(.InvalidCopies)
+            assert (try indra.Objects.put("x", source, 2, first)) is .Err(.InsufficientReplicas)
+            let ref = indra.Objects.put("x", source, 1, first)?
+            assert indra.Objects.put("x", source, 1, first)? == ref
+            assert ref.byte_count == 0 && indra.Objects.get("x", dir.join("copy")?, 0)? == ref
+            indra.Objects.delete("x", .Session { name: "photos", sequence: 2 })?
+            assert (try indra.Objects.put("x", source, 1, first)) is .Err(.State(.AlreadyProcessed))
+            assert indra.Objects.head("x")?.is_none()
+            let _ = indra.Objects.put("x", source, 1, .Id("files-x"))?
+        }
+        provide { indra.ObjectStore("archive") } {
+            assert indra.Objects.head("x")?.is_none()
+            assert (try indra.Objects.repair("x")) is .Err(.NotFound)
+            assert (try indra.Objects.sweep(.Some("bad"), 1, 0)) is .Err(.State(.InvalidCursor))
+            assert (try indra.Objects.sweep(.None, 0, 0)) is .Err(.State(.InvalidLimit))
+        }
+    }
+}
+
+test "objects: concurrent retries share one publication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, indra.Memory(), indra.ObjectStore("media") } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("photo")?
+        std.sys.write_text(source, "attachment")?
+        for i in 0..8 {
+            let results = std.tasks.run_workers(2) { _ =>
+                try indra.Objects.put("photo", source, 1, .Id("request-$i"))
+            }
+            let .Some(current) = indra.Objects.head("photo")? else { assert false; return }
+            for result in results {
+                let .Ok(ref) = result else { assert false; return }
+                assert ref == current
+            }
+        }
+        assert indra.Objects.sweep(.None, 100, 0)?.deferred == 0
+        let _ = indra.Objects.get("photo", dir.join("download")?, 10)?
+    }
+}

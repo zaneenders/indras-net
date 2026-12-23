@@ -112,7 +112,7 @@ priv fn unused_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError, std.
 
 priv fn exercise(binary: str, chunks: u64)
     needs { indra.SocketDial, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks }
-    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, std.sys.IoError, std.Malformed } {
+    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, indra.ObjectError, std.sys.IoError, std.Malformed } {
     let dir = std.r#test.TempDir.with_prefix("workspace")?
     defer dir.close_quiet()
     let root = dir.path()
@@ -126,7 +126,9 @@ priv fn exercise(binary: str, chunks: u64)
         let original = start(binary, root)?
         defer original.abort()
         let client = connect(root)?
-        provide { indra.Remote(client) } {
+        provide { indra.Remote(client), indra.ObjectStore("workspace") } {
+            std.sys.write_text("$root/note", "attachment")?
+            let _ = indra.Objects.put("notes/1", "$root/note", 1, .Id("put-note"))?
             let saved = save()?
             interrupt_repeat()?
             upload_media(chunks)?
@@ -137,7 +139,12 @@ priv fn exercise(binary: str, chunks: u64)
     let restarted = start(binary, root)?
     defer restarted.abort()
     let new_client = connect(root)?
-    provide { indra.Remote(new_client) } {
+    provide { indra.Remote(new_client), indra.ObjectStore("workspace") } {
+        let note = indra.Objects.get("notes/1", "$root/download", 10)?
+        if indra.Objects.head("notes/1")? != .Some(note) || std.sys.Fs.read_text("$root/download")? != "attachment" {
+            fail Check { reason: "lost attachment on restart" }
+        }
+        indra.Objects.delete("notes/1", .Id("delete-note"))?
         if save()? != receipt { fail Check { reason: "lost receipt" } }
         finish_restore(items, digest)?
         generate()?
@@ -151,12 +158,12 @@ priv fn exercise(binary: str, chunks: u64)
 
 pub fn main()
     needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Process }
-    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, std.sys.IoError, std.Malformed } {
+    fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, indra.ObjectError, std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     if args.len() != 1 && !(args.len() == 2 && args[1] == "--large-media") {
         fail Check { reason: "expected the path to indra and optional --large-media" }
     }
     let chunks = if args.len() == 2 { 4096u64 } else { 1u64 }
     provide { indra.LocalSockets, std.tasks.PoolTasks } { exercise(args[0], chunks)? }
-    std.sys.Stdio.eprintln("verified checkpoint recovery, archive restore, saved steps, atomic repeat edits, pruning, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
+    std.sys.Stdio.eprintln("verified object recovery, checkpoint recovery, archive restore, saved steps, atomic repeat edits, pruning, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
 }
