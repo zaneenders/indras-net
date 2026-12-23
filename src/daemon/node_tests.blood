@@ -76,6 +76,30 @@ test "metrics keep the newest 256 writes and expose per-voter lag" {
     assert m.replication_lag.get(peer)? == 2
 }
 
+test "removed seeds route to remaining voters without serving local data or redirecting to themselves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let other = discovery_fixture("7002", false)
+        let unrelated = discovery_fixture("7003", false)
+        assert discovery_merge(mut n.discovery, discovery_status(discovery_new(unrelated)), unrelated.peer)
+        let voters: Vec<str> = [n.raft.id.clone(), replica_id(other)]
+        n.raft = raft_new(replica_id(c), voters)
+        let b = raft_new(replica_id(other), voters)
+        raft_elect(mut n.raft)
+        for _ in 0..2 { raft_exchange(mut n.raft, mut b)? }
+        assert raft_change(mut n.raft, [b.id.clone()]) == 2
+        for _ in 0..2 { raft_exchange(mut n.raft, mut b)? }
+        assert n.raft.leader.is_empty() && n.raft.retired.contains(n.raft.id)
+        let query: Vec<str> = ["store", "get", "key"]
+        assert handle(mut n, query)?.body == "redirect ${other.peer}"
+        assert handle(mut n, order_request("job", "books"))?.body == "redirect ${other.peer}"
+        assert n.state.jobs.is_empty()
+        n.raft.voters = ["${c.peer}@replacement"]
+        assert !handle(mut n, query)?.body.starts_with("redirect ")
+    }
+}
+
 test "handoff to a lagging, non-voting or stale target is refused" {
     let a = raft_new("a", ["a", "b", "c"])
     let b = raft_new("b", ["a", "b", "c"])

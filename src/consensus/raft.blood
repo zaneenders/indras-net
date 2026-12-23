@@ -99,6 +99,16 @@ fn raft_valid_voters(ids: Vec<str>) -> bool {
     !ids.is_empty()
 }
 
+fn raft_valid_base(base: Base, initial: Vec<str>, term: u64) -> bool {
+    if base.index == 0 { return base.term == 0 && base.voters == initial && base.retired.is_empty() }
+    if base.term == 0 || base.term > term || !raft_valid_voters(base.voters) { return false }
+    let retired = Set.new<str>()
+    for id in base.retired {
+        if id.is_empty() || base.voters.contains(id) || !retired.insert(id.clone()) { return false }
+    }
+    true
+}
+
 fn raft_valid_entry(entry: RaftEntry, low: u64, high: u64) -> bool {
     if entry.term == 0 || entry.term < low || entry.term > high { return false }
     if entry.voters.is_empty() { return entry.old.is_empty() && entry.target.is_empty() }
@@ -113,9 +123,8 @@ fn raft_bad() -> std.json.Bad {
 
 pub fn raft_load(data: str) -> Raft fails { std.json.Bad } {
     let disk = std.json.decode<RaftDisk>(data)?
-    if disk.id.is_empty() || !raft_valid_voters(disk.initial) || !raft_valid_voters(disk.base.voters)
-        || disk.base.term > disk.term || disk.commit < disk.base.index
-        || (disk.base.term == 0) != (disk.base.index == 0)
+    if disk.id.is_empty() || !raft_valid_voters(disk.initial) || !raft_valid_base(disk.base, disk.initial, disk.term)
+        || disk.commit < disk.base.index
         || disk.commit - disk.base.index > disk.log.len() {
         fail raft_bad()
     }
@@ -248,8 +257,10 @@ fn raft_advance(mut r: Raft) {
     }
     if r.commit < r.config_index { return }
     if !r.learners.is_empty() {
+        // A restart before the joint entry is sent must leave every new
+        // voter at most that one entry behind.
         for peer in r.learners {
-            if (r.matched.lookup(peer) ?? 0) < r.config_index { return }
+            if (r.matched.lookup(peer) ?? 0) < raft_last(r) { return }
         }
         let target = r.log[r.config_index - r.base.index - 1].target.clone()
         raft_push(mut r, RaftEntry {
@@ -441,10 +452,10 @@ pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
             raft_try_lead(mut r)
         }
     } else if r.leader == r.id {
-        if !r.responsive.contains(peer) { r.responsive.push(peer.clone()) }
+        if reply.success && reply.through > raft_last(r) { fail raft_bad() }
+        raft_note_response(mut r, peer)
         let matched = r.matched.lookup(peer) ?? 0
         if reply.success {
-            if reply.through > raft_last(r) { fail raft_bad() }
             if reply.through > matched {
                 if r.learners.contains(peer) { r.waiting = 0 }
                 r.matched.insert(peer.clone(), reply.through)
@@ -464,6 +475,10 @@ pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
             }
         }
     }
+}
+
+fn raft_note_response(mut r: Raft, peer: str) {
+    if !r.responsive.contains(peer) { r.responsive.push(peer.clone()) }
 }
 
 fn raft_responsive(r: Raft, voters: Vec<str>) -> bool {

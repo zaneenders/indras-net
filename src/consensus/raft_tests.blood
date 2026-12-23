@@ -175,6 +175,20 @@ test "Raft rejects invalid disk state before use" {
     assert failed.is_err()
 }
 
+test "Raft cannot restore a different founding quorum or a retired checkpoint voter" {
+    let r = raft_new("a", ["a", "b", "c"])
+    r.base.voters = ["a"]
+    assert (try raft_load(raft_save(r))).is_err()
+    r.term = 2
+    r.commit = 10
+    r.base = Base { index: 10, term: 1, voters: ["a"], retired: ["b", "c"] }
+    assert (try raft_load(raft_save(r))).is_ok()
+    for invalid in ["a", "b", ""] {
+        r.base.retired = ["b", invalid.clone()]
+        assert (try raft_load(raft_save(r))).is_err()
+    }
+}
+
 test "Raft adding a missing learner times out without requiring its vote" {
     let a = raft_new("a", ["a"])
     raft_elect(mut a)
@@ -209,6 +223,21 @@ test "Raft leader removal finalizes under new majority then steps down" {
     let restored = raft_load(raft_save(b))?
     assert restored.retired.contains("a")
     assert raft_change(mut b, ["a", "b"]) == 0
+}
+
+test "Raft rejects impossible replication progress before counting a read quorum" {
+    let a = raft_new("a", ["a", "b", "c"])
+    let b = raft_new("b", ["a", "b", "c"])
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert a.commit == 1
+    a.responsive = []
+    let invalid = RaftReply { id: "c", term: a.term, election: false, success: true, through: 2 }
+    assert (try raft_reply(mut a, "c", std.json.encode(invalid))).is_err()
+    assert !raft_responsive(a, a.voters) && !a.matched.contains("c")
+    raft_exchange(mut a, mut b)?
+    assert raft_responsive(a, a.voters)
 }
 
 test "Raft isolated incumbent yields leadership after quorum timeout" {

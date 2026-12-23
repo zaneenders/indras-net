@@ -1,0 +1,168 @@
+namespace indra
+
+fn majority_stored(net: Network, ids: Vec<str>, index: u64) -> bool {
+    let copies = 0u64
+    for node in net.nodes {
+        if !ids.contains(node.id) || node.log.len() <= index { continue }
+        let matches = for k in 0..=index {
+            if node.log[k] != net.committed[k] { break false }
+        } else { true }
+        if matches { copies = copies + 1 }
+    }
+    copies > ids.len() / 2
+}
+
+fn joint_check(mut net: Network) {
+    let prior = net.committed.len()
+    assert check_network(mut net).is_empty()
+    if net.committed.len() == prior { return }
+    let voters = net.nodes[0].initial.clone()
+    let old: Vec<str> = []
+    for i in 0..net.committed.len() {
+        let entry = net.committed[i]
+        if !entry.voters.is_empty() {
+            voters = entry.voters.clone()
+            old = entry.old.clone()
+        }
+        if i < prior { continue }
+        assert majority_stored(net, voters, i)
+        if !old.is_empty() { assert majority_stored(net, old, i) }
+    }
+}
+
+// Each peer independently misses the append, loses its reply, or completes
+// the RPC. Requests in a round all describe the same durable leader prefix.
+fn joint_round(mut net: Network, from: u64, pattern: u64) fails { std.json.Bad } {
+    let requests: Vec<str> = []
+    for peer in net.nodes { requests.push(raft_request(net.nodes[from], peer.id)) }
+    let choices = pattern
+    for i in 0..3 {
+        if i == from { continue }
+        let choice = choices % 3
+        choices = choices / 3
+        if choice == 0 || requests[i].is_empty() || net.isolated == i || net.isolated == from { continue }
+        let answer = raft_receive(mut net.nodes[i], requests[i])?
+        if choice == 2 {
+            let peer = net.nodes[i].id.clone()
+            raft_reply(mut net.nodes[from], peer, answer)?
+        }
+        joint_check(mut net)
+    }
+}
+
+fn joint_timeout(mut net: Network, i: u64) fails { std.json.Bad } {
+    if net.nodes[i].leader == net.nodes[i].id { return }
+    let messages = start_probe(mut net.nodes[i])
+    let answers: Vec<Reply> = []
+    for msg in messages {
+        let answer = failure("partition")
+        let p = std.json.decode<Probe>(msg.args[2])?
+        for j in 0..3 {
+            if msg.peer == net.nodes[j].id && i != net.isolated && j != net.isolated {
+                answer = success(std.json.encode(probe_reply(net.nodes[j], p, false)))
+            }
+        }
+        answers.push(move answer)
+    }
+    finish_probe(mut net.nodes[i], messages, answers)
+    joint_check(mut net)
+    joint_round(mut net, i, 8)?
+}
+
+fn joint_heal(mut net: Network, first: u64, target: Vec<str>) -> bool fails { std.json.Bad } {
+    net.isolated = 3
+    for turn in 0..12 {
+        let i = (first + turn) % 3
+        joint_timeout(mut net, i)?
+        for _ in 0..8 {
+            if net.nodes[i].leader != net.nodes[i].id { break }
+            joint_round(mut net, i, 8)?
+        }
+        if net.nodes[i].leader != net.nodes[i].id || !net.nodes[i].learners.is_empty() { continue }
+        let marker = raft_submit(mut net.nodes[i], "healed-$turn")
+        if marker == 0 { continue }
+        for _ in 0..3 { joint_round(mut net, i, 8)? }
+        if net.nodes[i].commit != marker { continue }
+        joint_check(mut net)
+        // A superseded proposal is allowed to disappear. A surviving one
+        // must finish once every link is available again.
+        let changed = !net.committed[2].voters.is_empty()
+        if changed && net.nodes[i].voters != target { return false }
+        if !changed && net.nodes[i].voters != net.nodes[i].initial { return false }
+        for node in net.nodes {
+            if !net.nodes[i].voters.contains(node.id) { continue }
+            if node.commit != marker || node.log != net.committed || node.voters != net.nodes[i].voters ||
+                !node.old.is_empty() || !node.learners.is_empty() { return false }
+        }
+        return true
+    }
+    false
+}
+
+fn joint_cases(initial: Vec<str>, target: Vec<str>) -> (u64, str) fails { std.json.Bad } {
+    let start = network()
+    for id in 0..3 {
+        let name = start.nodes[id].id.clone()
+        start.nodes[id] = raft_new(name, initial)
+    }
+    raft_elect(mut start.nodes[0])
+    joint_round(mut start, 0, 8)?
+    assert raft_submit(mut start.nodes[0], "acknowledged") == 2
+    joint_round(mut start, 0, 8)?
+    assert start.nodes[0].commit == 2
+    assert raft_change(mut start.nodes[0], target) == 3
+    let seen = Set.new<str>()
+    // Three rounds with two links and three outcomes per link. After a
+    // total restart, identical durable states have identical continuations.
+    for pattern in 0..729 {
+        let net = start.clone()
+        for shift in [1u64, 9u64, 81u64] { joint_round(mut net, 0, (pattern / shift) % 9)? }
+        let disks: Vec<str> = []
+        for node in net.nodes { disks.push(raft_save(node)) }
+        if !seen.insert(std.json.encode(disks)) { continue }
+        for i in 0..3 { net.nodes[i] = raft_load(disks[i])? }
+        joint_check(mut net)
+        for isolated in 0..3 {
+            for first in 0..3 {
+                let partition = net.clone()
+                partition.isolated = isolated
+                for turn in 0..3 {
+                    let i = (first + turn) % 3
+                    joint_timeout(mut partition, i)?
+                    let _ = raft_submit(mut partition.nodes[i], "partition-$i")
+                    joint_round(mut partition, i, 8)?
+                    joint_check(mut partition)
+                }
+                // Crash each peer or keep all live before healing the links.
+                for crash in 0..4 {
+                    let healed = partition.clone()
+                    if crash < 3 { healed.nodes[crash] = raft_load(raft_save(healed.nodes[crash]))? }
+                    if !joint_heal(mut healed, first, target)? {
+                        return (0, "$initial -> $target, delivery=$pattern isolated=$isolated first=$first crash=$crash")
+                    }
+                    assert healed.committed[1].payload == "acknowledged"
+                }
+            }
+        }
+    }
+    (seen.len(), "")
+}
+
+test "exhaustive: membership crash prefixes survive partitions and converge" {
+    let ids: Vec<str> = ["a", "b", "c"]
+    let states = 0u64
+    for size in 1..=3 {
+        let initial = ids.slice(0, size)
+        for mask in 1..8 {
+            let target: Vec<str> = []
+            for i in 0..3 {
+                if (mask & (1u64 << i)) != 0 { target.push(ids[i].clone()) }
+            }
+            if target == initial { continue }
+            let (count, failure) = joint_cases(initial, target)?
+            assert failure == ""
+            states = states + count
+        }
+    }
+    assert states == 224
+}

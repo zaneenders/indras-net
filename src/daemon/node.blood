@@ -163,6 +163,26 @@ fn commit_group(mut n: Node, commands: Vec<str>) -> Vec<Reply>
     results
 }
 
+fn redirect_to_replica(n: Node) -> Reply {
+    let candidates: Vec<str> = if n.config.client { [n.config.seed.clone()] } else { voter_endpoints(n.raft.voters) }
+    for member in n.discovery.members {
+        if member.peer != n.config.peer && member.state == "alive" && member.services.contains("raft") &&
+            (n.config.client || candidates.contains(member.peer)) {
+            return failure("redirect ${member.peer}")
+        }
+    }
+    for peer in candidates {
+        if peer == n.config.peer { continue }
+        let i = discovery_index(n.discovery, peer)
+        if i < n.discovery.members.len() {
+            let state = n.discovery.members[i].state
+            if state == "retired" || state == "unreachable" { continue }
+        }
+        return failure("redirect $peer")
+    }
+    failure("no active Raft peer, join a reachable replica")
+}
+
 fn handle(mut n: Node, args: Vec<str>) -> Reply
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
@@ -175,10 +195,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     if args[0] == "pre-vote" {
         let .Ok(p) = try std.json.decode<Probe>(args[2]) else { return failure("invalid probe") }
         let recent = !n.raft.leader.is_empty() && std.sys.Clock.now() < n.election
-        return success(std.json.encode(RaftReply {
-            id: n.raft.id.clone(), term: n.raft.term, election: true, through: 0,
-            success: can_campaign(n.raft, p, recent),
-        }))
+        return success(std.json.encode(probe_reply(n.raft, p, recent)))
     }
     if args[0] == "snapshot" {
         let .Ok(chunk) = try std.json.decode<SnapshotChunk>(args[2]) else { return failure("invalid chunk") }
@@ -211,13 +228,9 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     if args[0] == "status" || args[0] == "health" || args[0] == "services" ||
         (args[0] == "store" && (args.get(1) ?? "") == "status") { return status(n) }
     if args[0] != "store" && args[0] != "jobs" && args[0] != "catalog" { return failure("unknown command") }
-    if n.config.client {
-        for member in n.discovery.members {
-            if member.state == "alive" && member.services.contains("raft") {
-                return failure("redirect ${member.peer}")
-            }
-        }
-        return failure("redirect ${n.config.genesis}")
+    // Removed replicas stop receiving heartbeats but may still be a client's seed.
+    if n.config.client || (n.raft.leader.is_empty() && n.raft.config_index > 0 && !raft_voter(n.raft, n.raft.id)) {
+        return redirect_to_replica(n)
     }
     if args[0] == "store" && args.len() == 3 && args[1] == "transfer" {
         if n.raft.leader.is_empty() { return failure("leader unknown") }

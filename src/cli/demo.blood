@@ -9,6 +9,7 @@ fn demo_config(root: str, name: str, bootstrap: str) -> Config
     let c = Config {
         cluster: file_digest(root),
         replica: if bootstrap.is_empty() { file_digest(root) } else { file_digest("$root/$name") },
+        seed: if bootstrap.is_empty() { peer.clone() } else { bootstrap.clone() },
         store: root.clone(), name: name.clone(), listen: peer.clone(), peer: peer.clone(),
         genesis: if bootstrap.is_empty() { peer } else { bootstrap.clone() },
         directory: "$root/$name", blob: "$root/$name-blobs", shared: "$root/$name-shared", client: false,

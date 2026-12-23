@@ -28,8 +28,71 @@ fn tick(mut n: Node)
 
 linear enum FileWork { Request { fd: std.os.Fd, args: Vec<str> } }
 
-fn finish_file(move work: FileWork, response: Reply) needs { std.sys.Net, std.sys.Clock } {
-    match move work { .Request { fd, .. } => respond(move fd, response) }
+linear struct Outgoing { fd: std.os.Fd, tx: std.bytes.Bytes, pos: u64, deadline: u64 }
+linear struct ReplyQueue { frames: Vec<Outgoing>, buffered: u64, limit: u64 }
+
+fn discard_reply(move frame: Outgoing) needs { std.sys.Net } {
+    match move frame { Outgoing { fd, .. } => std.sys.Net.close_quiet(move fd) }
+}
+
+fn close_replies(move out: ReplyQueue) needs { std.sys.Net } {
+    match move out {
+        ReplyQueue { frames, .. } => Vec.drain_with(move frames) { move frame => discard_reply(move frame) }
+    }
+}
+
+// Each socket gets one nonblocking send per pass. Retain the whole frame until the last byte.
+fn poll_reply(mut out: ReplyQueue, move frame: Outgoing) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if std.sys.Clock.now() >= frame.deadline {
+        discard_reply(move frame)
+        return false
+    }
+    let sent = try {
+        let count = std.sys.Net.send_from(frame.fd, frame.tx, frame.pos)?
+        if count == 0 { fail wire_error(.BrokenPipe) }
+        count
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+        std.sys.IoError { .. } => {
+            discard_reply(move frame)
+            return false
+        }
+    }
+    frame.pos = frame.pos + sent
+    if frame.pos == frame.tx.len() || out.buffered + frame.tx.len() > out.limit {
+        discard_reply(move frame)
+    } else {
+        out.buffered = out.buffered + frame.tx.len()
+        out.frames.push_linear(move frame)
+    }
+    sent > 0
+}
+
+fn send_reply(mut out: ReplyQueue, move fd: std.os.Fd, response: Reply) needs { std.sys.Net, std.sys.Clock } {
+    let .Ok(tx) = try frame_bytes(std.json.encode(response)) else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let _ = poll_reply(mut out, Outgoing {
+        fd: move fd, tx: move tx, pos: 0, deadline: std.sys.Clock.now() + 1000000000,
+    })
+}
+
+fn flush_replies(mut out: ReplyQueue) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if out.frames.is_empty_linear() { return false }
+    let frames = std.mem.replace(mut out.frames, Vec.new_linear<Outgoing>())
+    defer Vec.drain_with(move frames) { move frame => discard_reply(move frame) }
+    let progress = false
+    while !frames.is_empty_linear() {
+        let .Ok(frame) = try frames.pop_linear() else { break }
+        out.buffered = out.buffered - frame.tx.len()
+        if poll_reply(mut out, move frame) { progress = true }
+    }
+    progress
+}
+
+fn reject_file(mut out: ReplyQueue, move work: FileWork, reason: str) needs { std.sys.Net, std.sys.Clock } {
+    match move work { .Request { fd, .. } => send_reply(mut out, move fd, failure(reason)) }
 }
 
 fn respond(move fd: std.os.Fd, response: Reply) needs { std.sys.Net, std.sys.Clock } {
@@ -48,7 +111,7 @@ fn file_loop(queue: std.sync.Channel<FileWork>, config: Config)
 }
 
 fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<FileWork>,
-    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>)
+    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>, mut out: ReplyQueue)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     let .Ok(req) = try std.json.decode<Request>(data) else {
@@ -56,16 +119,16 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
         return
     }
     if req.args == ["identity"] {
-        respond(move fd, success(std.json.encode(identity(n.config))))
+        send_reply(mut out, move fd, success(std.json.encode(identity(n.config))))
         return
     }
     if !in_cluster(n.config, req) {
-        respond(move fd, failure("wrong cluster"))
+        send_reply(mut out, move fd, failure("wrong cluster"))
         return
     }
     if !n.config.client && n.raft.leader == n.raft.id && is_write(req.args) {
         let cmd = std.json.encode(req.args)
-        if cmd.len() > 4194304 { respond(move fd, failure("command exceeds 4 MiB")); return }
+        if cmd.len() > 4194304 { send_reply(mut out, move fd, failure("command exceeds 4 MiB")); return }
         commands.push(move cmd)
         clients.push_linear(move fd)
         return
@@ -73,21 +136,23 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
     if (req.args.get(0) ?? "") == "files" {
         match move queue.try_send(FileWork.Request { fd: move fd, args: move req.args }) {
             .Ok(_) => (),
-            .Err(.Full { item }) => finish_file(move item, failure("file service busy")),
-            .Err(.Closed { item }) => finish_file(move item, failure("file service closed")),
+            .Err(.Full { item }) => reject_file(mut out, move item, "file service busy"),
+            .Err(.Closed { item }) => reject_file(mut out, move item, "file service closed"),
         }
         return
     }
-    defer std.sys.Net.close_quiet(move fd)
+    errdefer std.sys.Net.close_quiet(move fd)
     let response = handle(mut n, req.args)?
-    send_frame(fd, std.json.encode(response), std.sys.Clock.now() + 1000000000) ?? ()
+    send_reply(mut out, move fd, response)
 }
 
 fn event_loop(mut n: Node)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     let queue = std.sync.Channel.new<FileWork>(8)
-    defer std.sync.Channel.close_drain(move queue) { move work => finish_file(move work, failure("file service closed")) }
+    defer std.sync.Channel.close_drain(move queue) { move work =>
+        match move work { .Request { fd, .. } => respond(move fd, failure("file service closed")) }
+    }
     let config = n.config.clone()
     let input = std.sync.Channel.new<Snapshot>(1)
     let output = std.sync.Channel.new<Result<Prepared, std.sys.IoError>>(1)
@@ -115,13 +180,16 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
     std.sys.Stdio.eprintln("indra ${n.config.name} listening on ${n.config.listen}")
     let pending = Vec.new_linear<Incoming>()
     defer Vec.drain_with(move pending) { move request => discard_incoming(move request) }
+    let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+    defer close_replies(move out)
     let buffered = 0u64
     let started: Option<u64> = .None
     while true {
         tick(mut n)?
         if !n.config.client { checkpoint_step(mut n, mut started, input, output)? }
+        let progress = flush_replies(mut out)
         for _ in 0..16 {
-            if pending.len() >= 64 { break }
+            if pending.len() + out.frames.len() >= 64 { break }
             let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
                 std.sys.IoError { kind: .WouldBlock, .. } => break,
                 _ => ?
@@ -132,7 +200,6 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
         }
         let next = Vec.new_linear<Incoming>()
         defer Vec.drain_with(move next) { move request => discard_incoming(move request) }
-        let progress = false
         let commands: Vec<str> = []
         let clients = Vec.new_linear<std.os.Fd>()
         defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
@@ -159,7 +226,7 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
                     if count == 0 {
                         std.sys.Net.close_quiet(move fd)
                     } else if rx.view_of()[rx.len() - 1] == 10 {
-                        process(mut n, move fd, rx.to_str() ?? "", queue, mut commands, mut clients)?
+                        process(mut n, move fd, rx.to_str() ?? "", queue, mut commands, mut clients, mut out)?
                     } else if rx.len() == FRAME_LIMIT {
                         std.sys.Net.close_quiet(move fd)
                     } else {
@@ -177,7 +244,7 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
                 let .Ok(fd) = try clients.pop_linear() else { break }
                 let reply = replies[clients.len()]
                 record_write(mut n.timings, elapsed, reply.ok)
-                respond(move fd, reply)
+                send_reply(mut out, move fd, reply)
             }
         }
         while !next.is_empty_linear() {

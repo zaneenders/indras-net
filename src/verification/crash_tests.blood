@@ -1,5 +1,72 @@
 namespace indra
 
+test "crash: rotating after a torn append seals only the published prefix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cfg = demo_config(tmp.path(), "torn-rotation", "")?
+        let n = fixture_node(cfg)
+        raft_elect(mut n.raft)
+        persist(mut n)?
+        let path = segment_path(cfg, 0, 1)
+        let prefix = std.sys.Fs.read_text(path)?
+        durable(path, "$prefix{")?
+        let restored = fixture_node(cfg)
+        assert recover(mut restored)?.ok
+        raft_elect(mut restored.raft)
+        let value = std.text.repeat("v", WAL_BYTES / 2)
+        for id in ["first", "second"] {
+            let cmd: Vec<str> = ["store", "put", id.clone(), value.clone(), "--request-id", id.clone()]
+            assert raft_submit(mut restored.raft, std.json.encode(cmd)) > 0
+        }
+        persist(mut restored)?
+        assert restored.journal.segments == 2
+        let reboot = fixture_node(cfg)
+        assert recover(mut reboot)?.ok
+        assert reboot.raft.commit == 4 && reboot.state.receipts.len() == 2
+        assert std.sys.Fs.read_text(path)? == prefix
+    }
+}
+
+test "crash: snapshot installation retains a matching suffix and discards a divergent log" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let source = demo_config(tmp.path(), "leader", "")?
+        let a = fixture_node(source)
+        raft_elect(mut a.raft)
+        for _ in 1..CHECKPOINT_INTERVAL { let _ = raft_submit(mut a.raft, "") }
+        let _ = replay(mut a)?
+        let prefix = a.raft.log.clone()
+        checkpoint(mut a)?
+        for name in ["matching", "divergent"] {
+            let target = demo_config(tmp.path(), name, source.peer)?
+            let b = fixture_node(target)
+            b.raft.log = prefix.clone()
+            b.raft.term = 2
+            if name == "divergent" { b.raft.log[CHECKPOINT_INTERVAL - 1].term = 2 }
+            let entry = RaftEntry {
+                term: 2, payload: std.json.encode(order_request("later", "books")), voters: [], old: [], target: [],
+            }
+            raft_push(mut b.raft, entry.clone())
+            persist(mut b)?
+            let chunk = snapshot_chunk(a, replica_id(target))
+            chunk.term = 3
+            let ack = receive_snapshot(mut b, chunk)?
+            assert std.json.decode<SnapshotAck>(ack.body)?.installed
+            let reboot = fixture_node(target)
+            assert recover(mut reboot)?.ok
+            assert reboot.raft.commit == CHECKPOINT_INTERVAL && reboot.applied == CHECKPOINT_INTERVAL
+            assert reboot.state.jobs.is_empty()
+            if name == "matching" {
+                assert reboot.raft.log == [entry.clone()]
+                raft_commit(mut reboot.raft, CHECKPOINT_INTERVAL + 1)
+                assert replay(mut reboot)?.ok && reboot.state.jobs.contains("later")
+            } else { assert reboot.raft.log.is_empty() }
+        }
+    }
+}
+
 test "crash: every torn append prefix and full unpublished record recover the previous head" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

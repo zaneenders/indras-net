@@ -1,0 +1,206 @@
+namespace indra
+
+test "storage: disk full while creating the first WAL segment allows an in-place retry" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        assert raft_submit(mut n.raft, std.json.encode(order_request("retry", "books"))) == 2
+        let head = std.path.join(c.directory, "raft.json")
+        let capacity = std.sys.Fs.stat(head)?.len
+        let disk = std.sim.SimFsFaults {
+            eio_at: 0, space: capacity, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+        }
+        std.sim.Disk.faults(disk)
+        let .Err(error) = try persist(mut n) else { assert false; return }
+        assert error.kind == .Other { code: std.os.ENOSPC }
+        assert n.raft.dirty && n.raft.saved == 0 && n.journal.segments == 0
+        disk.space = 0
+        std.sim.Disk.faults(disk)
+        persist(mut n)?
+        std.sim.Disk.crash(0)
+        let restored = fixture_node(c)
+        assert recover(mut restored)?.ok
+        assert restored.raft.commit == 2 && restored.state.jobs.contains("retry")
+        assert restored.journal.segments == 1
+    }
+}
+
+test "storage: torn WAL writes and failed file syncs preserve the published head and allow retry" {
+    for fault in 0..4 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let c = discovery_fixture("7001", false)
+            create_replica(c)?
+            let n = fixture_node(c)
+            raft_elect(mut n.raft)
+            let first = order_request("first", "books")
+            assert raft_submit(mut n.raft, std.json.encode(first)) == 2
+            persist(mut n)?
+            let head = std.path.join(c.directory, "raft.json")
+            let original = std.sys.Fs.read_text(head)?
+            let tail = n.journal.tail
+            let second = order_request("second", "shoes")
+            assert raft_submit(mut n.raft, std.json.encode(second)) == 3
+            // SimDisk counts write, file sync and directory sync for each of
+            // the initial head, first segment and updated head.
+            let op = 10 + fault
+            let sync = fault == 1 || fault == 3
+            let disk = std.sim.SimFsFaults {
+                eio_at: if sync { op } else { 0 }, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0,
+                short_write_at: if sync { 0 } else { 4 + fault / 2 }, drop_dirty_on_sync_eio: true,
+                ordered_volatile: false, subsector_tear: false,
+            }
+            std.sim.Disk.faults(disk)
+            let .Err(error) = try persist(mut n) else { assert false; return }
+            assert error.kind == .Other { code: std.os.EIO }
+            assert n.raft.dirty && std.sys.Fs.read_text(head)? == original
+            if fault == 0 { assert std.sys.Fs.stat(segment_path(c, 0, 1))?.len > tail }
+            if fault == 1 { assert std.sys.Fs.stat(segment_path(c, 0, 1))?.len == tail }
+            let old = fixture_node(c)
+            assert recover(mut old)?.ok && old.raft.commit == 2
+            assert old.state.jobs.contains("first") && !old.state.jobs.contains("second")
+            disk.eio_at = 0
+            disk.short_write_at = 0
+            std.sim.Disk.faults(disk)
+            persist(mut n)?
+            std.sim.Disk.crash(fault)
+            let fresh = fixture_node(c)
+            assert recover(mut fresh)?.ok && fresh.raft.commit == 3
+            assert fresh.state.jobs.len() == 2 && fresh.state.receipts.len() == 2
+            assert apply(mut fresh.state, second).ok && fresh.state.jobs.len() == 2
+        }
+    }
+}
+
+priv fn submit_claim(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let claim: Vec<str> = ["jobs", "claim", "item", "0", "100", "worker", "--request-id", "claim"]
+    raft_elect(mut n.raft)
+    if raft_submit(mut n.raft, std.json.encode(claim)) == 0 {
+        fail std.sys.IoError { kind: .Invalid, path: n.config.directory.clone() }
+    }
+    persist(mut n)?
+}
+
+priv layer ClaimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    // Only a completed publication promises the client a durable claim.
+    let published: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
+
+    fn setup() fails { std.sys.IoError } {
+        published.set(false)
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let _ = raft_submit(mut n.raft, std.json.encode(order_request("item", "books")))
+        persist(mut n)?
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: true,
+        })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        let restored = recover(mut n) ?? failure("invalid journal")
+        if !restored.ok { fail std.sys.IoError { kind: .Invalid, path: n.config.directory.clone() } }
+        submit_claim(mut n)?
+        published.set(true)
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let restored = recover(mut n) ?? failure("invalid journal")
+        if !restored.ok || !n.state.receipts.contains("order-item") { return false }
+        let claimed = n.state.receipts.contains("claim")
+        if published.get() && !claimed { return false }
+        if claimed {
+            if n.raft.commit != 4 || n.state.leases != 1 || !n.state.jobs.index.running.contains("item") { return false }
+        } else if n.raft.commit != 2 || n.state.leases != 0 || !n.state.jobs.index.running.is_empty() { return false }
+
+        // The acknowledgement was lost. Retry through the WAL and restart again.
+        submit_claim(mut n)?
+        let retry = replay(mut n) ?? failure("invalid replay")
+        if !retry.ok { return false }
+        std.sim.Disk.crash(0)
+        let reboot = fixture_node(c)
+        let result = recover(mut reboot) ?? failure("invalid retry")
+        if !result.ok || reboot.state.receipts.len() != 2 || reboot.state.leases != 1 ||
+            reboot.state.queue_leases.lookup("pack") != .Some(1) || !reboot.state.jobs.index.running.contains("item") {
+            return false
+        }
+        let .Some(job) = reboot.state.jobs.get_view("item") else { return false }
+        job.attempts == 1 && job.history.len() == 1 && job.state == "running" && retry.body == std.json.encode(job)
+    }
+}
+
+test "storage: losing a claim acknowledgement at any WAL publication step grants a single lease on retry" {
+    provide { std.sim.SimDisk, std.sys.SimFs, ClaimCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.passed()
+    }
+}
+
+priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let _ = raft_submit(mut n.raft, std.json.encode(order_request("before", "books")))
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+        persist(mut n)?
+        if (try replay(mut n)).is_err() { fail std.sys.IoError { kind: .Invalid, path: c.directory.clone() } }
+        let .Some(snap) = capture(n) else { fail std.sys.IoError { kind: .Invalid, path: staged(c) } }
+        let _ = prepare(c, snap)?
+        let _ = raft_submit(mut n.raft, std.json.encode(order_request("after", "shoes")))
+        persist(mut n)?
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+            drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: true,
+        })
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let result = recover(mut n) ?? failure("invalid journal")
+        if !result.ok { fail std.sys.IoError { kind: .Invalid, path: c.directory.clone() } }
+        let data = std.sys.Fs.read_text(staged(c)) ?? ""
+        let .Ok(snap) = try std.json.decode<Snapshot>(data) else {
+            fail std.sys.IoError { kind: .Invalid, path: staged(c) }
+        }
+        publish(mut n, Prepared { base: move snap.base, digest: file_digest(data), data: move data })?
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let c = discovery_fixture("7001", false)
+        let n = fixture_node(c)
+        let result = recover(mut n) ?? failure("invalid journal")
+        if !result.ok || n.raft.commit != CHECKPOINT_INTERVAL + 1 || n.applied != n.raft.commit { return false }
+        if n.raft.base.index != 0 && n.raft.base.index != CHECKPOINT_INTERVAL { return false }
+        if n.state.jobs.len() != 2 || n.state.receipts.len() != 2 { return false }
+        if !apply(mut n.state, order_request("before", "books")).ok ||
+            !apply(mut n.state, order_request("after", "shoes")).ok { return false }
+        // The scheduler must see both the replayed suffix and the checkpoint.
+        let query: Vec<str> = ["jobs", "next", "pack", "packing-slip", "2", "0"]
+        let .Ok(first) = try std.json.decode<Job>(read_jobs(n.state, query).body) else { return false }
+        if first.submission.id != "after" || !write_job(mut n.state, ["jobs", "cancel", "after", "0"]).ok {
+            return false
+        }
+        let .Ok(second) = try std.json.decode<Job>(read_jobs(n.state, query).body) else { return false }
+        second.submission.id == "before"
+    }
+}
+
+test "storage: every cut around checkpoint publication retains the acknowledged suffix" {
+    provide { std.sim.SimDisk, std.sys.SimFs, CheckpointCuts } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0 && sweep.checks() > sweep.edges() * 2
+        assert sweep.passed()
+    }
+}

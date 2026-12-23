@@ -34,26 +34,44 @@ struct Job {
     history: Vec<Attempt>,
 }
 
+fn JobCandidate.consider(mut candidate: JobCandidate, id: str, due: u64) {
+    if candidate.id.is_empty() || due < candidate.due || (due == candidate.due && id < candidate.id) {
+        candidate.id = id.clone()
+        candidate.due = due
+    }
+}
+
 fn read_jobs(s: State, args: Vec<str>) -> Reply {
     if args[1] == "next" && args.len() == 6 {
         let .Some(version) = job_number(args[4]) else { return failure("Invalid version") }
         let .Some(now) = job_number(args[5]) else { return failure("Invalid time") }
-        let chosen = ""
-        let due = 0u64
-        for id in s.jobs.keys_view() {
-            let .Some(job) = s.jobs.get_view(id) else { continue }
-            if job.submission.queue != args[2] || job.submission.name != args[3] ||
-                job.submission.version != version { continue }
-            if job.state != "running" && job.state != "queued" { continue }
-            if job.state == "queued" && !room_for_claim(s, job.submission.queue) { continue }
-            let time = if job.state == "running" { job.expiresAt } else { job.eligibleAt }
-            if time <= now && (chosen.is_empty() || time < due || (time == due && id < chosen)) {
-                chosen = id.clone()
-                due = time
+        let local_full = queue_full(s, args[2])
+        let available = !local_full && s.leases < LEASE_LIMIT
+        let blocked = false
+        let chosen = JobCandidate { id: "", due: 0 }
+        let blocker = JobCandidate { id: "", due: 0 }
+        let key = JobDefinition { queue: args[2].clone(), name: args[3].clone(), version }
+        if s.jobs.index.next_queued(key) is .Some(first) {
+            if first.due <= now {
+                if available { chosen = move first }
+                else { blocked = true }
             }
         }
-        if chosen.is_empty() { return success("") }
-        let .Some(job) = s.jobs.get_view(chosen) else { return failure("Job not found") }
+        // A global or per-queue limit can require expiring another definition.
+        // The running set contains at most LEASE_LIMIT IDs across all queues.
+        for id in s.jobs.index.running.items_view() {
+            let .Some(job) = s.jobs.get_view(id) else { continue }
+            if job.expiresAt > now { continue }
+            let local = job.submission.queue == args[2]
+            let matches = local && job.submission.name == args[3] && job.submission.version == version
+            if matches { chosen.consider(id, job.expiresAt) }
+            else if blocked && (local || !local_full) { blocker.consider(id, job.expiresAt) }
+        }
+        // Only offer an unrelated lease when it blocks eligible work. The
+        // worker must still submit a fenced expire command to free the slot.
+        if chosen.id.is_empty() && blocked { chosen = move blocker }
+        if chosen.id.is_empty() { return success("") }
+        let .Some(job) = s.jobs.get_view(chosen.id) else { return failure("Job not found") }
         return success(std.json.encode(job))
     }
     if args[1] == "show" && args.len() == 3 {
@@ -63,7 +81,7 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
     if (args[1] != "list" && args[1] != "dead") || args.len() != 4 || args[2] != "--queue" {
         return failure("Expected jobs list --queue QUEUE or jobs show ID")
     }
-    let ids = s.jobs.keys()
+    let ids = s.jobs.records.keys()
     ids.sort()
     let body = "ID  DEFINITION  VERSION  STATE  ATTEMPTS"
     for id in ids {
@@ -93,7 +111,7 @@ fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
     }
     depth.for_each { queue, count => s.queue_depths.insert(queue.clone(), count) }
     for job in jobs {
-        s.jobs.insert(job.id.clone(), Job {
+        s.jobs.save(Job {
             submission: job.clone(), state: "queued", attempts: 0, eligibleAt: job.notBefore,
             revision: 0, expiresAt: 0, deadline: 0, progress: 0, history: [],
         })
@@ -122,7 +140,7 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
         } else if job.state != "queued" { return failure("Job already terminal") }
         job.state = "cancelled"
         decrement(mut s.queue_depths, job.submission.queue)
-        s.jobs.insert(args[2].clone(), move job)
+        s.jobs.save(move job)
         return success("cancelled")
     }
     if args[1] == "enqueue" && args.len() == 3 {
@@ -134,7 +152,7 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
     let .Some(now) = job_number(args[4]) else { return failure("Invalid time") }
     let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
     if token != job.attempts { return failure("Stale attempt") }
-    if args[1] == "claim" && !room_for_claim(s, job.submission.queue) { return failure("Job unavailable") }
+    if args[1] == "claim" && (s.leases >= LEASE_LIMIT || queue_full(s, job.submission.queue)) { return failure("Job unavailable") }
     let result = transition(mut job, args, now)
     if result.ok {
         let queue = job.submission.queue
@@ -147,7 +165,7 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
             release_lease(mut s, queue)
             if job.state != "queued" { decrement(mut s.queue_depths, queue) }
         }
-        s.jobs.insert(args[2].clone(), move job)
+        s.jobs.save(move job)
     }
     result
 }
@@ -241,8 +259,8 @@ fn job_number(raw: str) -> Option<u64> {
     value
 }
 
-fn room_for_claim(s: State, queue: str) -> bool {
-    s.leases < LEASE_LIMIT && (s.queue_leases.get_cloned(queue) ?? 0) < (s.queue_limits.get_cloned(queue) ?? LEASE_LIMIT)
+fn queue_full(s: State, queue: str) -> bool {
+    (s.queue_leases.lookup(queue) ?? 0) >= (s.queue_limits.lookup(queue) ?? LEASE_LIMIT)
 }
 
 fn decrement(mut counts: Map<str, u64>, queue: str) {

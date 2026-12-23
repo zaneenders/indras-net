@@ -17,16 +17,25 @@ struct Delta { previous: str, keep: u64, entries: Vec<RaftEntry> }
 @derive(std.Json)
 struct Snapshot { base: Base, state: State }
 
+struct OutgoingSnapshot {
+    term: u64, index: u64, data: str, digest: str, offsets: Map<str, u64>,
+}
+
 struct Journal {
     size: u64,
     segments: u64, tail: u64, digest: str, snapshot: str, snapshot_id: str,
     incoming: std.bytes.Bytes, receiving: str, offsets: Map<str, u64>,
+    outgoing: OutgoingSnapshot,
+}
+
+fn empty_outgoing() -> OutgoingSnapshot {
+    OutgoingSnapshot { term: 0, index: 0, data: "", digest: "", offsets: Map.new() }
 }
 
 fn new_journal() -> Journal {
     Journal {
         size: 0, segments: 0, tail: 0, digest: "", snapshot: "", snapshot_id: "", incoming: std.bytes.Bytes.new(),
-        receiving: "", offsets: Map.new(),
+        receiving: "", offsets: Map.new(), outgoing: empty_outgoing(),
     }
 }
 
@@ -74,14 +83,25 @@ fn install(mut n: Node, base: Base, data: str) needs { std.sys.Fs } fails { std.
     n.raft.retired = base.retired.clone()
     n.raft.commit = base.index
     n.applied = base.index
-    n.raft.log = []
+    // A delayed snapshot must not erase entries acknowledged past its boundary.
+    if base.index <= raft_last(n.raft) && raft_term_at(n.raft, base.index) == base.term {
+        n.raft.log = n.raft.log.slice(base.index - n.raft.base.index, n.raft.log.len())
+    } else {
+        n.raft.log = []
+    }
     publish_generation(mut n, Prepared { base: base.clone(), data: data.clone(), digest: file_digest(data) })?
 }
 
 fn publish_generation(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
     let prior = n.raft.base.index
     let segments = n.journal.segments
-    n.journal = new_journal()
+    let previous = std.mem.replace(mut n.journal, new_journal())
+    if n.raft.leader == n.raft.id {
+        n.journal.outgoing = retain_transfers(n.raft, move previous)
+    } else if !previous.receiving.is_empty() {
+        n.journal.receiving = move previous.receiving
+        n.journal.incoming = move previous.incoming
+    }
     n.journal.snapshot = move prepared.data
     n.journal.digest = move prepared.digest
     n.journal.snapshot_id = n.journal.digest.clone()
@@ -158,21 +178,33 @@ const WAL_BYTES: u64 = 4194304
 
 fn append_delta(mut n: Node, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let line = "$raw\n"
-    if n.journal.segments == 0 || n.journal.tail + line.len() > WAL_BYTES {
-        n.journal.segments = n.journal.segments + 1
-        durable(segment_path(n.config, n.raft.base.index, n.journal.segments), line)?
-        n.journal.tail = line.len()
-        return
+    if n.journal.segments > 0 {
+        let path = segment_path(n.config, n.raft.base.index, n.journal.segments)
+        if append_to_tail(path, n.journal.tail, line)? {
+            n.journal.tail = n.journal.tail + line.len()
+            return
+        }
     }
-    let path = segment_path(n.config, n.raft.base.index, n.journal.segments)
+    let next = n.journal.segments + 1
+    durable(segment_path(n.config, n.raft.base.index, next), line)?
+    n.journal.segments = next
+    n.journal.tail = line.len()
+}
+
+priv fn append_to_tail(path: str, tail: u64, line: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
     defer std.sys.Fs.close_quiet(move fd)
     let size = std.sys.Fs.stat_fd(fd)?.len
-    if size < n.journal.tail { fail std.sys.IoError { kind: .Invalid, path } }
-    if size > n.journal.tail { std.sys.Fs.truncate(fd, n.journal.tail)? }
-    if std.sys.Fs.write_at(fd, n.journal.tail, line)? != line.len() {
-        fail std.sys.IoError { kind: .Invalid, path }
+    if size < tail { fail std.sys.IoError { kind: .Invalid, path: path.clone() } }
+    if size > tail { std.sys.Fs.truncate(fd, tail)? }
+    // Only the last segment has a published byte limit. Seal it before rotation.
+    if tail + line.len() > WAL_BYTES {
+        std.sys.Fs.sync(fd, .Stable)?
+        return false
+    }
+    if std.sys.Fs.write_at(fd, tail, line)? != line.len() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
     }
     std.sys.Fs.sync(fd, .Stable)?
-    n.journal.tail = n.journal.tail + line.len()
+    true
 }

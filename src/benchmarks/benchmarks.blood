@@ -35,3 +35,39 @@ pub fn bench_snapshot_encode(mut b: std.perf.Bencher) -> u64 {
     while b.step() { bytes = bytes + std.json.encode(s).len() }
     bytes
 }
+
+fn measure_job_selection(mut b: std.perf.Bencher, history: u64, pending: u64) -> u64 {
+    let s = new_state()
+    let job = Submission {
+        id: "", queue: "pack", name: "box", version: 1, input: "books", maximumAttempts: 3,
+        initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1000, timeout: 60000,
+    }
+    for i in 0..history {
+        job.id = "done-$i"
+        let _ = enqueue(mut s, [job.clone()])
+        let _ = write_job(mut s, ["jobs", "cancel", job.id.clone(), "0"])
+    }
+    for i in 0..pending {
+        job.id = "future-$i"
+        let _ = enqueue(mut s, [job.clone()])
+    }
+    job.id = "ready"
+    job.notBefore = 0
+    let _ = enqueue(mut s, [move job])
+    let args: Vec<str> = ["jobs", "next", "pack", "box", "1", "0"]
+    let bytes = 0u64
+    while b.step() { bytes = bytes + read_jobs(s, args).body.len() }
+    bytes
+}
+
+pub fn bench_jobs_next_single(mut b: std.perf.Bencher) -> u64 {
+    measure_job_selection(mut b, 0, 0)
+}
+
+pub fn bench_jobs_next_history(mut b: std.perf.Bencher) -> u64 {
+    measure_job_selection(mut b, 8192, 0)
+}
+
+pub fn bench_jobs_next_full_queue(mut b: std.perf.Bencher) -> u64 {
+    measure_job_selection(mut b, 0, 4095)
+}

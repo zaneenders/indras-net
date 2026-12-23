@@ -10,7 +10,7 @@ struct Receipt { command: str, reply: Reply }
 pub struct State {
     data: Page,
     catalog: Map<str, u64>,
-    jobs: Map<str, Job>,
+    jobs: JobStore,
     queue_depths: Map<str, u64>,
     sessions: Map<str, u64>,
     queue_limits: Map<str, u64>,
@@ -27,7 +27,7 @@ pub fn new_state() -> State {
     State {
         data: Page.empty(),
         catalog: Map.new(),
-        jobs: Map.new(),
+        jobs: JobStore.new(),
         queue_depths: Map.new(),
         sessions: Map.new(), queue_limits: Map.new(), queue_leases: Map.new(),
         receipts: Map.new(),

@@ -22,18 +22,25 @@ fn wire_error(kind: std.sys.IoKind) -> std.sys.IoError {
 
 fn retry_io(kind: std.sys.IoKind, deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
     if kind != .WouldBlock { fail wire_error(kind) }
-    if std.sys.Clock.now() >= deadline { fail wire_error(.TimedOut) }
-    std.sys.Clock.sleep(std.time.millis(1))
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail wire_error(.TimedOut) }
+    std.sys.Clock.sleep(std.time.nanos(std.num.min(1000000, deadline - now)))
 }
 
-fn send_frame(fd: std.os.Fd, data: str, deadline: u64)
-    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+fn frame_bytes(data: str) -> std.bytes.Bytes fails { std.sys.IoError } {
     if data.len() >= FRAME_LIMIT { fail wire_error(.Invalid) }
     let tx = std.bytes.Bytes.new()
     tx.push_str(data)
     tx.push_byte(10)
+    move tx
+}
+
+fn send_frame(fd: std.os.Fd, data: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let tx = frame_bytes(data)?
     let pos: u64 = 0
     while pos < tx.len() {
+        if std.sys.Clock.now() >= deadline { fail wire_error(.TimedOut) }
         try {
             let sent = std.sys.Net.send_from(fd, tx, pos)?
             if sent == 0 { fail wire_error(.BrokenPipe) }
@@ -46,6 +53,7 @@ fn read_frame(fd: std.os.Fd, deadline: u64) -> str
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let rx = std.bytes.Bytes.new()
     while rx.len() < FRAME_LIMIT {
+        if std.sys.Clock.now() >= deadline { fail wire_error(.TimedOut) }
         try {
             let n = std.sys.Net.recv_upto(fd, mut rx, std.num.min(65536, FRAME_LIMIT - rx.len()))?
             if n == 0 { fail wire_error(.UnexpectedEof) }
@@ -57,10 +65,13 @@ fn read_frame(fd: std.os.Fd, deadline: u64) -> str
 
 fn exchange(scope_id: str, peer: str, args: Vec<str>, timeout: u64) -> Reply
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
-    let fd = std.sys.Net.connect(address(peer)?, .Some(std.os.Timespec { sec: 0, nsec: 150000000 }))?
+    // Dial, send and receive share one budget, even if every I/O call makes progress.
+    if timeout == 0 { fail wire_error(.TimedOut) }
+    let deadline = std.sys.Clock.now().saturating_add(timeout)
+    let dial = std.os.Timespec { sec: 0, nsec: std.num.min(timeout, 150000000).to_i64() }
+    let fd = std.sys.Net.connect(address(peer)?, .Some(dial))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
-    let deadline = std.sys.Clock.now() + timeout
     send_frame(fd, std.json.encode(Request { scope_id: scope_id.clone(), args: args.clone() }), deadline)?
     std.json.decode<Reply>(read_frame(fd, deadline)?)?
 }

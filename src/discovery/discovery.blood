@@ -43,6 +43,7 @@ fn discovery_new(c: Config) -> Discovery {
         peer: c.peer.clone(), name: c.name.clone(), services, incarnation: 1, state: "alive",
     }
     let d = Discovery { members: [local], cursor: 1, next_probe: 0 }
+    discovery_seed(mut d, c.seed)
     discovery_seed(mut d, c.genesis)
     d
 }
@@ -171,11 +172,11 @@ fn discover(mut d: Discovery, c: Config, voters: Vec<str>) needs { std.sys.Net, 
 }
 
 @derive(std.Json)
-struct Contacts { store: str, peer: str, seeds: Vec<str>, retired: Vec<str> }
+struct Contacts { scope_id: str, replica: str, seeds: Vec<str>, retired: Vec<str> }
 
 // Restore addresses and retirements, never a previous liveness observation.
 fn save_members(n: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let contacts = Contacts { store: n.config.store.clone(), peer: n.config.peer.clone(), seeds: [], retired: [] }
+    let contacts = Contacts { scope_id: binding(n.config), replica: replica_id(n.config), seeds: [], retired: [] }
     for i in 1..n.discovery.members.len() {
         let m = n.discovery.members[i]
         if m.state == "retired" { contacts.retired.push(m.peer.clone()) }
@@ -188,7 +189,7 @@ fn restore_members(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError, st
     let path = "${n.config_path}.contacts"
     if !std.sys.Fs.exists(path)? { return }
     let contacts = std.json.decode<Contacts>(std.sys.Fs.read_text(path)?)?
-    if contacts.store != n.config.store || contacts.peer != n.config.peer { return }
+    if contacts.scope_id != binding(n.config) || contacts.replica != replica_id(n.config) { return }
     for seed in contacts.seeds {
         if valid_peer(seed) { discovery_seed(mut n.discovery, seed) }
     }

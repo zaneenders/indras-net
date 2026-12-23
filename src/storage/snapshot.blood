@@ -9,40 +9,100 @@ struct SnapshotChunk {
 @derive(std.Json)
 struct SnapshotAck { id: str, term: u64, next: u64, installed: bool }
 
-fn snapshot_chunk(n: Node, peer: str) -> SnapshotChunk {
-    let offset = n.journal.offsets.lookup(peer) ?? 0
-    let bytes = std.bytes.Bytes.new()
-    let total = n.journal.snapshot.len()
-    bytes.push_str_range(n.journal.snapshot, offset, std.num.min(FILE_CHUNK, total - offset))
-    SnapshotChunk {
-        leader: n.raft.id.clone(), term: n.raft.term, index: n.raft.base.index,
-        digest: n.journal.snapshot_id.clone(), offset, total, data: std.enc.base64_str(bytes, .Standard),
+fn snapshot_peer(r: Raft, peer: str) -> bool {
+    peer != r.id && (raft_voter(r, peer) || r.learners.contains(peer))
+}
+
+// Keep one shared image for transfers that span local checkpoints. An
+// unreachable voter must neither block compaction nor pin every generation.
+fn retain_transfers(r: Raft, move journal: Journal) -> OutgoingSnapshot {
+    let old = move journal.outgoing
+    if old.term == r.term {
+        for peer in old.offsets.keys() {
+            if !snapshot_peer(r, peer) { let _ = old.offsets.remove(peer) }
+        }
+        if !old.offsets.is_empty() { return move old }
     }
+    for peer in journal.offsets.keys() {
+        if !snapshot_peer(r, peer) { let _ = journal.offsets.remove(peer) }
+    }
+    if journal.offsets.is_empty() { return empty_outgoing() }
+    OutgoingSnapshot {
+        term: r.term, index: r.base.index, data: move journal.snapshot,
+        digest: move journal.snapshot_id, offsets: move journal.offsets,
+    }
+}
+
+fn sending_previous(n: Node, peer: str) -> bool {
+    n.journal.outgoing.term == n.raft.term && n.journal.outgoing.offsets.contains(peer)
+}
+
+fn snapshot_chunk(n: Node, peer: str) -> SnapshotChunk {
+    if sending_previous(n, peer) {
+        let old = n.journal.outgoing
+        return encode_chunk(n.raft, old.index, old.digest, old.data, old.offsets.lookup(peer) ?? 0)
+    }
+    encode_chunk(n.raft, n.raft.base.index, n.journal.snapshot_id, n.journal.snapshot, n.journal.offsets.lookup(peer) ?? 0)
+}
+
+fn encode_chunk(r: Raft, index: u64, digest: str, data: str, offset: u64) -> SnapshotChunk {
+    let bytes = std.bytes.Bytes.new()
+    let total = data.len()
+    bytes.push_str_range(data, offset, std.num.min(FILE_CHUNK, total - offset))
+    SnapshotChunk {
+        leader: r.id.clone(), term: r.term, index,
+        digest: digest.clone(), offset, total, data: std.enc.base64_str(bytes, .Standard),
+    }
+}
+
+fn forget_transfer(mut journal: Journal, peer: str) {
+    let _ = journal.offsets.remove(peer)
+    let _ = journal.outgoing.offsets.remove(peer)
+    if journal.outgoing.offsets.is_empty() { journal.outgoing = empty_outgoing() }
 }
 
 fn send_snapshot(mut n: Node, peer: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
     fails { std.sys.IoError } {
     let chunk = snapshot_chunk(n, peer)
     let result = exchange(binding(n.config), replica_endpoint(peer), ["snapshot", peer.clone(), std.json.encode(chunk)], 500000000) ?? failure("offline")
-    if !result.ok { return }
-    let .Ok(ack) = try std.json.decode<SnapshotAck>(result.body) else { return }
-    if ack.id != peer { return }
-    if ack.term > n.raft.term {
-        raft_follow(mut n.raft, ack.term)
-        persist(mut n)?
+    if !result.ok {
+        forget_transfer(mut n.journal, peer)
         return
     }
-    if ack.term != n.raft.term { return }
+    let .Ok(ack) = try std.json.decode<SnapshotAck>(result.body) else { return }
+    snapshot_reply(mut n, peer, chunk, ack)
+    persist(mut n)?
+}
+
+priv fn snapshot_reply(mut n: Node, peer: str, chunk: SnapshotChunk, ack: SnapshotAck) {
+    if ack.id != peer || !snapshot_peer(n.raft, peer) { return }
+    if ack.term > n.raft.term {
+        raft_follow(mut n.raft, ack.term)
+        return
+    }
+    if ack.term != n.raft.term || chunk.term != n.raft.term || n.raft.leader != n.raft.id ||
+        chunk.leader != n.raft.id || (ack.installed && ack.next != 0) { return }
+    let previous = sending_previous(n, peer)
+    if previous {
+        if chunk.index != n.journal.outgoing.index || chunk.digest != n.journal.outgoing.digest ||
+            chunk.offset != (n.journal.outgoing.offsets.lookup(peer) ?? 0) { return }
+    } else if chunk.index != n.raft.base.index || chunk.digest != n.journal.snapshot_id ||
+        chunk.offset != (n.journal.offsets.lookup(peer) ?? 0) { return }
     if ack.installed {
-        let _ = n.journal.offsets.remove(peer)
+        forget_transfer(mut n.journal, peer)
         let reply = RaftReply {
             id: peer.clone(), term: ack.term, election: false, success: true, through: chunk.index,
         }
         raft_reply(mut n.raft, peer, std.json.encode(reply)) ?? ()
-        persist(mut n)?
     } else if ack.next < chunk.total {
-        if ack.next > chunk.offset && n.raft.learners.contains(peer) { n.raft.waiting = 0 }
-        n.journal.offsets.insert(peer.clone(), ack.next)
+        if ack.next > chunk.offset {
+            // Progress confirms contact. Only installation advances the matched index.
+            raft_note_response(mut n.raft, peer)
+            if n.raft.learners.contains(peer) { n.raft.waiting = 0 }
+        }
+        if ack.next == 0 { forget_transfer(mut n.journal, peer) }
+        else if previous { n.journal.outgoing.offsets.insert(peer.clone(), ack.next) }
+        else { n.journal.offsets.insert(peer.clone(), ack.next) }
     }
 }
 
@@ -78,8 +138,9 @@ fn receive_snapshot(mut n: Node, chunk: SnapshotChunk) -> Reply needs { std.sys.
     if file_digest(n.journal.incoming.view_of()) != chunk.digest { return snapshot_ack(n, 0, false) }
     let .Ok(data) = try n.journal.incoming.to_str() else { return failure("invalid snapshot text") }
     let .Ok(snap) = try std.json.decode<Snapshot>(data) else { return failure("invalid snapshot state") }
-    if snap.base.index != chunk.index || snap.base.term > chunk.term || snap.base.term == 0 ||
-        !raft_valid_voters(snap.base.voters) { return failure("invalid snapshot prefix") }
+    if snap.base.index != chunk.index || !raft_valid_base(snap.base, n.raft.initial, chunk.term) {
+        return failure("invalid snapshot prefix")
+    }
     install(mut n, snap.base, data)?
     n.state = move snap.state
     snapshot_ack(n, 0, true)

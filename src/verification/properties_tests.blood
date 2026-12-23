@@ -157,6 +157,37 @@ test "verification: election safety and committed prefixes survive lost replies 
     }
 }
 
+test "verification: blocked queues reclaim expired leases in deadline and ID order" (seed: u64) {
+    verify.property(name: "lease selection", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+        let state = new_state()
+        let limit = 1 + t.pick(8)
+        if !write_job(mut state, ["jobs", "limit", "pack", "$limit"]).ok { return false }
+        let .Ok(job) = try std.json.decode<Submission>(sample_job()) else { return false }
+        let due: Vec<str> = []
+        let now = 15000 + t.pick(4)
+        for i in 0..limit {
+            // Equal deadlines are common. Insert in reverse ID order.
+            let start = t.pick(4)
+            job.id = "old-${limit - i}"
+            if !enqueue(mut state, [job.clone()]).ok { return false }
+            if !write_job(mut state, ["jobs", "claim", job.id.clone(), "0", "$start", "old"]).ok { return false }
+            if start + 15000 <= now { due.push("${start + 15000}-${job.id}") }
+        }
+        due.sort()
+        if !apply(mut state, order_request("live", "books")).ok { return false }
+        let query: Vec<str> = ["jobs", "next", "pack", "packing-slip", "2", "$now"]
+        let next = read_jobs(state, query)
+        if !next.ok || state.leases != limit { return false }
+        if due.is_empty() { return next.body.is_empty() }
+        let .Ok(expired) = try std.json.decode<Job>(next.body) else { return false }
+        let id = expired.submission.id
+        if expired.state != "running" || "${expired.expiresAt}-$id" != due[0] { return false }
+        if !write_job(mut state, ["jobs", "expire", id.clone(), "1", "$now", "1"]).ok { return false }
+        let .Ok(ready) = try std.json.decode<Job>(read_jobs(state, query).body) else { return false }
+        ready.submission.id == "live" && ready.state == "queued" && state.leases == limit - 1
+    }
+}
+
 test "verification: lease fencing survives clock skew and abandoned attempts" (seed: u64) {
     verify.property(name: "lease", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
         let state = new_state()

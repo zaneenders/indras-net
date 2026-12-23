@@ -4,6 +4,7 @@ namespace indra
 struct Config {
     cluster: str,
     replica: str,
+    seed: str,
     store: str,
     name: str,
     peer: str,
@@ -66,10 +67,10 @@ fn valid_config(c: Config) -> bool {
         if path == "/" || roots.contains(path) { return false }
         roots.push(path)
     }
-    file_id(c.cluster) && file_id(c.replica) &&
+    file_id(c.cluster) && file_id(c.replica) && valid_peer(c.seed) &&
         (c.replica != c.cluster || (!c.client && c.peer == c.genesis)) &&
         !c.store.is_empty() && !c.name.is_empty() && valid_peer(c.genesis) &&
-        (!c.client || c.genesis != c.peer) && !c.peer.starts_with("0.0.0.0:") &&
+        !c.peer.starts_with("0.0.0.0:") &&
         valid_peer(c.peer) && valid_peer(c.listen) && (c.client || c.directory.starts_with("/")) &&
         (c.blob.is_empty() || c.blob.starts_with("/")) &&
         (c.shared.is_empty() || c.shared.starts_with("/"))
@@ -85,20 +86,21 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Ra
     let port = option(args, "--port", "7331")
     let advertised = option(args, "--advertised-host", host)
     let peer = "$advertised:$port"
-    let genesis = if mode == "bootstrap" { peer.clone() } else {
+    let seed = if mode == "bootstrap" { peer.clone() } else {
         option(args, "--bootstrap-node", option(args, "--seed", ""))
     }
-    if mode != "bootstrap" && peer == genesis { return failure("expected a distinct bootstrap endpoint") }
+    if mode != "bootstrap" && peer == seed { return failure("expected a distinct bootstrap endpoint") }
+    let genesis = seed.clone()
     let store = option(args, "--store-id", "")
     let cluster = if mode == "bootstrap" { file_digest(std.sys.Random.bytes(32)?) } else {
-        let .Some(id) = identify(genesis) else { return failure("bootstrap unavailable") }
+        let .Some(id) = identify(seed) else { return failure("bootstrap unavailable") }
         if id.store != store { return failure("wrong bootstrap identity") }
         genesis = id.genesis.clone()
         id.cluster.clone()
     }
     let replica = if mode == "bootstrap" { cluster.clone() } else { file_digest(std.sys.Random.bytes(32)?) }
     let c = Config {
-        store, cluster, replica,
+        store, cluster, replica, seed,
         name: option(args, "--name", peer),
         peer, listen: "$host:$port", genesis,
         directory: option(args, "--replica-directory", ""),

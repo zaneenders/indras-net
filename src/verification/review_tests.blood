@@ -1,0 +1,125 @@
+namespace indra
+
+test "review: an unadmitted replacement cannot elect a leader missing a committed write" {
+    let ids: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", ids)
+    let b = raft_new("b", ids)
+    let c = raft_new("c", ids)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    let _ = raft_submit(mut a, "baseline")
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut c)?
+    let index = raft_submit(mut a, "acknowledged")
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert a.commit == index && b.commit == index && c.commit < index
+    // A goes offline. An empty join directory comes up on B's old endpoint.
+    let replacement = raft_new("b", ["a"])
+    if !can_campaign(replacement, probe(c), false) { return }
+    raft_elect(mut c)
+    raft_exchange(mut c, mut replacement)?
+    if c.leader != c.id { return }
+    for _ in 0..3 { raft_exchange(mut c, mut replacement)? }
+    assert c.commit < index || c.log[index - 1] == a.log[index - 1]
+}
+
+test "review: a lagging voter makes progress across checkpoints" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let source = demo_config(tmp.path(), "leader", "")?
+        let target = demo_config(tmp.path(), "voter", source.peer)?
+        let voters: Vec<str> = [replica_id(source), "other", replica_id(target)]
+        let a = fixture_node(source)
+        a.raft = raft_new(replica_id(source), voters)
+        let other = raft_new("other", voters)
+        let b = fixture_node(target)
+        raft_elect(mut a.raft)
+        raft_exchange(mut a.raft, mut other)?
+        let cmd: Vec<str> = ["store", "put", "key", std.text.repeat("a", 3000000), "--request-id", "1"]
+        let _ = raft_submit(mut a.raft, std.json.encode(cmd))
+        for _ in 2..256 { let _ = raft_submit(mut a.raft, "") }
+        for _ in 0..5 { raft_exchange(mut a.raft, mut other)? }
+        let _ = replay(mut a)?
+        checkpoint(mut a)?
+        assert a.raft.base.index == 256
+        for generation in 1..=3 {
+            for round in 0..4 {
+                for i in 0..64 {
+                    let args: Vec<str> = ["store", "put", "k", "v", "--request-id", "id-$generation-$round-$i"]
+                    let _ = raft_submit(mut a.raft, std.json.encode(args))
+                }
+                raft_exchange(mut a.raft, mut other)?
+                let chunk = snapshot_chunk(a, replica_id(target))
+                let reply = receive_snapshot(mut b, chunk)?
+                let ack = std.json.decode<SnapshotAck>(reply.body)?
+                snapshot_reply(mut a, replica_id(target), chunk, ack)
+                if b.raft.commit > 0 { return }
+                let _ = replay(mut a)?
+            }
+            checkpoint(mut a)?
+        }
+        assert b.raft.commit > 0
+    }
+}
+
+test "review: expired leases from a retired queue cannot indefinitely block live work" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.queue = "retired"
+    for i in 0..LEASE_LIMIT {
+        job.id = "old-$i"
+        assert enqueue(mut s, [job.clone()]).ok
+        assert write_job(mut s, ["jobs", "claim", job.id.clone(), "0", "0", "worker"]).ok
+    }
+    assert apply(mut s, order_request("live", "books")).ok
+    let next = read_jobs(s, ["jobs", "next", "pack", "packing-slip", "2", "1000000"])
+    assert next.ok && !next.body.is_empty()
+}
+
+// Serve the real loopback socket as soon as the client finishes its frame.
+// Both halves make progress even with only one scheduler worker.
+priv layer BootstrapPeer(listener: std.os.Fd, id: Identity): std.sys.Net needs { std.sys.Net, std.sys.Clock } {
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let sent = std.sys.Net.send_from(fd, tx, from)?
+        if from + sent != tx.len() { return sent }
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let deadline = std.sys.Clock.now() + 2000000000
+        let raw = read_frame(server, deadline) ?? ""
+        let .Ok(req) = try std.json.decode<Request>(raw) else { fail wire_error(.Invalid) }
+        if !req.scope_id.is_empty() || req.args != ["identity"] { fail wire_error(.Invalid) }
+        send_frame(server, std.json.encode(success(std.json.encode(id))), deadline)?
+        sent
+    }
+    ..
+}
+
+test "review: client retains the reachable seed after the genesis node leaves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let bind = std.sys.SocketAddr.parse_ip("127.0.0.1", 0)?
+        let listener = std.sys.Net.listen(bind, std.sys.ListenOptions { reuse_addr: false, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let seed = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let id = Identity { store: "test", cluster: file_digest("lineage"), genesis: "127.0.0.1:1" }
+        let path = tmp.join("client.json")?
+        let args: Vec<str> = ["init", "--store-id", "other", "--replica-startup", "client",
+            "--port", "2", "--bootstrap-node", seed.clone()]
+        provide { BootstrapPeer(listener, id) } {
+            let rejected = initialize(path, args)?
+            assert !rejected.ok && rejected.body == "wrong bootstrap identity" && !std.sys.Fs.exists(path)?
+            args[2] = id.store.clone()
+            assert initialize(path, args)?.ok
+        }
+        let c = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+        let n = fixture_node(c)
+        n.config_path = path.clone()
+        restore_members(mut n)?
+        assert c.client && c.seed == seed && c.genesis == id.genesis && c.cluster == id.cluster
+        assert discovery_index(n.discovery, seed) < n.discovery.members.len()
+    }
+}

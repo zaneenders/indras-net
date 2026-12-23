@@ -1,0 +1,287 @@
+namespace indra
+
+test "transport: connection timeout stays inside the discovery RPC budget" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {
+            short_io: false, eagain_one_in: 0, reset_one_in: 0, base_delay_ns: 0,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 1,
+        })
+        for budget in [45000000u64, 250000000u64] {
+            let start = std.sys.Clock.now()
+            let timed_out = try {
+                let _ = exchange("scope", "127.0.0.1:7001", ["status"], budget)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => kind == .TimedOut,
+                _ => ?
+            }
+            assert timed_out
+            assert std.sys.Clock.now() - start == std.num.min(budget, 150000000)
+            assert std.sim.NetCtrl.open_socket_count() == 0
+        }
+    }
+}
+
+test "transport: an exhausted RPC budget cannot put a late command on the wire" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sim.ClockCtrl.set_step(1000000)
+        let expired = try {
+            let _ = exchange("scope", "127.0.0.1:7001", order_request("late", "books"), 1000000)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == .TimedOut,
+            _ => ?
+        }
+        assert expired
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        assert std.sys.Net.readable(server)? == 0
+        assert std.sim.NetCtrl.open_socket_count() == 2
+    }
+}
+
+test "transport: a continuously progressing partial frame still expires" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        let faults = std.sim.NetFaults {
+            short_io: true, eagain_one_in: 0, reset_one_in: 0, base_delay_ns: 0,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+        }
+        std.sim.NetCtrl.set_faults(faults)
+        std.sim.TapeCtrl.load([1u64, 1, 1, 1, 1, 1, 1, 1])
+        std.sim.ClockCtrl.set_step(1)
+        let .Err(error) = try send_frame(client, "request", 3) else { assert false; return }
+        assert error.kind == .TimedOut
+        assert std.sys.Net.readable(server)? == 3
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        send_frame(server, "message", 100)?
+        std.sim.NetCtrl.set_faults(faults)
+        std.sim.TapeCtrl.load([1u64, 1, 1, 1, 1, 1, 1, 1])
+        let deadline = std.sim.ClockCtrl.peek_ns() + 3
+        let expired = try {
+            let _ = read_frame(client, deadline)?
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == .TimedOut,
+            _ => ?
+        }
+        assert expired && std.sys.Net.readable(client)? == 5
+        assert std.sim.ClockCtrl.sleeps() == 0
+    }
+}
+
+test "transport: backpressure cannot spend a full retry interval past the deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move client)
+        std.sys.Net.set_nonblocking(client, true)?
+        let server = std.sys.Net.accept_nonblocking(listener)?
+        defer std.sys.Net.close_quiet(move server)
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults {
+            short_io: false, eagain_one_in: 1, reset_one_in: 0, base_delay_ns: 0,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+        })
+        let .Err(error) = try send_frame(client, "request", 1500000) else { assert false; return }
+        assert error.kind == .TimedOut && std.sys.Clock.now() == 1500000
+        assert std.sys.Net.readable(server)? == 0
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        send_frame(client, "retry", 2000000)?
+        assert read_frame(server, 2000000)? == "retry\n"
+    }
+}
+
+test "transport: truncated and reset connections fail without waiting for the read deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        for reset in [false, true] {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            std.sys.Net.send(client, std.bytes.of_str("partial").view_of())?
+            if reset { std.sim.NetCtrl.reset_socket(client.borrow().raw_fd())? }
+            else { std.sys.Net.shutdown_write(client)? }
+            let rejected = try {
+                let _ = read_frame(server, 1000000)?
+                false
+            } catch {
+                std.sys.IoError { kind, .. } => if reset {
+                    kind == .Other { code: std.os.ECONNRESET }
+                } else { kind == .UnexpectedEof },
+                _ => ?
+            }
+            assert rejected && std.sim.ClockCtrl.sleeps() == 0
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
+}
+
+test "transport: a stalled reply cannot block a healthy reader or extend its own deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimDisk, std.sys.SimFs, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let n = fixture_node(discovery_fixture("7001", false))
+        let queue = std.sync.Channel.new<FileWork>(1)
+        defer std.sync.Channel.close_drain(move queue) { move work =>
+            match move work { .Request { fd, .. } => std.sys.Net.close_quiet(move fd) }
+        }
+        let commands: Vec<str> = []
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 2 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let healthy = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move healthy)
+        let stalled = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move stalled)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let faults = std.sim.NetFaults {
+            short_io: false, eagain_one_in: 2, reset_one_in: 0, base_delay_ns: 0,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+        }
+        // Both initial sends block. Only the health response can progress on the next pass.
+        for op in ["health", "identity"] {
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            let server = std.sys.Net.accept_nonblocking(listener)?
+            std.sim.NetCtrl.set_faults(faults)
+            std.sim.TapeCtrl.load([1u64])
+            let req = std.json.encode(Request { scope_id: binding(n.config), args: [op.clone()] })
+            process(mut n, move server, req, queue, mut commands, mut clients, mut out)?
+        }
+        assert clients.is_empty_linear() && commands.is_empty() && std.sim.ClockCtrl.sleeps() == 0
+        assert out.frames.len() == 2
+        std.sim.TapeCtrl.load([1u64, 0, 1])
+        assert flush_replies(mut out)
+        let pending = success(std.json.encode(identity(n.config)))
+        assert out.frames.len() == 1 && out.buffered == std.json.encode(pending).len() + 1
+        let encoded = std.json.encode(status(n))
+        assert read_frame(healthy, 1000000)? == "$encoded\n"
+        assert std.sys.Net.readable(stalled)? == 0
+        std.sim.ClockCtrl.advance(999999999)
+        std.sim.TapeCtrl.load([1u64])
+        assert !flush_replies(mut out) && out.frames.len() == 1
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        std.sim.ClockCtrl.advance(1)
+        assert !flush_replies(mut out) && out.frames.is_empty_linear() && out.buffered == 0
+        assert std.sys.Net.readable(stalled)? == 0 && std.sim.ClockCtrl.sleeps() == 0
+        assert std.sim.NetCtrl.open_socket_count() == 3
+    }
+}
+
+test "transport: a partially sent reply resumes at its byte offset or releases the reset socket" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        let response = success("line 1\nline 2")
+        let expected = "${std.json.encode(response)}\n"
+        for reset in [false, true] {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            let server = std.sys.Net.accept_nonblocking(listener)?
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults {
+                short_io: true, eagain_one_in: 0, reset_one_in: 0, base_delay_ns: 0,
+                max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+            })
+            std.sim.TapeCtrl.load([1u64, 1])
+            send_reply(mut out, move server, response)
+            assert std.sys.Net.readable(client)? == 1 && out.buffered == expected.len()
+            assert flush_replies(mut out)
+            assert std.sys.Net.readable(client)? == 2 && out.buffered == expected.len()
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+            if reset { std.sim.NetCtrl.reset_socket(client.borrow().raw_fd())? }
+            assert flush_replies(mut out) == !reset
+            if !reset { assert read_frame(client, 1000000)? == expected }
+            assert out.frames.is_empty_linear() && out.buffered == 0
+            assert std.sim.NetCtrl.open_socket_count() == 2 && std.sim.ClockCtrl.sleeps() == 0
+        }
+    }
+}
+
+test "transport: blocked replies respect the aggregate byte limit and close on shutdown" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let response = success("held")
+        let limit = std.json.encode(response).len() + 1
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit }
+        errdefer close_replies(move out)
+        let blocked = std.sim.NetFaults {
+            short_io: false, eagain_one_in: 1, reset_one_in: 0, base_delay_ns: 0,
+            max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+        }
+        let first = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move first)
+        let held = std.sys.Net.accept_nonblocking(listener)?
+        std.sim.NetCtrl.set_faults(blocked)
+        send_reply(mut out, move held, response)
+        assert out.frames.len() == 1 && out.buffered == limit
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        let second = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move second)
+        let excess = std.sys.Net.accept_nonblocking(listener)?
+        std.sim.NetCtrl.set_faults(blocked)
+        send_reply(mut out, move excess, response)
+        assert out.frames.len() == 1 && out.buffered == limit
+        assert std.sim.NetCtrl.open_socket_count() == 4
+        close_replies(move out)
+        assert std.sim.NetCtrl.open_socket_count() == 3 && std.sim.ClockCtrl.sleeps() == 0
+    }
+}
+
+test "transport: repeated fragmented Raft frames converge after a lost acknowledgement" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let a = raft_new("a", ["a", "b"])
+        let b = raft_new("b", ["a", "b"])
+        raft_elect(mut a)
+        raft_exchange(mut a, mut b)?
+        for i in 0..128 { assert raft_submit(mut a, "record-$i") == i + 2 }
+        std.sim.TapeCtrl.seed(42)
+        for turn in 0..5 {
+            let client = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move client)
+            std.sys.Net.set_nonblocking(client, true)?
+            let server = std.sys.Net.accept_nonblocking(listener)?
+            defer std.sys.Net.close_quiet(move server)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults {
+                short_io: true, eagain_one_in: 3, reset_one_in: 0, base_delay_ns: 0,
+                max_jitter_ns: 0, drop_one_in: 0, connect_timeout_one_in: 0,
+            })
+            let deadline = std.sys.Clock.now() + 250000000
+            send_frame(client, raft_request(a, "b"), deadline)?
+            let ack = raft_receive(mut b, read_frame(server, deadline)?)?
+            if turn == 0 {
+                assert a.commit == 0 && raft_last(b) == 64
+                std.sim.NetCtrl.reset_socket(server.borrow().raw_fd())?
+            } else {
+                send_frame(server, ack, deadline)?
+                raft_reply(mut a, "b", read_frame(client, deadline)?)?
+            }
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        }
+        assert a.commit == 129 && b.commit == 129 && a.log == b.log
+        assert std.sim.ClockCtrl.sleeps() > 0 && std.sim.NetCtrl.open_socket_count() == 1
+    }
+}

@@ -1,0 +1,187 @@
+namespace indra
+
+fn JobStore.len(store: JobStore) -> u64 { store.records.len() }
+fn JobStore.is_empty(store: JobStore) -> bool { store.records.is_empty() }
+
+test "job index handles a full queue, arbitrary cancellations and snapshot restoration" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    let batch: Vec<Submission> = []
+    for i in 0..4096 {
+        job.id = "long-running-packing-job-$i"
+        job.notBefore = 4095 - i
+        batch.push(job.clone())
+    }
+    assert enqueue(mut s, batch).ok
+    job.id = "overflow"
+    assert !enqueue(mut s, [job.clone()]).ok
+    let key = JobDefinition { queue: "pack", name: "box", version: 1 }
+    assert s.jobs.index.queued.len() == 1 && s.jobs.index.running.is_empty()
+    let original = s.clone()
+    for i in 0..2048 {
+        let id = "long-running-packing-job-${i * 2 + 1}"
+        assert write_job(mut s, ["jobs", "cancel", id, "0"]).ok
+    }
+    assert std.json.encode(s.jobs) == std.json.encode(s.jobs.records)
+    s = std.json.decode<State>(std.json.encode(s))?
+    assert s.jobs.index.next_queued(key) == .Some(JobCandidate { id: "long-running-packing-job-4094", due: 1 })
+    assert original.jobs.index.next_queued(key) == .Some(JobCandidate { id: "long-running-packing-job-4095", due: 0 })
+    for i in 0..2048 {
+        let expected = "long-running-packing-job-${4094 - 2 * i}"
+        let next = read_jobs(s, ["jobs", "next", "pack", "box", "1", "4096"])
+        assert std.json.decode<Job>(next.body)?.submission.id == expected
+        assert write_job(mut s, ["jobs", "cancel", expected, "4096"]).ok
+    }
+    assert s.jobs.index.queued.is_empty() && s.jobs.index.running.is_empty()
+    assert s.jobs.len() == 4096 && s.queue_depths.is_empty()
+    assert read_jobs(s, ["jobs", "next", "pack", "box", "1", "4096"]).body.is_empty()
+}
+
+test "job index separates queues, names and versions and rejects inconsistent snapshot IDs" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.queue = "a/b"
+    job.name = "c"
+    job.id = "one"
+    assert enqueue(mut s, [job.clone()]).ok
+    job.queue = "a"
+    job.name = "b/c"
+    job.id = "two"
+    assert enqueue(mut s, [job.clone()]).ok
+    job.id = "three"
+    job.version = 2
+    assert enqueue(mut s, [job.clone()]).ok
+    assert s.jobs.index.queued.len() == 3
+    let chosen = read_jobs(s, ["jobs", "next", "a", "b/c", "1", "1"])
+    assert std.json.decode<Job>(chosen.body)?.submission.id == "two"
+    let broken = std.json.encode(s.jobs).replace("\"two\":", "\"wrong\":")
+    assert (try std.json.decode<JobStore>(broken)).is_err()
+}
+
+test "job index keeps pending and expired work ordered across renewals, retries and replay" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.id = "a"
+    assert enqueue(mut s, [job.clone()]).ok
+    job.id = "b"
+    job.notBefore = 15000
+    assert enqueue(mut s, [job.clone()]).ok
+    let claim: Vec<str> = ["jobs", "claim", "a", "0", "0", "worker", "--request-id", "claim"]
+    let query: Vec<str> = ["jobs", "next", "pack", "box", "1", "15000"]
+    let first = apply(mut s, claim)
+    assert first.ok
+    assert std.json.decode<Job>(read_jobs(s, query).body)?.submission.id == "a"
+    assert write_job(mut s, ["jobs", "renew", "a", "1", "1000", "1", "1"]).ok
+    assert !write_job(mut s, ["jobs", "expire", "a", "1", "16000", "1"]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    assert apply(mut s, claim).body == first.body
+    assert s.jobs.index.running.len() == 1 && s.jobs.index.running.contains("a")
+    assert std.json.decode<Job>(read_jobs(s, query).body)?.submission.id == "b"
+    assert write_job(mut s, ["jobs", "claim", "b", "0", "15000", "worker"]).ok
+    assert write_job(mut s, ["jobs", "expire", "a", "1", "16000", "2"]).ok
+    assert write_job(mut s, ["jobs", "finish", "b", "1", "16000", "succeeded", "ok"]).ok
+    assert s.jobs.index.running.is_empty()
+    query[5] = "16099"
+    assert read_jobs(s, query).body.is_empty()
+    query[5] = "16100"
+    assert std.json.decode<Job>(read_jobs(s, query).body)?.submission.id == "a"
+    assert write_job(mut s, ["jobs", "claim", "a", "1", "16100", "worker"]).ok
+    assert write_job(mut s, ["jobs", "cancel", "a", "16101"]).ok
+    assert s.jobs.index.queued.is_empty() && s.jobs.index.running.is_empty()
+}
+
+test "job index selects only an expired blocker when another queue fills the global limit" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.queue = "other"
+    for i in 0..LEASE_LIMIT {
+        job.id = "other-$i"
+        assert enqueue(mut s, [job.clone()]).ok
+        assert write_job(mut s, ["jobs", "claim", job.id.clone(), "0", "0", "worker"]).ok
+    }
+    job.queue = "pack"
+    job.id = "live"
+    job.notBefore = 16000
+    assert enqueue(mut s, [job]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    assert s.jobs.index.running.len() == LEASE_LIMIT
+    assert read_jobs(s, ["jobs", "next", "pack", "box", "1", "15000"]).body.is_empty()
+    let query: Vec<str> = ["jobs", "next", "pack", "box", "1", "16000"]
+    let blocker = std.json.decode<Job>(read_jobs(s, query).body)?
+    assert blocker.state == "running" && blocker.submission.id == "other-0"
+    assert !write_job(mut s, ["jobs", "claim", "live", "0", "16000", "worker"]).ok
+    assert write_job(mut s, ["jobs", "expire", "other-0", "1", "16000", "1"]).ok
+    assert std.json.decode<Job>(read_jobs(s, query).body)?.submission.id == "live"
+    assert write_job(mut s, ["jobs", "claim", "live", "0", "16000", "worker"]).ok
+    assert s.jobs.index.running.len() == LEASE_LIMIT && s.jobs.index.running.contains("live")
+
+    // With both limits saturated, expiring an older remote lease cannot unblock this queue.
+    assert write_job(mut s, ["jobs", "limit", "pack", "1"]).ok
+    assert apply(mut s, order_request("waiting", "books")).ok
+    let waiting: Vec<str> = ["jobs", "next", "pack", "packing-slip", "2", "30999"]
+    assert read_jobs(s, waiting).body.is_empty()
+    waiting[5] = "31000"
+    assert std.json.decode<Job>(read_jobs(s, waiting).body)?.submission.id == "live"
+    assert write_job(mut s, ["jobs", "expire", "live", "1", "31000", "1"]).ok
+    assert std.json.decode<Job>(read_jobs(s, waiting).body)?.submission.id == "waiting"
+    assert s.jobs.index.running.len() == LEASE_LIMIT - 1
+}
+
+// Recompute from the canonical job records, independent of the ordered index.
+fn selection_matches_scan(s: State, now: u64) -> bool {
+    let expected = ""
+    let due = 0u64
+    for id in s.jobs.records.keys_view() {
+        let .Some(job) = s.jobs.get_view(id) else { return false }
+        if s.jobs.index.running.contains(id) != (job.state == "running") { return false }
+        if job.state != "queued" && job.state != "running" { continue }
+        let time = if job.state == "running" { job.expiresAt } else { job.eligibleAt }
+        if time <= now && (expected.is_empty() || time < due || (time == due && id < expected)) {
+            expected = id.clone()
+            due = time
+        }
+    }
+    let actual = read_jobs(s, ["jobs", "next", "pack", "box", "1", "$now"])
+    if expected.is_empty() { return actual.ok && actual.body.is_empty() }
+    let .Some(job) = s.jobs.get_view(expected) else { return false }
+    actual.ok && actual.body == std.json.encode(job)
+}
+
+test "verification: indexed scheduling matches a scan through arbitrary job transitions" (seed: u64) {
+    verify.property(name: "indexed jobs", seed: seed, trials: 8u64, shrink_replays: 64u64) { mut t =>
+        let s = new_state()
+        let .Ok(job) = try std.json.decode<Submission>(sample_job()) else { return false }
+        for i in 0..16 {
+            job.id = "job-$i"
+            job.notBefore = t.pick(10)
+            if !enqueue(mut s, [job.clone()]).ok { return false }
+        }
+        let now = 10u64
+        for _ in 0..64 {
+            let id = "job-${t.pick(16)}"
+            let .Some(j) = s.jobs.get_cloned(id) else { return false }
+            let token = "${j.attempts}"
+            let op = t.pick(6)
+            if op == 0 {
+                let _ = write_job(mut s, ["jobs", "cancel", id, "$now"])
+            } else if j.state == "queued" {
+                let _ = write_job(mut s, ["jobs", "claim", id, token, "$now", "worker"])
+            } else if now >= j.expiresAt {
+                let _ = write_job(mut s, ["jobs", "expire", id, token, "$now", "${j.revision}"])
+            } else if op == 1 {
+                let _ = write_job(mut s, ["jobs", "renew", id, token, "$now", "${j.revision}", "${j.progress + 1}"])
+            } else {
+                let outcome = if op == 2 { "succeeded" } else { "retryable" }
+                let _ = write_job(mut s, ["jobs", "finish", id, token, "$now", outcome, "result"])
+            }
+            now = now + t.pick(2000)
+            if !selection_matches_scan(s, now) { return false }
+            if t.pick(32) == 0 {
+                let .Ok(restored) = try std.json.decode<State>(std.json.encode(s)) else { return false }
+                s = move restored
+                if !selection_matches_scan(s, now) { return false }
+            }
+        }
+        true
+    }
+}

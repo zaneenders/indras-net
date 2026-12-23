@@ -4,6 +4,7 @@ fn discovery_fixture(port: str, client: bool) -> Config {
     Config {
         cluster: file_digest("fixture"),
         replica: if port == "7001" { file_digest("fixture") } else { file_digest(port) },
+        seed: "127.0.0.1:7001",
         peer: "127.0.0.1:$port", listen: "127.0.0.1:$port", genesis: "127.0.0.1:7001",
         store: "example", name: "node-$port", directory: "/test", client,
         blob: "/blobs", shared: "/files",
@@ -101,4 +102,45 @@ test "membership reannounces changed service metadata after a restart" {
     assert discovery_merge(mut da, discovery_status(restarted), b.peer)
     assert da.members[1].name == "renamed"
     assert !da.members[1].services.contains("blob")
+}
+
+test "saved contacts and retirements belong to one cluster and local incarnation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = discovery_fixture("7002", true)
+        let n = fixture_node(c)
+        n.config_path = tmp.join("client.json")?
+        n.discovery.members[1].state = "retired"
+        discovery_seed(mut n.discovery, "127.0.0.1:7003")
+        save_members(n)?
+        for change in ["name", "cluster", "replica"] {
+            let next = c.clone()
+            if change == "name" { next.name = "renamed" }
+            if change == "cluster" { next.cluster = file_digest("other cluster") }
+            if change == "replica" { next.replica = file_digest("replacement") }
+            let restored = fixture_node(next)
+            restored.config_path = n.config_path.clone()
+            restore_members(mut restored)?
+            if change == "name" {
+                assert restored.discovery.members.len() == 3 && restored.discovery.members[1].state == "retired"
+            } else {
+                assert restored.discovery.members.len() == 2 && restored.discovery.members[1].state == "new"
+            }
+        }
+    }
+}
+
+test "a client never redirects to a retired seed and can still use a known voter" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let c = discovery_fixture("7002", true)
+        let n = fixture_node(c)
+        let query: Vec<str> = ["store", "get", "key"]
+        assert handle(mut n, query)?.body == "redirect ${c.seed}"
+        n.discovery.members[1].state = "retired"
+        assert !handle(mut n, query)?.body.starts_with("redirect ")
+        let other = discovery_fixture("7003", false)
+        assert discovery_merge(mut n.discovery, discovery_status(discovery_new(other)), other.peer)
+        assert handle(mut n, query)?.body == "redirect ${other.peer}"
+    }
 }

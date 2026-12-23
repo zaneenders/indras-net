@@ -119,6 +119,36 @@ test "lease saturation leaves expired jobs selectable before queued work" {
     assert write_job(mut s, ["jobs", "claim", job.id.clone(), "0", "15000", "worker"]).ok
 }
 
+test "queue saturation can reclaim a retired definition without expiring unrelated work" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    assert write_job(mut s, ["jobs", "limit", "pack", "1"]).ok
+    job.queue = "other"
+    assert enqueue(mut s, [job.clone()]).ok
+    assert write_job(mut s, ["jobs", "claim", "j", "0", "0", "old"]).ok
+    job.queue = "pack"
+    job.id = "retired"
+    assert enqueue(mut s, [job.clone()]).ok
+    assert write_job(mut s, ["jobs", "claim", "retired", "0", "100", "old"]).ok
+    let query: Vec<str> = ["jobs", "next", "pack", "packing-slip", "2", "15100"]
+    assert read_jobs(s, query).body.is_empty()
+    assert apply(mut s, order_request("live", "books")).ok
+    assert read_jobs(s, ["jobs", "next", "pack", "packing-slip", "2", "15099"]).body.is_empty()
+    let expired = std.json.decode<Job>(read_jobs(s, query).body)?
+    assert expired.submission.id == "retired" && expired.state == "running"
+    assert s.leases == 2 && s.queue_leases.get("pack")? == 1
+    // A concurrent renewal fences the observation, including after recovery.
+    assert write_job(mut s, ["jobs", "renew", "retired", "1", "15000", "1", "1"]).ok
+    let restored = std.json.decode<State>(std.json.encode(s))?
+    assert !write_job(mut restored, ["jobs", "expire", "retired", "1", "30000", "1"]).ok
+    assert read_jobs(restored, query).body.is_empty()
+    assert write_job(mut restored, ["jobs", "expire", "retired", "1", "30000", "2"]).ok
+    let due = read_jobs(restored, ["jobs", "next", "pack", "packing-slip", "2", "30000"])
+    assert std.json.decode<Job>(due.body)?.submission.id == "live"
+    assert write_job(mut restored, ["jobs", "claim", "live", "0", "30000", "new"]).ok
+    assert restored.leases == 2 && restored.queue_leases.get("other")? == 1
+}
+
 test "receipt eviction is ordered and retries do not displace retained receipts" {
     let state = new_state()
     for i in 0..RECEIPT_LIMIT {
