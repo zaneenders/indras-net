@@ -1,5 +1,6 @@
 namespace indra
 
+const LEASE_LIMIT: u64 = 256
 @derive(std.Json)
 struct Submission {
     id: str,
@@ -44,6 +45,7 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
             if job.submission.queue != args[2] || job.submission.name != args[3] ||
                 job.submission.version != version { continue }
             if job.state != "running" && job.state != "queued" { continue }
+            if job.state == "queued" && !room_for_claim(s, job.submission.queue) { continue }
             let time = if job.state == "running" { job.expiresAt } else { job.eligibleAt }
             if time <= now && (chosen.is_empty() || time < due || (time == due && id < chosen)) {
                 chosen = id.clone()
@@ -58,7 +60,7 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
         let .Some(j) = s.jobs.get_view(args[2]) else { return failure("Job not found") }
         return success(std.json.encode(j))
     }
-    if args[1] != "list" || args.len() != 4 || args[2] != "--queue" {
+    if (args[1] != "list" && args[1] != "dead") || args.len() != 4 || args[2] != "--queue" {
         return failure("Expected jobs list --queue QUEUE or jobs show ID")
     }
     let ids = s.jobs.keys()
@@ -66,7 +68,7 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
     let body = "ID  DEFINITION  VERSION  STATE  ATTEMPTS"
     for id in ids {
         let .Some(j) = s.jobs.get_view(id) else { continue }
-        if j.submission.queue == args[3] {
+        if j.submission.queue == args[3] && (args[1] != "dead" || j.state == "failed") {
             body.push("\n$id  ${j.submission.name}  ${j.submission.version}  ${j.state}  ${j.attempts}")
         }
     }
@@ -100,6 +102,29 @@ fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
 }
 
 fn write_job(mut s: State, args: Vec<str>) -> Reply {
+    if args[1] == "limit" && args.len() == 4 {
+        let limit = std.num.parse_u64(args[3]) ?? 0
+        if limit == 0 || limit > LEASE_LIMIT || args[2].is_empty() || args[2].len() > 128 {
+            return failure("Invalid queue limit")
+        }
+        s.queue_limits.insert(args[2].clone(), limit)
+        return success("$limit")
+    }
+    if args[1] == "cancel" && args.len() == 4 {
+        let .Some(now) = job_number(args[3]) else { return failure("Invalid time") }
+        let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+        if job.state == "running" {
+            let last = job.history.len() - 1
+            if now < job.history[last].startedAt { return failure("Time before claim") }
+            job.history[last].outcome = "cancelled"
+            job.history[last].finishedAt = .Some(now)
+            release_lease(mut s, job.submission.queue)
+        } else if job.state != "queued" { return failure("Job already terminal") }
+        job.state = "cancelled"
+        decrement(mut s.queue_depths, job.submission.queue)
+        s.jobs.insert(args[2].clone(), move job)
+        return success("cancelled")
+    }
     if args[1] == "enqueue" && args.len() == 3 {
         let .Ok(job) = try std.json.decode<Submission>(args[2]) else { return failure("Invalid submission") }
         return enqueue(mut s, [move job])
@@ -109,19 +134,18 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
     let .Some(now) = job_number(args[4]) else { return failure("Invalid time") }
     let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
     if token != job.attempts { return failure("Stale attempt") }
-    let result = transition(mut job, args, now, s.leases)
+    if args[1] == "claim" && !room_for_claim(s, job.submission.queue) { return failure("Job unavailable") }
+    let result = transition(mut job, args, now)
     if result.ok {
-        if args[1] == "claim" { s.leases = s.leases + 1 }
+        let queue = job.submission.queue
+        if args[1] == "claim" {
+            s.leases = s.leases + 1
+            let count = s.queue_leases.get_cloned(queue) ?? 0
+            s.queue_leases.insert(queue.clone(), count + 1)
+        }
         if args[1] == "finish" || args[1] == "expire" {
-            s.leases = s.leases - 1
-            if job.state != "queued" {
-                let depth = s.queue_depths.get_cloned(job.submission.queue) ?? 0
-                if depth > 1 {
-                    s.queue_depths.insert(job.submission.queue.clone(), depth - 1)
-                } else {
-                    let _ = s.queue_depths.remove(job.submission.queue)
-                }
-            }
+            release_lease(mut s, queue)
+            if job.state != "queued" { decrement(mut s.queue_depths, queue) }
         }
         s.jobs.insert(args[2].clone(), move job)
     }
@@ -146,11 +170,11 @@ fn retry_delay(job: Job) -> u64 {
     delay
 }
 
-fn transition(mut job: Job, args: Vec<str>, now: u64, leases: u64) -> Reply {
+fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
     let op = args[1]
     if op == "claim" && args.len() == 6 {
         if job.state != "queued" || now < job.eligibleAt || job.attempts >= job.submission.maximumAttempts ||
-            leases >= 256 || args[5].is_empty() || now == 18446744073709551615u64 {
+            args[5].is_empty() || now == 18446744073709551615u64 {
             return failure("Job unavailable")
         }
         job.state = "running"
@@ -215,4 +239,19 @@ fn transition(mut job: Job, args: Vec<str>, now: u64, leases: u64) -> Reply {
 fn job_number(raw: str) -> Option<u64> {
     let value: Option<u64> = try std.num.parse_u64(raw)
     value
+}
+
+fn room_for_claim(s: State, queue: str) -> bool {
+    s.leases < LEASE_LIMIT && (s.queue_leases.get_cloned(queue) ?? 0) < (s.queue_limits.get_cloned(queue) ?? LEASE_LIMIT)
+}
+
+fn decrement(mut counts: Map<str, u64>, queue: str) {
+    let count = counts.get_cloned(queue) ?? 0
+    if count > 1 { counts.insert(queue.clone(), count - 1) }
+    else { let _ = counts.remove(queue) }
+}
+
+fn release_lease(mut s: State, queue: str) {
+    s.leases = s.leases - 1
+    decrement(mut s.queue_leases, queue)
 }

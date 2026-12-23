@@ -1,0 +1,65 @@
+namespace indra
+
+const CHECKPOINT_INTERVAL: u64 = 256
+
+struct Prepared { base: Base, data: str, digest: str }
+
+fn capture(n: Node) -> Option<Snapshot> {
+    if n.raft.log.len() < CHECKPOINT_INTERVAL || n.applied != raft_last(n.raft) ||
+        !n.raft.old.is_empty() || !n.raft.learners.is_empty() { return .None }
+    let base = Base {
+        index: n.applied, term: raft_term_at(n.raft, n.applied),
+        voters: n.raft.voters.clone(), retired: n.raft.retired.clone(),
+    }
+    .Some(Snapshot { base, state: n.state.clone() })
+}
+
+fn staged(c: Config) -> str { std.path.join(c.directory, "checkpoint.pending") }
+
+fn prepare(c: Config, snap: Snapshot) -> Prepared needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.json.encode(snap)
+    durable(staged(c), data)?
+    Prepared { base: snap.base.clone(), digest: file_digest(data), data: move data }
+}
+
+// The snapshot may have been superseded by a newer incoming snapshot.
+// Otherwise retain every entry appended while the worker was running.
+fn publish(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = prepared.base.index
+    if index <= n.raft.base.index {
+        std.sys.Fs.remove(staged(n.config))?
+        return
+    }
+    std.sys.Fs.rename(staged(n.config), segment_path(n.config, index, 0))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(n.config.directory))?
+    let suffix = n.raft.log.slice(index - n.raft.base.index, n.raft.log.len())
+    n.raft.log = move suffix
+    publish_generation(mut n, move prepared)?
+}
+
+fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
+    needs { std.sys.Fs } {
+    loop {
+        let .Ok(snap) = try input.recv() else { return }
+        let result: Result<Prepared, std.sys.IoError> = try prepare(c, snap)
+        let _ = output.try_send(move result)
+    }
+}
+
+fn checkpoint_step(mut n: Node, mut started: Option<u64>, input: std.sync.Channel<Snapshot>,
+    output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
+    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    if started is .Some(time) {
+        let .Ok(result) = output.try_recv() else { return }
+        match move result {
+            .Err(error) => fail error,
+            .Ok(prepared) => publish(mut n, move prepared)?,
+        }
+        n.timings.checkpoint = std.sys.Clock.now() - time
+        started = .None
+    }
+    let now = std.sys.Clock.now()
+    if capture(n) is .Some(snap) {
+        if input.try_send(move snap) is .Ok { started = .Some(now) }
+    }
+}

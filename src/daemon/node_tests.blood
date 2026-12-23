@@ -1,7 +1,7 @@
 namespace indra
 
 test "configuration is exclusive and rejects overlapping service roots" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let path = tmp.join("node.json")?
@@ -18,12 +18,13 @@ test "configuration is exclusive and rejects overlapping service roots" {
 }
 
 test "recover a durable command and its receipt after a restart" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let config = demo_config(tmp.path(), "single", "")?
         std.sys.Fs.make_dir_all(config.directory)?
         let n = Node {
+            timings: new_timings(), journal: new_journal(),
             config: config.clone(), config_path: tmp.join("single.json")?, discovery: discovery_new(config), raft: raft_new(config.peer, [config.peer.clone()]),
             state: new_state(), applied: 0, started: 0, election: 0, heartbeat: 0,
         }
@@ -47,14 +48,8 @@ test "recover a durable command and its receipt after a restart" {
         let receipt = handle(mut n, write)?
         assert receipt.ok
         assert handle(mut n, ["store", "put", "key", "updated", "--request-id", "2"])?.ok
-        let path = std.path.join(config.directory, "raft.json")
-        let bytes = std.sys.Fs.read_text(path)?
-        let disk = std.json.decode<Disk>(bytes)?
-        assert disk.checksum == file_digest(disk.raft)
-        n.raft = raft_load(disk.raft)?
-        n.state = new_state()
-        n.applied = 0
-        let _ = replay(mut n)?
+        let path = segment_path(config, 0, 1)
+        assert recover(mut n)?.ok
         raft_elect(mut n.raft)
         persist(mut n)?
         assert handle(mut n, write)?.body == receipt.body
@@ -62,7 +57,34 @@ test "recover a durable command and its receipt after a restart" {
         assert handle(mut n, ["store", "get", "key"])?.body == "updated"
         assert before == n.raft.log.len()
         assert !handle(mut n, ["raft", "other-store", "{}"])?.ok
-        durable(path, bytes.replace("original", "tampered"))?
+        durable(path, std.sys.Fs.read_text(path)?.replace("original", "tampered"))?
         assert serve(config, n.config_path)?.body == "replica checksum mismatch"
     }
+}
+
+test "metrics keep the newest 256 writes and expose per-voter lag" {
+    let c = discovery_fixture("7001", false)
+    let n = fixture_node(c)
+    assert metrics(n).write_p99_us == 0
+    for i in 1..=300 { record_write(mut n.timings, i * 1000, i % 10 != 0) }
+    raft_elect(mut n.raft)
+    let peer = "127.0.0.1:7002"
+    let _ = raft_change(mut n.raft, [c.peer.clone(), peer.clone()])
+    let m = metrics(n)
+    assert m.write_count == 300 && m.write_errors == 30
+    assert m.write_p50_us == 172 && m.write_p95_us == 288 && m.write_p99_us == 298
+    assert m.replication_lag.get(peer)? == 2
+}
+
+test "handoff to a lagging, non-voting or stale target is refused" {
+    let a = raft_new("a", ["a", "b", "c"])
+    let b = raft_new("b", ["a", "b", "c"])
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    assert !ready_to_transfer(a, "b")
+    raft_exchange(mut a, mut b)?
+    assert ready_to_transfer(a, "b")
+    assert !ready_to_transfer(a, "a") && !ready_to_transfer(a, "c") && !ready_to_transfer(a, "d")
+    let _ = raft_submit(mut a, "pending")
+    assert !ready_to_transfer(a, "b")
 }

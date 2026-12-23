@@ -1,0 +1,181 @@
+namespace indra
+
+test "verification: receipt replay agrees with a key value model" (seed: u64) {
+    verify.property(name: "receipts", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+        let state = new_state()
+        let model = Map.new<str, str>()
+        let prior: Vec<Vec<str>> = []
+        let replies: Vec<str> = []
+        for i in 0..48 {
+            let key = "k-${t.pick(8)}"
+            let op = t.pick(4)
+            if op == 0 && i > 0 {
+                let j = t.pick(prior.len())
+                let replayed = apply(mut state, prior[j])
+                if !replayed.ok || replayed.body != replies[j] { return false }
+            } else {
+                let cmd: Vec<str> = ["store"]
+                if op == 1 {
+                    cmd.push("delete")
+                    cmd.push(key.clone())
+                    let _ = model.remove(key)
+                } else {
+                    let value = "v-${t.pick(100)}"
+                    cmd.push("put")
+                    cmd.push(key.clone())
+                    cmd.push(value.clone())
+                    model.insert(key.clone(), value)
+                }
+                cmd.push("--request-id")
+                cmd.push("r-$i")
+                let result = apply(mut state, cmd)
+                if !result.ok { return false }
+                prior.push(move cmd)
+                replies.push(move result.body)
+            }
+            for k in 0..8 {
+                let lookup = "k-$k"
+                let read = apply(mut state, ["store", "get", lookup.clone()])
+                if read.ok != model.contains(lookup) || (read.ok && read.body != (model.get_cloned(lookup) ?? "")) {
+                    return false
+                }
+            }
+        }
+        true
+    }
+}
+
+test "coverage: learner timeout, recovery, joint consensus and durable writes" {
+    let coverage = verify.ReachTracker.new()
+    coverage.expect(.Sometimes, "learner timed out")
+    coverage.expect(.Sometimes, "entered joint consensus")
+    coverage.expect(.Sometimes, "new voter committed")
+    coverage.expect(.Always, "commits never decrease")
+    coverage.expect(.Always, "old majority remains writable during catchup")
+    for delay in 0..=21 {
+        let a = raft_new("a", ["a"])
+        let b = raft_new("b", ["a"])
+        raft_elect(mut a)
+        assert raft_change(mut a, ["a", "b"]) == 2
+        for i in 0..delay {
+            let before = a.commit
+            let written = raft_submit(mut a, "payload-$i")
+            assert coverage.always("old majority remains writable during catchup", written > 0 && written == a.commit)
+            raft_tick(mut a)
+            assert coverage.always("commits never decrease", a.commit >= before)
+        }
+        let timed_out = a.learners.is_empty()
+        let _ = coverage.sometimes("learner timed out", timed_out)
+        assert timed_out == (delay >= 20)
+        if !timed_out {
+            raft_exchange(mut a, mut b)?
+            let _ = coverage.sometimes("entered joint consensus", !a.old.is_empty())
+            for _ in 0..3 { raft_exchange(mut a, mut b)? }
+            assert a.commit == b.commit && a.log == b.log
+            let _ = coverage.sometimes("new voter committed", b.voters == ["a", "b"] && b.old.is_empty())
+        }
+        let restored = raft_load(raft_save(a))?
+        assert restored.commit == a.commit && restored.log == a.log
+    }
+    coverage.assert_all()
+}
+
+test "cluster binding rejects redirects, files and consensus from a different lineage" {
+    let cfg = discovery_fixture("7001", false)
+    let other = cfg.clone()
+    for op in ["store", "files", "raft", "discovery"] {
+        let req = Request { scope_id: binding(cfg), args: [op.clone()] }
+        assert in_cluster(cfg, req)
+        other.store = "wrong"
+        assert !in_cluster(other, req)
+        other.store = cfg.store.clone()
+        other.cluster = file_digest("independent")
+        assert !in_cluster(other, req)
+    }
+}
+
+test "same term divergent committed entries cannot match" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["b"])
+    raft_elect(mut a)
+    raft_elect(mut b)
+    assert raft_submit(mut a, "A") == 2
+    assert raft_submit(mut b, "B") == 2
+    let request = RaftRequest {
+        id: "a", term: 2, election: false, prev: 0, prev_term: 0, commit: 2, entries: a.log.clone(),
+    }
+    let response = raft_receive(mut b, std.json.encode(request))?
+    assert !std.json.decode<RaftReply>(response)?.success
+    assert b.commit == 2 && b.log[1].payload == "B"
+}
+
+fn valid_schedule(mut t: std.Tape) -> bool fails { std.json.Bad } {
+    let ids: Vec<str> = ["a", "b", "c"]
+    let nodes: Vec<Raft> = [raft_new("a", ids), raft_new("b", ids), raft_new("c", ids)]
+    let committed: Vec<RaftEntry> = []
+    let leaders = Map.new<u64, str>()
+    for step in 0..80 {
+        let i = t.pick(3)
+        let j = (i + 1 + t.pick(2)) % 3
+        let before = nodes[i].commit
+        let other = nodes[j].commit
+        let action = t.pick(12)
+        if action == 0 {
+            let bytes = raft_save(nodes[i])
+            nodes[i] = raft_load(bytes)?
+        } else if action <= 2 {
+            raft_elect(mut nodes[i])
+        } else if action <= 4 {
+            let _ = raft_submit(mut nodes[i], "write-$step")
+        } else {
+            let request = raft_request(nodes[i], ids[j])
+            if !request.is_empty() {
+                let response = raft_receive(mut nodes[j], request)?
+                if action != 5 { raft_reply(mut nodes[i], ids[j], response)? }
+            }
+        }
+        if nodes[i].commit < before || nodes[j].commit < other { return false }
+        for node in nodes {
+            if node.leader == node.id {
+                if leaders.get_view(node.term) is .Some(id) {
+                    if id != node.id { return false }
+                } else { leaders.insert(node.term, node.id.clone()) }
+            }
+            if node.commit > node.log.len() { return false }
+            for pos in 0..node.commit {
+                if pos == committed.len() { committed.push(node.log[pos].clone()) }
+                if committed[pos] != node.log[pos] { return false }
+            }
+        }
+    }
+    true
+}
+
+test "verification: election safety and committed prefixes survive lost replies and restarts" (seed: u64) {
+    verify.property(name: "raft", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+        valid_schedule(mut t) ?? false
+    }
+}
+
+test "verification: lease fencing survives clock skew and abandoned attempts" (seed: u64) {
+    verify.property(name: "lease", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+        let state = new_state()
+        if !apply(mut state, order_request("k", "test")).ok { return false }
+        let now = 1000 + t.pick(50000)
+        let started = write_job(mut state, ["jobs", "claim", "k", "0", "$now", "one"])
+        if !started.ok { return false }
+        let earlier = now - t.pick(1000) - 1
+        if write_job(mut state, ["jobs", "finish", "k", "1", "$earlier", "succeeded", "early"]).ok { return false }
+        let renewed = now + 1 + t.pick(8998)
+        if !write_job(mut state, ["jobs", "renew", "k", "1", "$renewed", "1", "1"]).ok { return false }
+        let expiry = renewed + 9000
+        if write_job(mut state, ["jobs", "expire", "k", "1", "$expiry", "1"]).ok { return false }
+        if !write_job(mut state, ["jobs", "expire", "k", "1", "$expiry", "2"]).ok { return false }
+        let next = expiry + 1000
+        if !write_job(mut state, ["jobs", "claim", "k", "1", "$next", "two"]).ok { return false }
+        let late = next + t.pick(8000)
+        if write_job(mut state, ["jobs", "finish", "k", "1", "$late", "succeeded", "stale"]).ok { return false }
+        write_job(mut state, ["jobs", "finish", "k", "2", "$late", "succeeded", "ok"]).ok &&
+            state.leases == 0 && state.queue_leases.len() == 0 && state.queue_depths.len() == 0
+    }
+}

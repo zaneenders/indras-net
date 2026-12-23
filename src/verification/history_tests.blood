@@ -1,0 +1,92 @@
+namespace indra
+
+@derive(Copy)
+struct Register {}
+
+@derive(Copy, Eq, Hash)
+enum Operation { Put { value: u64 }, Get { value: u64 } }
+
+impl verify.Named<Operation> for Register {
+    fn action_name(_m: Self, op: Operation) -> str {
+        match op { .Put { value } => "put $value", .Get { value } => "get returned $value" }
+    }
+}
+
+impl verify.Model<u64, Operation> for Register {
+    fn init(_m: Self, mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self, value: u64, mut out: Vec<Operation>) {
+        out.push(.Put { value: 1 })
+        out.push(.Put { value: 2 })
+        out.push(.Get { value })
+    }
+    fn step(_m: Self, current: u64, op: Operation) -> Option<u64> {
+        match op {
+            .Put { value } => .Some(value),
+            .Get { value } => if current == value { .Some(current) } else { .None },
+        }
+    }
+}
+
+fn observed_value(r: Raft) -> u64 fails { std.json.Bad } {
+    let state = new_state()
+    for i in 0..r.commit {
+        if r.log[i].payload.is_empty() { continue }
+        let cmd = std.json.decode<Vec<str>>(r.log[i].payload)?
+        if !apply(mut state, cmd).ok { fail raft_bad() }
+    }
+    let result = apply(mut state, ["store", "get", "k"])
+    if result.ok { std.num.parse_u64(result.body) ?? 999 } else { 0 }
+}
+
+fn put_value(mut net: Network, leader: u64, value: u64) -> u64 {
+    let args: Vec<str> = ["store", "put", "k", "$value", "--request-id", "write-$value"]
+    raft_submit(mut net.nodes[leader], std.json.encode(args))
+}
+
+test "linearizable: overlapping writes, quorum reads, failover and an isolated stale reader" {
+    let spec = verify.spec<Register, u64, Operation>(Register {})
+    let options = verify.LinearOptions { name: "failover", max_configs: 10000, shrink_replays: 128, replay: "" }
+    let calls: Vec<verify.Call<Operation>> = []
+    let net = network()
+    raft_elect(mut net.nodes[0])
+    round_trip(mut net, 0, 1)?
+    round_trip(mut net, 0, 1)?
+    let first = put_value(mut net, 0, 1)
+    send_packet(mut net, 0, 1)
+    let second = put_value(mut net, 0, 2)
+    deliver(mut net, 0)?
+    deliver(mut net, 0)?
+    assert net.nodes[0].commit == first
+    calls.push(verify.Call.completed<Operation>(0, 1, 3, 0, .Put { value: 1 }))
+    // A fresh read barrier through the second replica commits both writes.
+    net.nodes[0].responsive = []
+    round_trip(mut net, 0, 2)?
+    assert net.nodes[0].commit == second && raft_responsive(net.nodes[0], net.nodes[0].voters)
+    let read = observed_value(net.nodes[0])?
+    calls.push(verify.Call.completed<Operation>(2, 4, 5, 0, .Get { value: read }))
+    calls.push(verify.Call.completed<Operation>(1, 2, 6, 0, .Put { value: 2 }))
+    net.isolated = 0
+    raft_elect(mut net.nodes[2])
+    round_trip(mut net, 2, 1)?
+    assert net.nodes[2].leader == "c"
+    for _ in 0..3 { round_trip(mut net, 2, 1)? }
+    let after = observed_value(net.nodes[2])?
+    calls.push(verify.Call.completed<Operation>(2, 7, 8, 0, .Get { value: after }))
+    let third = put_value(mut net, 2, 3)
+    round_trip(mut net, 2, 1)?
+    assert third > 0 && net.nodes[2].commit == third
+    calls.push(verify.Call.completed<Operation>(0, 9, 10, 0, .Put { value: 3 }))
+    net.nodes[0].responsive = []
+    round_trip(mut net, 0, 1)?
+    assert !raft_responsive(net.nodes[0], net.nodes[0].voters)
+    let stale = observed_value(net.nodes[0])?
+    let invalid = calls.clone()
+    invalid.push(verify.Call.completed<Operation>(2, 11, 12, 0, .Get { value: stale }))
+    let mutant = spec.try_linearizable(invalid, options)
+    verify.breaks("serve isolated read", mutant, op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
+    net.isolated = 3
+    for _ in 0..3 { round_trip(mut net, 2, 0)? }
+    let current = observed_value(net.nodes[0])?
+    calls.push(verify.Call.completed<Operation>(2, 11, 12, 0, .Get { value: current }))
+    spec.linearizable(calls, options)
+}

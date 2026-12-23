@@ -1,0 +1,41 @@
+namespace indra
+
+// A handoff only accelerates the target's election. It still has to
+// collect the usual majority and commit an entry in its own term.
+fn ready_to_transfer(r: Raft, target: str) -> bool {
+    r.leader == r.id && target != r.id && r.voters.contains(target) &&
+        r.old.is_empty() && r.learners.is_empty() && r.commit == raft_last(r) &&
+        r.commit > 0 && raft_term_at(r, r.commit) == r.term &&
+        (r.matched.lookup(target) ?? 0) == r.commit
+}
+
+fn transfer(mut n: Node, target: str) -> Reply
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno } {
+    if !ready_to_transfer(n.raft, target) { return failure("expected a caught-up voter in a stable configuration") }
+    let result = exchange(binding(n.config), target, [
+        "timeout-now", n.raft.id.clone(), "${n.raft.term}", "${n.raft.commit}",
+    ], 500000000) ?? failure("handoff unconfirmed, check store status")
+    if !result.ok { return result }
+    let term = std.num.parse_u64(result.body) ?? 0
+    if term <= n.raft.term { return failure("handoff unconfirmed, check store status") }
+    raft_follow(mut n.raft, term)
+    persist(mut n)?
+    reset_election(mut n)?
+    success("election started on $target")
+}
+
+fn timeout_now(mut n: Node, args: Vec<str>) -> Reply
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    if n.config.client || args.len() != 4 || n.raft.leader.is_empty() || n.raft.leader == n.raft.id ||
+        n.raft.leader != args[1] || args[2] != "${n.raft.term}" || args[3] != "${raft_last(n.raft)}" ||
+        !n.raft.voters.contains(n.raft.id) || !n.raft.old.is_empty() || !n.raft.learners.is_empty() {
+        return failure("stale or invalid handoff")
+    }
+    raft_elect(mut n.raft)
+    persist(mut n)?
+    reset_election(mut n)?
+    n.timings.election_started = std.sys.Clock.now()
+    n.heartbeat = 0
+    success("${n.raft.term}")
+}

@@ -1,0 +1,75 @@
+namespace indra
+
+test "crash: every torn append prefix and full unpublished record recover the previous head" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cfg = demo_config(tmp.path(), "crash", "")?
+        let n = fixture_node(cfg)
+        raft_elect(mut n.raft)
+        persist(mut n)?
+        let path = segment_path(cfg, 0, 1)
+        let head = std.path.join(cfg.directory, "raft.json")
+        let previous = std.sys.Fs.read_text(head)?
+        let start = n.journal.tail
+        let command: Vec<str> = ["store", "put", "key", "café", "--request-id", "id"]
+        assert raft_submit(mut n.raft, std.json.encode(command)) == 2
+        persist(mut n)?
+        let published = std.sys.Fs.read_text(head)?
+        let data = std.sys.Fs.read(path)?
+        assert data.len() > start && n.journal.segments == 1
+        durable(head, previous)?
+        for end in start..=data.len() {
+            std.sys.Fs.write(path, data.slice(0, end))?
+            let reboot = fixture_node(cfg)
+            assert recover(mut reboot)?.ok
+            assert reboot.raft.commit == 1 && reboot.raft.log.len() == 1
+            assert !apply(mut reboot.state, ["store", "get", "key"]).ok
+        }
+        durable(head, published)?
+        let reboot = fixture_node(cfg)
+        assert recover(mut reboot)?.ok
+        assert apply(mut reboot.state, ["store", "get", "key"]).body == "café"
+        std.sys.Fs.write(path, data.slice(0, data.len() - 1))?
+        assert !recover(mut reboot)?.ok
+        durable(head, previous)?
+        assert recover(mut reboot)?.ok
+        raft_elect(mut reboot.raft)
+        persist(mut reboot)?
+        assert recover(mut reboot)?.ok
+        assert reboot.raft.commit == 2 && reboot.raft.log[1].payload.is_empty()
+    }
+}
+
+test "crash: checkpoint publication switches generations before reclaiming the old WAL" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "generation", "")?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let _ = raft_submit(mut n.raft, std.json.encode(order_request("1", "books")))
+        for _ in 2..256 { let _ = raft_submit(mut n.raft, "") }
+        persist(mut n)?
+        let _ = replay(mut n)?
+        let head = std.path.join(c.directory, "raft.json")
+        let log = segment_path(c, 0, 1)
+        let old_head = std.sys.Fs.read_text(head)?
+        let old_log = std.sys.Fs.read_text(log)?
+        checkpoint(mut n)?
+        let new_head = std.sys.Fs.read_text(head)?
+        durable(log, old_log)?
+        for pointer in [old_head.clone(), new_head.clone()] {
+            durable(head, pointer)?
+            let restored = fixture_node(c)
+            assert recover(mut restored)?.ok
+            assert restored.applied == 256 && restored.state.jobs.len() == 1
+            assert restored.state.receipts.len() == 1
+        }
+        std.sys.Fs.remove(log)?
+        assert recover(mut n)?.ok && n.raft.base.index == 256
+        let snap = segment_path(c, 256, 0)
+        durable(snap, std.sys.Fs.read_text(snap)?.replace("books", "shoes"))?
+        assert !recover(mut n)?.ok
+    }
+}

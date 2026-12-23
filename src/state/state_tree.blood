@@ -1,11 +1,13 @@
 namespace indra
 
+@derive(std.Json)
 struct StoredValue { body: str, document: bool }
 
 const PAGE_CAPACITY: u64 = 32
 
 // Internal keys are the minimum key of each child. Only leaves own values.
 // Replay of committed operations rebuilds the index, including page boundaries.
+@derive(std.Json)
 struct Page { keys: Vec<str>, children: Vec<Page>, values: Vec<StoredValue> }
 
 fn Page.empty() -> Page {

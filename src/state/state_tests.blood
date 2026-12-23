@@ -99,3 +99,99 @@ test "order submission, candidate selection and abandoned worker recovery" {
     let retry = apply(mut s, ["jobs", "next", "pack", "packing-slip", "2", "10000"])
     assert std.json.decode<Job>(retry.body)?.attempts == 1
 }
+
+test "lease saturation leaves expired jobs selectable before queued work" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    for i in 0..=LEASE_LIMIT {
+        job.id = "job-$i"
+        assert enqueue(mut s, [job.clone()]).ok
+        if i < LEASE_LIMIT {
+            assert write_job(mut s, ["jobs", "claim", job.id.clone(), "0", "0", "worker"]).ok
+        }
+    }
+    assert s.leases == LEASE_LIMIT
+    assert read_jobs(s, ["jobs", "next", "pack", "box", "1", "14999"]).body.is_empty()
+    let due = read_jobs(s, ["jobs", "next", "pack", "box", "1", "15000"])
+    let expired = std.json.decode<Job>(due.body)?
+    assert expired.state == "running"
+    assert write_job(mut s, ["jobs", "expire", expired.submission.id.clone(), "1", "15000", "1"]).ok
+    assert write_job(mut s, ["jobs", "claim", job.id.clone(), "0", "15000", "worker"]).ok
+}
+
+test "receipt eviction is ordered and retries do not displace retained receipts" {
+    let state = new_state()
+    for i in 0..RECEIPT_LIMIT {
+        assert apply(mut state, ["store", "put", "key", "$i", "--request-id", "id-$i"]).ok
+    }
+    assert apply(mut state, ["store", "put", "key", "0", "--request-id", "id-0"]).ok
+    assert apply(mut state, ["store", "delete", "key", "--request-id", "new"]).ok
+    assert state.receipts.len() == RECEIPT_LIMIT && !state.receipts.contains("id-0")
+    assert state.receipts.contains("id-1") && state.receipts.contains("new")
+    let restored = std.json.decode<State>(std.json.encode(state))?
+    assert restored.receipt_ids == state.receipt_ids && restored.receipt_bytes == state.receipt_bytes
+    assert apply(mut restored, ["store", "put", "key", "1", "--request-id", "id-1"]).ok
+    assert !apply(mut restored, ["store", "get", "key"]).ok
+}
+
+test "session replay cannot reexecute an evicted receipt after snapshot restore" {
+    let s = new_state()
+    let first: Vec<str> = ["store", "put", "key", "first", "--session", "client", "--sequence", "1"]
+    let original = apply(mut s, first)
+    assert original.ok && apply(mut s, first).body == original.body
+    assert !apply(mut s, ["store", "delete", "key", "--session", "client", "--sequence", "1"]).ok
+    assert !apply(mut s, ["store", "delete", "key", "--session", "client", "--sequence", "3"]).ok
+    assert !apply(mut s, ["store", "delete", "key", "--request-id", "session:client:1"]).ok
+    for i in 0..RECEIPT_LIMIT {
+        assert apply(mut s, ["store", "put", "key", "later", "--request-id", "request-$i"]).ok
+    }
+    let restored = std.json.decode<State>(std.json.encode(s))?
+    assert !restored.receipts.contains("session:client:1")
+    assert !apply(mut restored, first).ok
+    assert apply(mut restored, ["store", "get", "key"]).body == "later"
+    assert apply(mut restored, ["store", "delete", "key", "--session", "client", "--sequence", "2"]).ok
+    assert !apply(mut restored, first).ok
+}
+
+test "queue concurrency, cancellation, lease fencing and dead letter selection" {
+    let s = new_state()
+    for id in ["a", "b", "c"] { assert apply(mut s, order_request(id, "books")).ok }
+    assert apply(mut s, ["jobs", "limit", "pack", "1", "--request-id", "limit"]).ok
+    assert apply(mut s, ["jobs", "claim", "a", "0", "100", "w", "--request-id", "start"]).ok
+    assert !apply(mut s, ["jobs", "claim", "b", "0", "101", "w", "--request-id", "blocked"]).ok
+    assert read_jobs(s, ["jobs", "next", "pack", "packing-slip", "2", "101"]).body.is_empty()
+    assert !apply(mut s, ["jobs", "cancel", "a", "99", "--request-id", "early"]).ok
+    assert apply(mut s, ["jobs", "cancel", "a", "110", "--request-id", "stop"]).ok
+    assert !apply(mut s, ["jobs", "finish", "a", "1", "120", "succeeded", "late", "--request-id", "late"]).ok
+    assert apply(mut s, ["jobs", "cancel", "c", "110", "--request-id", "pending"]).ok
+    assert s.leases == 0 && s.queue_leases.len() == 0
+    assert apply(mut s, ["jobs", "claim", "b", "0", "111", "w", "--request-id", "run"]).ok
+    assert apply(mut s, ["jobs", "finish", "b", "1", "112", "permanent", "bad", "--request-id", "fail"]).ok
+    let dead = read_jobs(s, ["jobs", "dead", "--queue", "pack"])
+    assert dead.ok && dead.body.contains("failed") && !dead.body.contains("cancelled")
+    assert s.queue_depths.len() == 0 && s.queue_leases.len() == 0 && s.leases == 0
+}
+
+test "receipt ring wraps twice and keeps eviction order through restart" {
+    let s = new_state()
+    for i in 0..(2 * RECEIPT_LIMIT + 17) {
+        assert apply(mut s, ["store", "put", "key", "value", "--request-id", "$i"]).ok
+        if i == RECEIPT_LIMIT + 7 { s = std.json.decode<State>(std.json.encode(s))? }
+        if i >= RECEIPT_LIMIT {
+            assert !s.receipts.contains("${i - RECEIPT_LIMIT}")
+            assert s.receipts.contains("${i + 1 - RECEIPT_LIMIT}")
+        }
+    }
+    assert s.receipt_front == 17 && s.receipt_ids.len() == RECEIPT_LIMIT
+}
+
+test "receipt byte budget evicts consecutive entries before capacity" {
+    let s = new_state()
+    let value = std.text.repeat("a", 3000000)
+    for i in 0..8 {
+        assert apply(mut s, ["store", "put", "key", value.clone(), "--request-id", "$i"]).ok
+        assert s.receipt_bytes <= RECEIPT_BYTES
+    }
+    assert s.receipts.len() == 5 && s.receipt_front == 3
+    assert !s.receipts.contains("2") && s.receipts.contains("3")
+}

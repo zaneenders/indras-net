@@ -2,6 +2,7 @@ namespace indra
 
 @derive(std.Json)
 struct Config {
+    cluster: str,
     store: str,
     name: str,
     peer: str,
@@ -41,14 +42,14 @@ fn valid_config(c: Config) -> bool {
         if path == "/" || roots.contains(path) { return false }
         roots.push(path)
     }
-    !c.store.is_empty() && !c.name.is_empty() && valid_peer(c.genesis) &&
+    file_id(c.cluster) && !c.store.is_empty() && !c.name.is_empty() && valid_peer(c.genesis) &&
         (!c.client || c.genesis != c.peer) && !c.peer.starts_with("0.0.0.0:") &&
         valid_peer(c.peer) && valid_peer(c.listen) && (c.client || c.directory.starts_with("/")) &&
         (c.blob.is_empty() || c.blob.starts_with("/")) &&
         (c.shared.is_empty() || c.shared.starts_with("/"))
 }
 
-fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs } fails { std.sys.IoError } {
+fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Random, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.os.Errno } {
     if std.sys.Fs.exists(path)? { return failure("config already exists at $path") }
     let mode = option(args, "--replica-startup", "bootstrap")
     if mode != "bootstrap" && mode != "join" && mode != "client" {
@@ -62,8 +63,15 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs } fails { s
         option(args, "--bootstrap-node", option(args, "--seed", ""))
     }
     if mode != "bootstrap" && peer == genesis { return failure("expected a distinct bootstrap endpoint") }
+    let store = option(args, "--store-id", "")
+    let cluster = if mode == "bootstrap" { file_digest(std.sys.Random.bytes(32)?) } else {
+        let .Some(id) = identify(genesis) else { return failure("bootstrap unavailable") }
+        if id.store != store || id.genesis == peer { return failure("wrong bootstrap identity") }
+        genesis = id.genesis.clone()
+        id.cluster.clone()
+    }
     let c = Config {
-        store: option(args, "--store-id", ""),
+        store, cluster,
         name: option(args, "--name", peer),
         peer, listen: "$host:$port", genesis,
         directory: option(args, "--replica-directory", ""),
@@ -72,6 +80,7 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs } fails { s
         client: mode == "client",
     }
     if !valid_config(c) { return failure("expected store ID, IPv4:port endpoints and separate absolute directories") }
+    if !c.client { create_replica(c)? }
     let dir = std.path.parent(path) ?? ""
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?

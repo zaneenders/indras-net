@@ -55,22 +55,46 @@ fn read_frame(fd: std.os.Fd, deadline: u64) -> str
     fail wire_error(.Invalid)
 }
 
-fn exchange(peer: str, args: Vec<str>, timeout: u64) -> Reply
+fn exchange(scope_id: str, peer: str, args: Vec<str>, timeout: u64) -> Reply
     needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let fd = std.sys.Net.connect(address(peer)?, .Some(std.os.Timespec { sec: 0, nsec: 150000000 }))?
     defer std.sys.Net.close_quiet(move fd)
     std.sys.Net.set_nonblocking(fd, true)?
     let deadline = std.sys.Clock.now() + timeout
-    send_frame(fd, std.json.encode(args), deadline)?
+    send_frame(fd, std.json.encode(Request { scope_id: scope_id.clone(), args: args.clone() }), deadline)?
     std.json.decode<Reply>(read_frame(fd, deadline)?)?
 }
 
-pub fn rpc(peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
-    exchange(peer, args, 15000000000) ?? failure("RPC failed for $peer")
+pub fn rpc(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Net, std.sys.Clock } {
+    exchange(scope_id, peer, args, 15000000000) ?? failure("RPC failed for $peer")
 }
 
 test "reject invalid endpoints" {
     assert (try address("127.0.0.1:70000")).is_err()
     assert (try address("127.0.0.1:0")).is_err()
     assert (try address("127.0.0.1:7331")).is_ok()
+}
+
+@derive(std.Json)
+struct Request { scope_id: str, args: Vec<str> }
+
+@derive(std.Json)
+struct Identity { store: str, cluster: str, genesis: str }
+
+fn identity(c: Config) -> Identity {
+    Identity { store: c.store.clone(), cluster: c.cluster.clone(), genesis: c.genesis.clone() }
+}
+
+fn binding(c: Config) -> str { file_digest(std.json.encode(identity(c))) }
+
+fn identify(peer: str) -> Option<Identity> needs { std.sys.Net, std.sys.Clock } {
+    let reply = rpc("", peer, ["identity"])
+    if !reply.ok { return .None }
+    let .Ok(id) = try std.json.decode<Identity>(reply.body) else { return .None }
+    if !file_id(id.cluster) || !valid_peer(id.genesis) || id.store.is_empty() { return .None }
+    .Some(move id)
+}
+
+fn in_cluster(c: Config, req: Request) -> bool {
+    !req.scope_id.is_empty() && req.scope_id == binding(c)
 }

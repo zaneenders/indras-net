@@ -14,11 +14,11 @@ fn order_request(id: str, input: str) -> Vec<str> {
     ["store", "batch", std.json.encode(batch), "--request-id", "order-$id"]
 }
 
-pub fn pack(peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
+pub fn pack(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
     if args.len() != 3 || args[1].is_empty() || args[2].is_empty() {
         return failure("Expected pack JOB_ID INPUT")
     }
-    routed(peer, order_request(args[1], args[2]))
+    routed(scope_id, peer, order_request(args[1], args[2]))
 }
 
 fn worker_time() -> str needs { std.sys.Clock } {
@@ -26,20 +26,24 @@ fn worker_time() -> str needs { std.sys.Clock } {
     "$ms"
 }
 
-fn process_order(peer: str, queue: str, name: str) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    let next = routed(peer, ["jobs", "next", queue.clone(), "packing-slip", "2", worker_time()])
+struct WorkerOptions { queue: str, name: str }
+
+fn process_order(scope_id: str, peer: str, options: WorkerOptions) -> Reply needs { std.sys.Clock, std.sys.Net } {
+    let queue = options.queue
+    let name = options.name
+    let next = routed(scope_id, peer, ["jobs", "next", queue.clone(), "packing-slip", "2", worker_time()])
     if !next.ok || next.body.is_empty() { return next }
     let .Ok(job) = try std.json.decode<Job>(next.body) else { return failure("Invalid order") }
     let id = job.submission.id
     let attempt = job.attempts
     let request = "worker-$name-${std.sys.Clock.wall().ns}-${std.sys.Clock.now()}"
     if job.state == "running" {
-        return routed(peer, [
+        return routed(scope_id, peer, [
             "jobs", "expire", id.clone(), "$attempt", worker_time(), "${job.revision}",
             "--request-id", "$request-expire",
         ])
     }
-    let claimed = routed(peer, [
+    let claimed = routed(scope_id, peer, [
         "jobs", "claim", id.clone(), "$attempt", worker_time(), name.clone(),
         "--request-id", "$request-claim",
     ])
@@ -47,7 +51,7 @@ fn process_order(peer: str, queue: str, name: str) -> Reply needs { std.sys.Cloc
     let .Ok(active) = try std.json.decode<Job>(claimed.body) else { return failure("Invalid lease") }
     let token = active.attempts
     for stage in 1u64..=2u64 {
-        let renewed = routed(peer, [
+        let renewed = routed(scope_id, peer, [
             "jobs", "renew", id.clone(), "$token", worker_time(), "${active.revision}", "$stage",
             "--request-id", "$request-renew-$stage",
         ])
@@ -57,7 +61,7 @@ fn process_order(peer: str, queue: str, name: str) -> Reply needs { std.sys.Cloc
         std.sys.Clock.sleep(std.time.millis(4000))
     }
     let output = "$name packed ${job.submission.input} for order $id"
-    let finished = routed(peer, [
+    let finished = routed(scope_id, peer, [
         "jobs", "finish", id.clone(), "$token", worker_time(), "succeeded", output.clone(),
         "--request-id", "$request-finish",
     ])
@@ -65,12 +69,21 @@ fn process_order(peer: str, queue: str, name: str) -> Reply needs { std.sys.Cloc
     success(output)
 }
 
-pub fn worker(peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
+pub fn worker(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net, std.sys.Stdio } {
     let queue = option(args, "--queue", "pack")
     let name = option(args, "--name", peer)
     if queue.is_empty() || name.is_empty() { return failure("Expected queue and worker names") }
+    let queues: Vec<str> = if args.contains("--queues") { option(args, "--queues", "").split(",") } else { [queue] }
+    if queues.is_empty() || queues.contains("") { return failure("Expected nonempty queue names") }
+    let cursor = 0u64
     loop {
-        let result = process_order(peer, queue, name)
+        let result = success("")
+        for _ in 0..queues.len() {
+            let options = WorkerOptions { queue: queues[cursor].clone(), name: name.clone() }
+            cursor = (cursor + 1) % queues.len()
+            result = process_order(scope_id, peer, options)
+            if !result.ok || !result.body.is_empty() { break }
+        }
         if args.contains("--once") { return result }
         if !result.body.is_empty() { std.sys.Stdio.eprintln(result.body) }
         if !result.ok || result.body.is_empty() { std.sys.Clock.sleep(std.time.millis(1000)) }

@@ -1,0 +1,161 @@
+namespace indra
+
+struct Packet { from: u64, to: u64, reply: bool, body: str }
+
+struct Network {
+    nodes: Vec<Raft>,
+    pending: Vec<Packet>,
+    isolated: u64,
+    leaders: Map<u64, str>,
+    committed: Vec<RaftEntry>,
+    watermarks: Vec<u64>,
+}
+
+fn network() -> Network {
+    let ids: Vec<str> = ["a", "b", "c"]
+    Network {
+        nodes: [raft_new("a", ids), raft_new("b", ids), raft_new("c", ids)],
+        pending: [], isolated: 3, leaders: Map.new(), committed: [], watermarks: [0, 0, 0],
+    }
+}
+
+fn send_packet(mut net: Network, from: u64, to: u64) {
+    let body = raft_request(net.nodes[from], net.nodes[to].id)
+    if !body.is_empty() { net.pending.push(Packet { from, to, reply: false, body }) }
+}
+
+fn deliver(mut net: Network, index: u64) fails { std.json.Bad } {
+    let .Some(p) = net.pending.try_remove(index) else { return }
+    if net.isolated == p.from || net.isolated == p.to { return }
+    if p.reply {
+        let id = net.nodes[p.from].id.clone()
+        raft_reply(mut net.nodes[p.to], id, p.body)?
+    } else {
+        let body = raft_receive(mut net.nodes[p.to], p.body)?
+        net.pending.push(Packet { from: p.to, to: p.from, reply: true, body })
+    }
+}
+
+fn round_trip(mut net: Network, from: u64, to: u64) fails { std.json.Bad } {
+    let start = net.pending.len()
+    send_packet(mut net, from, to)
+    deliver(mut net, start)?
+    deliver(mut net, start)?
+}
+
+fn check_network(mut net: Network) -> str {
+    for i in 0..net.nodes.len() {
+        let node = net.nodes[i]
+        if node.leader == node.id {
+            if net.leaders.get_view(node.term) is .Some(id) {
+                if id != node.id { return "multiple leaders in one term" }
+            } else { net.leaders.insert(node.term, node.id.clone()) }
+        }
+        if node.commit < net.watermarks[i] || node.commit > node.log.len() { return "commit regression" }
+        net.watermarks[i] = node.commit
+        for j in 0..node.commit {
+            if j == net.committed.len() { net.committed.push(node.log[j].clone()) }
+            if net.committed[j] != node.log[j] { return "committed prefix diverged" }
+        }
+    }
+    ""
+}
+
+fn disrupted(mut t: std.Tape, mut rt: verify.ReachTracker) -> str fails { std.json.Bad } {
+    let net = network()
+    raft_elect(mut net.nodes[0])
+    round_trip(mut net, 0, 1)?
+    let _ = raft_submit(mut net.nodes[0], "durable")
+    round_trip(mut net, 0, 1)?
+    if net.nodes[0].commit != 2 { return "initial write did not commit" }
+    let initial = check_network(mut net)
+    if !initial.is_empty() { return initial }
+    for step in 0..96 {
+        let i = t.pick(3)
+        let j = (i + 1 + t.pick(2)) % 3
+        let op = t.pick(16)
+        if op == 0 {
+            let disk = raft_save(net.nodes[i])
+            net.nodes[i] = raft_load(disk)?
+            rt.reachable("restart")
+        } else if op == 1 {
+            net.isolated = t.pick(4)
+        } else if op == 2 {
+            raft_elect(mut net.nodes[i])
+        } else if op == 3 {
+            let _ = raft_submit(mut net.nodes[i], "write-$step")
+        } else if op == 4 {
+            for k in 0..3 { raft_tick(mut net.nodes[k]) }
+        } else if op < 10 || net.pending.is_empty() {
+            send_packet(mut net, i, j)
+        } else {
+            let index = t.pick(net.pending.len())
+            if op == 10 {
+                let _ = net.pending.try_remove(index)
+                rt.reachable("drop")
+            } else if op == 11 {
+                let duplicate = net.pending[index].clone()
+                net.pending.push(move duplicate)
+                rt.reachable("duplicate")
+            } else {
+                if index > 0 { rt.reachable("reorder") }
+                if net.pending[index].from == net.isolated || net.pending[index].to == net.isolated {
+                    rt.reachable("partition drop")
+                }
+                deliver(mut net, index)?
+            }
+        }
+        let problem = check_network(mut net)
+        if !problem.is_empty() { return problem }
+    }
+
+    // Stop injecting faults. Restart to clear volatile leadership, then
+    // schedule the most up-to-date contender alone for a full election.
+    net.isolated = 3
+    net.pending = []
+    let best = 0u64
+    let high = 0u64
+    for i in 0..3 {
+        let disk = raft_save(net.nodes[i])
+        net.nodes[i] = raft_load(disk)?
+        high = std.num.max(high, net.nodes[i].term)
+        let a = net.nodes[i]
+        let b = net.nodes[best]
+        let ta = raft_term_at(a, raft_last(a))
+        let tb = raft_term_at(b, raft_last(b))
+        if ta > tb || (ta == tb && raft_last(a) > raft_last(b)) { best = i }
+    }
+    while net.nodes[best].term <= high { raft_elect(mut net.nodes[best]) }
+    for i in 0..3 {
+        if i != best { round_trip(mut net, best, i)? }
+    }
+    let marker = raft_submit(mut net.nodes[best], "recovered")
+    if marker == 0 { return "election after healing failed" }
+    for _ in 0..12 {
+        for i in 0..3 {
+            if i != best { round_trip(mut net, best, i)? }
+        }
+        let problem = check_network(mut net)
+        if !problem.is_empty() { return problem }
+    }
+    for n in net.nodes {
+        if n.commit != marker || n.log != net.committed { return "replicas did not converge" }
+    }
+    ""
+}
+
+fn campaign_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
+    for site in ["restart", "drop", "duplicate", "reorder", "partition drop"] {
+        rt.expect(.Reachable, site)
+    }
+    let problem = disrupted(mut t, mut rt) ?? "invalid serialized protocol message"
+    if !problem.is_empty() { return verify.Check.fail("raft", .Custom(problem.clone()), problem) }
+    verify.Check.Pass
+}
+
+test "verification: packet schedules converge after partitions and restarts" (seed: u64) {
+    let proof = verify.simulate("network", verify.CampaignOptions {
+        seed, trials: 32, max_steps: 96, shrink_replays: 128, name: "network",
+    }, campaign_body)
+    proof.assert_ok()
+}

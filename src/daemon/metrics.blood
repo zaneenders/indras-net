@@ -1,0 +1,52 @@
+namespace indra
+
+struct Timings {
+    writes: Vec<u64>, count: u64, errors: u64, recovery: u64, checkpoint: u64,
+    election_started: u64, election: u64,
+}
+
+fn new_timings() -> Timings {
+    Timings { writes: [], count: 0, errors: 0, recovery: 0, checkpoint: 0, election_started: 0, election: 0 }
+}
+
+fn record_write(mut stats: Timings, elapsed: u64, ok: bool) {
+    if !ok { stats.errors = stats.errors + 1 }
+    if stats.writes.len() < 256 { stats.writes.push(elapsed) }
+    else { stats.writes[stats.count % 256] = elapsed }
+    stats.count = stats.count + 1
+}
+
+@derive(std.Json)
+struct Metrics {
+    write_count: u64, write_errors: u64,
+    write_p50_us: u64, write_p95_us: u64, write_p99_us: u64,
+    recovery_us: u64, checkpoint_us: u64, election_us: u64,
+    wal_bytes: u64, wal_segments: u64, snapshot_bytes: u64,
+    pending: u64, replication_lag: Map<str, u64>,
+    queue_depths: Map<str, u64>, active_leases: u64,
+}
+
+fn percentile_us(sorted: Vec<u64>, percentile: u64) -> u64 {
+    if sorted.is_empty() { return 0 }
+    sorted[(sorted.len() * percentile - 1) / 100] / 1000
+}
+
+fn metrics(n: Node) -> Metrics {
+    let samples = n.timings.writes.clone()
+    samples.sort()
+    let lag = Map.new<str, u64>()
+    if n.raft.id == n.raft.leader {
+        for id in raft_peers(n.raft) {
+            lag.insert(id.clone(), raft_last(n.raft) - (n.raft.matched.lookup(id) ?? 0))
+        }
+    }
+    Metrics {
+        write_count: n.timings.count, write_errors: n.timings.errors,
+        write_p50_us: percentile_us(samples, 50), write_p95_us: percentile_us(samples, 95),
+        write_p99_us: percentile_us(samples, 99), recovery_us: n.timings.recovery / 1000,
+        checkpoint_us: n.timings.checkpoint / 1000, election_us: n.timings.election / 1000,
+        wal_bytes: n.journal.size, wal_segments: n.journal.segments, snapshot_bytes: n.journal.snapshot.len(),
+        pending: raft_last(n.raft) - n.raft.commit, replication_lag: lag,
+        queue_depths: n.state.queue_depths.clone(), active_leases: n.state.leases,
+    }
+}

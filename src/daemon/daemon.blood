@@ -1,0 +1,222 @@
+namespace indra
+
+fn tick(mut n: Node)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
+    discover(mut n.discovery, n.config, n.raft.voters)
+    if n.config.client { return }
+    let now = std.sys.Clock.now()
+    if now >= n.election && n.raft.leader != n.raft.id {
+        n.timings.election_started = now
+        pre_vote(mut n)
+        persist(mut n)?
+        reset_election(mut n)?
+        n.heartbeat = now
+    }
+    if now >= n.heartbeat {
+        raft_tick(mut n.raft)
+        persist(mut n)?
+        replicate(mut n)?
+        if n.raft.leader == n.raft.id && n.timings.election_started > 0 {
+            n.timings.election = std.sys.Clock.now() - n.timings.election_started
+            n.timings.election_started = 0
+        }
+        n.heartbeat = std.sys.Clock.now() + 150000000
+        let _ = replay(mut n)?
+    }
+}
+
+linear enum FileWork { Request { fd: std.os.Fd, args: Vec<str> } }
+
+fn finish_file(move work: FileWork, response: Reply) needs { std.sys.Net, std.sys.Clock } {
+    match move work { .Request { fd, .. } => respond(move fd, response) }
+}
+
+fn respond(move fd: std.os.Fd, response: Reply) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move fd)
+    send_frame(fd, std.json.encode(response), std.sys.Clock.now() + 1000000000) ?? ()
+}
+
+fn file_loop(queue: std.sync.Channel<FileWork>, config: Config)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    loop {
+        let work = try { queue.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match move work {
+            .Request { fd, args } => respond(move fd, file_server(config.blob, config.shared, [], args)),
+        }
+    }
+}
+
+fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<FileWork>,
+    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
+    let .Ok(req) = try std.json.decode<Request>(data) else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    if req.args == ["identity"] {
+        respond(move fd, success(std.json.encode(identity(n.config))))
+        return
+    }
+    if !in_cluster(n.config, req) {
+        respond(move fd, failure("wrong cluster"))
+        return
+    }
+    if !n.config.client && n.raft.leader == n.raft.id && is_write(req.args) {
+        let cmd = std.json.encode(req.args)
+        if cmd.len() > 4194304 { respond(move fd, failure("command exceeds 4 MiB")); return }
+        commands.push(move cmd)
+        clients.push_linear(move fd)
+        return
+    }
+    if (req.args.get(0) ?? "") == "files" {
+        match move queue.try_send(FileWork.Request { fd: move fd, args: move req.args }) {
+            .Ok(_) => (),
+            .Err(.Full { item }) => finish_file(move item, failure("file service busy")),
+            .Err(.Closed { item }) => finish_file(move item, failure("file service closed")),
+        }
+        return
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let response = handle(mut n, req.args)?
+    send_frame(fd, std.json.encode(response), std.sys.Clock.now() + 1000000000) ?? ()
+}
+
+fn event_loop(mut n: Node)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let queue = std.sync.Channel.new<FileWork>(8)
+    defer std.sync.Channel.close_drain(move queue) { move work => finish_file(move work, failure("file service closed")) }
+    let config = n.config.clone()
+    let input = std.sync.Channel.new<Snapshot>(1)
+    let output = std.sync.Channel.new<Result<Prepared, std.sys.IoError>>(1)
+    defer std.sync.Channel.release(move input)
+    defer std.sync.Channel.release(move output)
+    scope {
+        let worker = fork { file_loop(queue, config) }
+        defer std.tasks.Task.join_ok(move worker)
+        defer std.sync.Channel.close(queue)
+        let writer = fork { checkpoint_worker(config, input, output) }
+        defer std.tasks.Task.join_ok(move writer)
+        defer std.sync.Channel.close(input)
+        accept_loop(mut n, queue, input, output)?
+    }
+}
+
+fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.Channel<Snapshot>,
+    output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
+    let listener = std.sys.Net.listen(address(n.config.listen)?, opts)?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Stdio.eprintln("indra ${n.config.name} listening on ${n.config.listen}")
+    let pending = Vec.new_linear<Incoming>()
+    defer Vec.drain_with(move pending) { move request => discard_incoming(move request) }
+    let buffered = 0u64
+    let started: Option<u64> = .None
+    while true {
+        tick(mut n)?
+        if !n.config.client { checkpoint_step(mut n, mut started, input, output)? }
+        for _ in 0..16 {
+            if pending.len() >= 64 { break }
+            let fd = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => break,
+                _ => ?
+            }
+            pending.push_linear(Incoming.Frame {
+                fd: move fd, rx: std.bytes.Bytes.new(), deadline: std.sys.Clock.now() + 1000000000,
+            })
+        }
+        let next = Vec.new_linear<Incoming>()
+        defer Vec.drain_with(move next) { move request => discard_incoming(move request) }
+        let progress = false
+        let commands: Vec<str> = []
+        let clients = Vec.new_linear<std.os.Fd>()
+        defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+        while !pending.is_empty_linear() {
+            let .Ok(item) = try pending.pop_linear() else { break }
+            match move item {
+                .Frame { fd, rx, deadline } => {
+                    buffered = buffered - rx.len()
+                    if std.sys.Clock.now() >= deadline || buffered + rx.len() >= 2 * FRAME_LIMIT {
+                        std.sys.Net.close_quiet(move fd)
+                        continue
+                    }
+                    let count = try {
+                        std.sys.Net.recv_upto(fd, mut rx, std.num.min(65536, FRAME_LIMIT - rx.len()))?
+                    } catch {
+                        std.sys.IoError { kind: .WouldBlock, .. } => {
+                            buffered = buffered + rx.len()
+                            next.push_linear(Incoming.Frame { fd: move fd, rx: move rx, deadline })
+                            continue
+                        },
+                        std.sys.IoError { .. } => 0u64
+                    }
+                    progress = true
+                    if count == 0 {
+                        std.sys.Net.close_quiet(move fd)
+                    } else if rx.view_of()[rx.len() - 1] == 10 {
+                        process(mut n, move fd, rx.to_str() ?? "", queue, mut commands, mut clients)?
+                    } else if rx.len() == FRAME_LIMIT {
+                        std.sys.Net.close_quiet(move fd)
+                    } else {
+                        buffered = buffered + rx.len()
+                        next.push_linear(Incoming.Frame { fd: move fd, rx: move rx, deadline })
+                    }
+                },
+            }
+        }
+        if !commands.is_empty() {
+            let begin = std.sys.Clock.now()
+            let replies = commit_group(mut n, commands)?
+            let elapsed = std.sys.Clock.now() - begin
+            while !clients.is_empty_linear() {
+                let .Ok(fd) = try clients.pop_linear() else { break }
+                let reply = replies[clients.len()]
+                record_write(mut n.timings, elapsed, reply.ok)
+                respond(move fd, reply)
+            }
+        }
+        while !next.is_empty_linear() {
+            let .Ok(item) = try next.pop_linear() else { break }
+            pending.push_linear(move item)
+        }
+        if !progress { std.sys.Clock.sleep(std.time.millis(2)) }
+    }
+}
+
+linear enum Incoming { Frame { fd: std.os.Fd, rx: std.bytes.Bytes, deadline: u64 } }
+
+fn discard_incoming(move item: Incoming) needs { std.sys.Net } {
+    match move item { .Frame { fd, .. } => std.sys.Net.close_quiet(move fd) }
+}
+
+fn serve(c: Config, config_path: str) -> Reply
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    if !c.blob.is_empty() { std.sys.Fs.make_dir_all(c.blob)? }
+    if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
+    let n = Node {
+        timings: new_timings(), journal: new_journal(),
+        config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: raft_new(c.peer, [c.genesis.clone()]), state: new_state(),
+        applied: 0, started: std.sys.Clock.now(), election: 0, heartbeat: 0,
+    }
+    restore_members(mut n)?
+    if c.client {
+        event_loop(mut n)?
+        return success("stopped")
+    }
+    std.sys.Fs.make_dir_all(c.directory)?
+    let lock = std.sys.Fs.open(std.path.join(c.directory, "lock"), .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let recovered = recover(mut n)?
+    n.timings.recovery = std.sys.Clock.now() - n.started
+    if !recovered.ok { return recovered }
+    if n.raft.voters.len() > 1 { reset_election(mut n)? }
+    event_loop(mut n)?
+    success("stopped")
+}

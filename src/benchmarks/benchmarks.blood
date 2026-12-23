@@ -1,0 +1,37 @@
+namespace indra
+
+pub fn bench_store_update(mut b: std.perf.Bencher) -> u64 {
+    let s = new_state()
+    let i = 0u64
+    while b.step() {
+        let _ = apply(mut s, ["store", "put", "key", "$i", "--request-id", "$i"])
+        i = i + 1
+    }
+    s.revision
+}
+
+pub fn bench_raft_replication(mut b: std.perf.Bencher) -> u64 {
+    let ids: Vec<str> = ["a", "b", "c"]
+    let total = 0u64
+    while b.step() {
+        let leader = raft_new("a", ids)
+        let follower = raft_new("b", ids)
+        raft_elect(mut leader)
+        for turn in 0..2 {
+            if turn == 1 { let _ = raft_submit(mut leader, "payload") }
+            let req = raft_request(leader, "b")
+            let ack = raft_receive(mut follower, req) ?? ""
+            raft_reply(mut leader, "b", ack) ?? ()
+        }
+        total = total + leader.commit
+    }
+    total
+}
+
+pub fn bench_snapshot_encode(mut b: std.perf.Bencher) -> u64 {
+    let s = new_state()
+    for i in 0..256 { let _ = apply(mut s, ["store", "put", "$i", "value", "--request-id", "$i"]) }
+    let bytes = 0u64
+    while b.step() { bytes = bytes + std.json.encode(s).len() }
+    bytes
+}

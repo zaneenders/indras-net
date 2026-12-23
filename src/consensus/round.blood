@@ -1,0 +1,83 @@
+namespace indra
+
+struct Outbound { peer: str, args: Vec<str> }
+
+fn dispatch_round(scope_id: str, messages: Vec<Outbound>) -> Vec<Reply>
+    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    std.tasks.par_map(messages.view_of(), |msg: Outbound| -> Reply {
+        exchange(scope_id, msg.peer, msg.args, 250000000) ?? failure("unreachable")
+    })
+}
+
+// Each round sends only durable state. Apply replies serially and publish
+// the resulting commit, vote and membership changes before the next round.
+fn replicate(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let messages: Vec<Outbound> = []
+    let behind: Vec<str> = []
+    for peer in raft_peers(n.raft) {
+        if n.raft.leader == n.raft.id && (n.raft.prefix.lookup(peer) ?? 0) < n.raft.base.index {
+            behind.push(peer.clone())
+            continue
+        }
+        let message = raft_request(n.raft, peer)
+        if !message.is_empty() {
+            messages.push(Outbound { peer: peer.clone(), args: ["raft", n.config.store.clone(), message] })
+        }
+    }
+    if !messages.is_empty() {
+        let answers = dispatch_round(binding(n.config), messages)
+        for i in 0..answers.len() {
+            if answers[i].ok { raft_reply(mut n.raft, messages[i].peer, answers[i].body) ?? () }
+        }
+        persist(mut n)?
+    }
+    for peer in behind {
+        if n.raft.leader != n.raft.id { break }
+        send_snapshot(mut n, peer)?
+    }
+}
+
+@derive(std.Json)
+struct Probe { id: str, term: u64, last: u64, last_term: u64 }
+
+fn probe(r: Raft) -> Probe {
+    Probe { id: r.id.clone(), term: r.term, last: raft_last(r), last_term: raft_term_at(r, raft_last(r)) }
+}
+
+fn can_campaign(r: Raft, p: Probe, recent: bool) -> bool {
+    if recent || r.leader == r.id || p.id == r.id || r.retired.contains(p.id) ||
+        p.term < r.term || p.last_term > p.term { return false }
+    let last = raft_term_at(r, raft_last(r))
+    p.last_term > last || (p.last_term == last && p.last >= raft_last(r))
+}
+
+fn pre_vote(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    if !raft_voter(n.raft, n.raft.id) { return }
+    raft_follow(mut n.raft, n.raft.term)
+    if !raft_quorum(n.raft, 0) {
+        let messages: Vec<Outbound> = []
+        let data = std.json.encode(probe(n.raft))
+        for peer in raft_peers(n.raft) {
+            if raft_voter(n.raft, peer) {
+                messages.push(Outbound { peer: peer.clone(), args: ["pre-vote", data.clone()] })
+            }
+        }
+        let answers = dispatch_round(binding(n.config), messages)
+        let term = n.raft.term
+        for i in 0..answers.len() {
+            if !answers[i].ok { continue }
+            let .Ok(reply) = try std.json.decode<RaftReply>(answers[i].body) else { continue }
+            if reply.id != messages[i].peer { continue }
+            term = std.num.max(term, reply.term)
+            if reply.success { n.raft.votes.push(reply.id.clone()) }
+        }
+        if term > n.raft.term {
+            raft_follow(mut n.raft, term)
+            return
+        }
+    }
+    let ready = raft_quorum(n.raft, 0)
+    n.raft.votes = []
+    if ready { raft_elect(mut n.raft) }
+}

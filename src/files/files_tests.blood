@@ -63,10 +63,10 @@ test "download verifies each chunk and fails closed on destination races" {
         let info = file_info(path, "")?
         assert info.byteCount == FILE_CHUNK + 1
         let output = tmp.join("output")?
-        assert copy_file_chunks("setu", disk_endpoint(path), disk_endpoint(output), info)?.ok
+        assert copy_file_chunks("", "setu", disk_endpoint(path), disk_endpoint(output), info)?.ok
         assert file_info(output, "")?.sha256 == info.sha256
         std.sys.write_text(output, "occupied")?
-        let result: Option<Reply> = try copy_file_chunks("setu", disk_endpoint(path), disk_endpoint(output), info)
+        let result: Option<Reply> = try copy_file_chunks("", "setu", disk_endpoint(path), disk_endpoint(output), info)
         assert result.is_none()
         assert std.sys.Fs.read_text(output)? == "occupied"
         assert std.sys.Fs.list(tmp.path())?.len() == 2

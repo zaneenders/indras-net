@@ -1,0 +1,86 @@
+namespace indra
+
+@derive(std.Json)
+struct SnapshotChunk {
+    leader: str, term: u64, index: u64, digest: str,
+    offset: u64, total: u64, data: str,
+}
+
+@derive(std.Json)
+struct SnapshotAck { id: str, term: u64, next: u64, installed: bool }
+
+fn snapshot_chunk(n: Node, peer: str) -> SnapshotChunk {
+    let offset = n.journal.offsets.lookup(peer) ?? 0
+    let bytes = std.bytes.Bytes.new()
+    let total = n.journal.snapshot.len()
+    bytes.push_str_range(n.journal.snapshot, offset, std.num.min(FILE_CHUNK, total - offset))
+    SnapshotChunk {
+        leader: n.raft.id.clone(), term: n.raft.term, index: n.raft.base.index,
+        digest: n.journal.snapshot_id.clone(), offset, total, data: std.enc.base64_str(bytes, .Standard),
+    }
+}
+
+fn send_snapshot(mut n: Node, peer: str) needs { std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError } {
+    let chunk = snapshot_chunk(n, peer)
+    let result = exchange(binding(n.config), peer, ["snapshot", std.json.encode(chunk)], 500000000) ?? failure("offline")
+    if !result.ok { return }
+    let .Ok(ack) = try std.json.decode<SnapshotAck>(result.body) else { return }
+    if ack.id != peer { return }
+    if ack.term > n.raft.term {
+        raft_follow(mut n.raft, ack.term)
+        persist(mut n)?
+        return
+    }
+    if ack.term != n.raft.term { return }
+    if ack.installed {
+        let _ = n.journal.offsets.remove(peer)
+        let reply = RaftReply {
+            id: peer.clone(), term: ack.term, election: false, success: true, through: chunk.index,
+        }
+        raft_reply(mut n.raft, peer, std.json.encode(reply)) ?? ()
+        persist(mut n)?
+    } else if ack.next < chunk.total {
+        if ack.next > chunk.offset && n.raft.learners.contains(peer) { n.raft.waiting = 0 }
+        n.journal.offsets.insert(peer.clone(), ack.next)
+    }
+}
+
+fn snapshot_ack(n: Node, next: u64, installed: bool) -> Reply {
+    success(std.json.encode(SnapshotAck { id: n.raft.id.clone(), term: n.raft.term, next, installed }))
+}
+
+fn receive_snapshot(mut n: Node, chunk: SnapshotChunk) -> Reply needs { std.sys.Fs }
+    fails { std.sys.IoError } {
+    n.raft.contact = false
+    if chunk.term == 0 || chunk.index == 0 || chunk.leader.is_empty() || chunk.leader == n.raft.id ||
+        n.raft.retired.contains(chunk.leader) || !file_id(chunk.digest) || chunk.offset >= chunk.total {
+        return failure("invalid snapshot")
+    }
+    if chunk.term < n.raft.term { return snapshot_ack(n, 0, false) }
+    if chunk.term > n.raft.term || n.raft.candidate { raft_follow(mut n.raft, chunk.term) }
+    if !n.raft.leader.is_empty() && n.raft.leader != chunk.leader { return failure("wrong leader") }
+    n.raft.leader = chunk.leader.clone()
+    n.raft.contact = true
+    if n.raft.commit >= chunk.index { return snapshot_ack(n, 0, true) }
+    if chunk.digest != n.journal.receiving {
+        n.journal.receiving = chunk.digest.clone()
+        n.journal.incoming = std.bytes.Bytes.new()
+    }
+    if n.journal.incoming.len() != chunk.offset { return snapshot_ack(n, n.journal.incoming.len(), false) }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(chunk.data, .Standard) else { return failure("bad encoding") }
+    if bytes.is_empty() || bytes.len() > FILE_CHUNK || bytes.len() > chunk.total - chunk.offset {
+        return failure("bad snapshot length")
+    }
+    n.journal.incoming.push_bytes(bytes)
+    if n.journal.incoming.len() < chunk.total { return snapshot_ack(n, n.journal.incoming.len(), false) }
+    n.journal.receiving = ""
+    let .Ok(data) = try n.journal.incoming.to_str() else { return failure("invalid snapshot text") }
+    if file_digest(data) != chunk.digest { return snapshot_ack(n, 0, false) }
+    let .Ok(snap) = try std.json.decode<Snapshot>(data) else { return failure("invalid snapshot state") }
+    if snap.base.index != chunk.index || snap.base.term > chunk.term || snap.base.term == 0 ||
+        !raft_valid_voters(snap.base.voters) { return failure("invalid snapshot prefix") }
+    install(mut n, snap.base, data)?
+    n.state = move snap.state
+    snapshot_ack(n, 0, true)
+}

@@ -164,7 +164,7 @@ fn discover(mut d: Discovery, c: Config, voters: Vec<str>) needs { std.sys.Net, 
         if d.members[i].state == "retired" { continue }
         let peer = d.members[i].peer.clone()
         let args: Vec<str> = ["discovery", c.store.clone(), discovery_status(d)]
-        let reply = exchange(peer, args, 45000000) ?? failure("probe failed")
+        let reply = exchange(binding(c), peer, args, 45000000) ?? failure("probe failed")
         if !reply.ok || !discovery_merge(mut d, reply.body, peer) { discovery_missed(mut d, i) }
         break
     }

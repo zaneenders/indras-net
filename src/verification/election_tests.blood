@@ -1,0 +1,132 @@
+namespace indra
+
+// A single term with three voters. Each two-bit slot records a durable
+// vote (0 = none, 1..3 = candidate). Leaders are remembered across crashes.
+@derive(Copy, Eq, Hash)
+struct Ballots { votes: u64, elected: u64 }
+
+@derive(Copy, Eq, Hash)
+enum Poll { Start { id: u64 }, Deliver { candidate: u64, voter: u64 }, Restart { id: u64 }, Wait }
+
+@derive(Copy)
+struct ElectionModel { stable: bool, forget: bool }
+
+fn ballot(s: Ballots, i: u64) -> u64 { (s.votes >> (2 * i)) & 3 }
+
+impl verify.Named<Poll> for ElectionModel {
+    fn action_name(_m: Self, a: Poll) -> str {
+        match a {
+            .Start { id } => "campaign $id",
+            .Deliver { candidate, voter } => "request vote $candidate from $voter",
+            .Restart { id } => "restart $id",
+            .Wait => "wait",
+        }
+    }
+}
+
+impl verify.Model<Ballots, Poll> for ElectionModel {
+    fn init(_m: Self, mut out: Vec<Ballots>) { out.push(Ballots { votes: 0, elected: 0 }) }
+    fn actions(m: Self, s: Ballots, mut out: Vec<Poll>) {
+        out.push(.Wait)
+        for i in 0..3 {
+            let vote = ballot(s, i)
+            if vote == 0 && (!m.stable || i == 0) { out.push(.Start { id: i }) }
+            if vote != i + 1 { out.push(.Restart { id: i }) }
+            if vote == i + 1 && (s.elected & (1u64 << i)) == 0 {
+                for j in 0..3 {
+                    if i != j { out.push(.Deliver { candidate: i, voter: j }) }
+                }
+            }
+        }
+    }
+    fn step(m: Self, s: Ballots, action: Poll) -> Option<Ballots> {
+        let next = s
+        match action {
+            .Wait => (),
+            .Start { id } => next.votes = s.votes | ((id + 1) << (2 * id)),
+            .Restart { id } => {
+                if m.forget { next.votes = s.votes ^ (ballot(s, id) << (2 * id)) }
+            },
+            .Deliver { candidate, voter } => {
+                if ballot(s, voter) == 0 {
+                    next.votes = s.votes | ((candidate + 1) << (2 * voter))
+                    next.elected = s.elected | (1u64 << candidate)
+                }
+            },
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Ballots, mut broken: Vec<verify.FailureId>) {
+        if s.elected != 0 && (s.elected & (s.elected - 1)) != 0 {
+            broken.push(verify.FailureId.invariant("term", .Custom("two leaders")))
+        }
+    }
+}
+
+// With one stable contender, weak fairness requires it to start and
+// eventually exchange an RPC with either reachable follower.
+impl verify.Temporal<Ballots, Poll, bool, bool> for ElectionModel {
+    fn law(_m: Self, a: Poll) -> Option<bool> {
+        match a { .Start { .. } => .Some(false), .Deliver { .. } => .Some(true), _ => .None }
+    }
+    fn law_bit(_m: Self, law: bool) -> u8 { if law { 1 } else { 0 } }
+    fn holds(_m: Self, _p: bool, s: Ballots) -> bool { s.elected != 0 }
+    fn properties(_m: Self, mut props: Vec<verify.Property<bool>>, mut fair: Vec<verify.Fairness<bool>>) {
+        props.push(.AlwaysEventually { pred: true })
+        fair.push(.Weak { law: false })
+        fair.push(.Weak { law: true })
+    }
+}
+
+struct ElectionCluster { nodes: Vec<Raft> }
+
+impl verify.Sut<Ballots, Poll> for ElectionCluster {
+    fn reset(mut sut: Self) {
+        let ids: Vec<str> = ["a", "b", "c"]
+        sut.nodes = [raft_new("a", ids), raft_new("b", ids), raft_new("c", ids)]
+    }
+    fn observe(sut: Self) -> Ballots {
+        let s = Ballots { votes: 0, elected: 0 }
+        for i in 0..3 {
+            if sut.nodes[i].leader == sut.nodes[i].id { s.elected = s.elected | (1u64 << i) }
+            for j in 0..3 {
+                if sut.nodes[i].vote == sut.nodes[j].id { s.votes = s.votes | ((j + 1) << (2 * i)) }
+            }
+        }
+        s
+    }
+    fn apply(mut sut: Self, action: Poll) fails { verify.Refused } {
+        match action {
+            .Wait => (),
+            .Start { id } => raft_elect(mut sut.nodes[id]),
+            .Restart { id } => {
+                let .Ok(node) = try raft_load(raft_save(sut.nodes[id])) else { fail verify.Refused {} }
+                sut.nodes[id] = move node
+            },
+            .Deliver { candidate, voter } => {
+                let peer = sut.nodes[voter].id.clone()
+                let req = raft_request(sut.nodes[candidate], peer)
+                let .Ok(reply) = try raft_receive(mut sut.nodes[voter], req) else { fail verify.Refused {} }
+                if (try raft_reply(mut sut.nodes[candidate], peer, reply)).is_err() { fail verify.Refused {} }
+            },
+        }
+    }
+}
+
+test "exhaustive: three voter election safety, conformance and lost vote mutation" {
+    let options = verify.ExploreOptions { name: "election", max_states: .None, max_depth: .None, deadlock: true }
+    let spec = verify.spec<ElectionModel, Ballots, Poll>(ElectionModel { stable: false, forget: false })
+    let graph = spec.explore(options)
+    assert graph.states_len() == 20
+    let cluster = ElectionCluster { nodes: [] }
+    spec.conform(graph, mut cluster, .{ name: "election", mode: .FirstFailure })
+    let broken = verify.spec<ElectionModel, Ballots, Poll>(ElectionModel { stable: false, forget: true })
+    let proof = broken.try_explore(options).verdict
+    verify.breaks("forgot durable vote", proof, op: .Some("term"), kind: .Some(.Custom("two leaders"))).assert_caught()
+}
+
+test "exhaustive: stable contender eventually wins under fair delivery" {
+    let spec = verify.spec<ElectionModel, Ballots, Poll>(ElectionModel { stable: true, forget: false })
+    let graph = spec.explore(.{ name: "stable", max_states: .None, max_depth: .None, deadlock: true })
+    spec.liveness(graph, .{ name: "stable" })
+}

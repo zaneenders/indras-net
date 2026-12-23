@@ -1,13 +1,24 @@
 namespace indra
 
+const RECEIPT_LIMIT: u64 = 4096
+const RECEIPT_BYTES: u64 = 16777216
+
+@derive(std.Json)
 struct Receipt { command: str, reply: Reply }
 
+@derive(std.Json)
 pub struct State {
     data: Page,
     catalog: Map<str, u64>,
     jobs: Map<str, Job>,
     queue_depths: Map<str, u64>,
+    sessions: Map<str, u64>,
+    queue_limits: Map<str, u64>,
+    queue_leases: Map<str, u64>,
     receipts: Map<str, Receipt>,
+    receipt_ids: Vec<str>,
+    receipt_front: u64,
+    receipt_bytes: u64,
     leases: u64,
     revision: u64,
 }
@@ -18,7 +29,9 @@ pub fn new_state() -> State {
         catalog: Map.new(),
         jobs: Map.new(),
         queue_depths: Map.new(),
+        sessions: Map.new(), queue_limits: Map.new(), queue_leases: Map.new(),
         receipts: Map.new(),
+        receipt_ids: [], receipt_front: 0, receipt_bytes: 0,
         leases: 0,
         revision: 0,
     }
@@ -29,7 +42,7 @@ pub fn is_write(args: Vec<str>) -> bool {
     let op = args[1]
     if args[0] == "catalog" { return op == "put" }
     if args[0] == "jobs" {
-        return op == "enqueue" || op == "claim" || op == "renew" || op == "finish" || op == "expire"
+        return op == "limit" || op == "cancel" || op == "enqueue" || op == "claim" || op == "renew" || op == "finish" || op == "expire"
     }
     args[0] == "store" &&
         (op == "put" || op == "delete" || op == "batch")
@@ -97,12 +110,28 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     if !is_write(args) { return read_state(s, args) }
     let n = args.len()
     if n < 4 { return failure("Expected --request-id ID") }
-    let end = if n >= 5 && args[n - 1] == "--json" && args[n - 3] == "--request-id" { n - 1 } else { n }
-    if args[end - 2] != "--request-id" || args[end - 1].is_empty() {
-        return failure("Expected --request-id ID")
+    let end = if n >= 5 && args[n - 1] == "--json" &&
+        (args[n - 3] == "--request-id" || args[n - 3] == "--sequence") { n - 1 } else { n }
+    let sequenced = end >= 6 && args[end - 4] == "--session" && args[end - 2] == "--sequence"
+    let id = args[end - 1].clone()
+    let cut = end - 2
+    if sequenced {
+        cut = end - 4
+        let session = args[cut + 1]
+        let seq = std.num.parse_u64(id) ?? 0
+        if session.is_empty() || session.len() > 128 || seq == 0 { return failure("Invalid session or sequence") }
+        let high = s.sessions.get_cloned(session) ?? 0
+        id = "session:$session:$seq"
+        if seq < high || (seq == high && !s.receipts.contains(id)) { return failure("Sequence already processed") }
+        if seq > high {
+            if seq - high != 1 { return failure("Sequence gap") }
+            if high == 0 && s.sessions.len() >= 4096 { return failure("Session capacity reached") }
+            s.sessions.insert(session.clone(), seq)
+        }
+    } else if args[end - 2] != "--request-id" || id.is_empty() || id.starts_with("session:") {
+        return failure("Expected --request-id ID or --session NAME --sequence N")
     }
-    let id = args[end - 1]
-    let operation = args.slice(0, end - 2)
+    let operation = args.slice(0, cut)
     if end < n { operation.push("--json") }
     let command = std.json.encode(operation)
     if s.receipts.get_view(id) is .Some(saved) {
@@ -111,6 +140,17 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     }
     s.revision = s.revision + 1
     let reply = write_state(mut s, operation, id)
+    let cost = id.len() + command.len() + reply.body.len()
+    while s.receipts.len() > 0 && (s.receipts.len() >= RECEIPT_LIMIT || s.receipt_bytes + cost > RECEIPT_BYTES) {
+        let key = std.mem.replace(mut s.receipt_ids[s.receipt_front], "")
+        s.receipt_front = (s.receipt_front + 1) % RECEIPT_LIMIT
+        let .Some(old) = s.receipts.remove(key) else { continue }
+        s.receipt_bytes = s.receipt_bytes - key.len() - old.command.len() - old.reply.body.len()
+    }
+    let tail = (s.receipt_front + s.receipts.len()) % RECEIPT_LIMIT
+    if tail == s.receipt_ids.len() { s.receipt_ids.push(id.clone()) }
+    else { s.receipt_ids[tail] = id.clone() }
+    s.receipt_bytes = s.receipt_bytes + cost
     s.receipts.insert(id.clone(), Receipt { command, reply: reply.clone() })
     reply
 }
