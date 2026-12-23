@@ -2,17 +2,21 @@
 
 - Until the `0.1.0` release, breaking changes are encouraged. Add backward
   compatibility, including legacy readers and data migrations, only when explicitly requested.
-- Write all scripts in Swift and use the `.swift` file extension.
+- Write code, tests, and scripts in Blood (`.blood`). Run scripts with `blood run path/to/script.blood`.
 - No default arguments in repository code, including tests. Keep every argument
   explicit at call sites; do not hide defaults behind overloads or wrappers.
-- Prefer modern Swift APIs and language features over legacy `NS`-prefixed APIs
-  and attributes. Do not use Dispatch APIs; use Swift concurrency for asynchronous
-  work. For synchronization, prefer `import Synchronization` and its primitives,
-  such as `Mutex`, over `NSLock`.
-- Never use `@unchecked Sendable`; use compiler-checked `Sendable` conformance.
-- Prefer SwiftNIO's `_NIOFileSystem` for asynchronous filesystem operations.
+- Use `mut` for in-place updates and `move` to transfer ownership. Clone only
+  when both the original and the copy are needed.
+- Prefer `std.tasks` for concurrency, `std.sync` for synchronization, and
+  `std.sys` and `std.path` for filesystem work.
+- Keep unit tests beside the code in `*_tests.blood`. Use `src/verification`
+  for system-wide properties and simulations.
 - Keep documentation to commands and at most one short line explaining each command.
   Leave prose documentation to the user unless explicitly asked to write it.
-- `swift-subprocess`, `swift-collections`, `swift-nio`, `swift-configuration`,
-  `swift-argument-parser`, and `swift-algorithms` are free to use when needed.
-- Swift compiler source is available at `~/Developer/swift-project` when needed.
+
+## Blood workflow
+
+- `blood guide` and `blood guide std` cover the language and standard library.
+- See `~/Developer/blood/compiler` and `~/Developer/blood/std` for local sources.
+- `blood check && blood lint src examples/workspace/src && blood test` checks both workspace packages.
+- `blood test --engine vm --tag deterministic` runs scheduling tests that require VM fibers.
