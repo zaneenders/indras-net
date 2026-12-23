@@ -1,7 +1,14 @@
 namespace indra
 
+// Blood runs consecutive trial seeds inside a campaign. Give each CLI seed
+// its own block, starting at 1 because verify.property reserves seed 0.
+fn campaign_seed(seed: u64, trials: u64) -> u64 {
+    seed.wrapping_mul(trials).wrapping_add(1)
+}
+
 test "verification: receipt replay agrees with a key value model" (seed: u64) {
-    verify.property(name: "receipts", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+    let trials = 32u64
+    verify.property(name: "receipts", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 128u64) { mut t =>
         let state = new_state()
         let model = Map.new<str, str>()
         let prior: Vec<Vec<str>> = []
@@ -152,13 +159,15 @@ fn valid_schedule(mut t: std.Tape) -> bool fails { std.json.Bad } {
 }
 
 test "verification: election safety and committed prefixes survive lost replies and restarts" (seed: u64) {
-    verify.property(name: "raft", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+    let trials = 32u64
+    verify.property(name: "raft", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 128u64) { mut t =>
         valid_schedule(mut t) ?? false
     }
 }
 
 test "verification: blocked queues reclaim expired leases in deadline and ID order" (seed: u64) {
-    verify.property(name: "lease selection", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "lease selection", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         let state = new_state()
         let limit = 1 + t.pick(8)
         if !write_job(mut state, ["jobs", "limit", "pack", "$limit"]).ok { return false }
@@ -189,7 +198,8 @@ test "verification: blocked queues reclaim expired leases in deadline and ID ord
 }
 
 test "verification: lease fencing survives clock skew and abandoned attempts" (seed: u64) {
-    verify.property(name: "lease", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+    let trials = 32u64
+    verify.property(name: "lease", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 128u64) { mut t =>
         let state = new_state()
         if !apply(mut state, order_request("k", "test")).ok { return false }
         let now = 1000 + t.pick(50000)

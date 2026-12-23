@@ -57,7 +57,8 @@ test "document conditions validate types and retain every duplicate occurrence" 
 }
 
 test "verification: document conditions accept key permutations and reject changed values" (seed: u64) {
-    verify.property(name: "document equality", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "document equality", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         let fields: Vec<str> = []
         let n = 2 + t.pick(15)
         for i in 0..n {

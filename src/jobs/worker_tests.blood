@@ -525,7 +525,8 @@ priv fn pruned_worker_retry(operation: str, input: str) -> bool
 
 @tag("regression")
 test "verification: pruned worker retries acknowledge completed operations without reviving leases" (seed: u64) {
-    verify.property(name: "pruned worker retry", seed: seed, trials: 8u64, shrink_replays: 16u64) { mut t =>
+    let trials = 8u64
+    verify.property(name: "pruned worker retry", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 16u64) { mut t =>
         let operation = ["claim", "renew", "expire", "finish"][t.pick(4)].clone()
         let input = if operation == "finish" { ["ok", "broken", "retry", "repeat"][t.pick(4)].clone() } else { "ok" }
         t.show("operation", operation)

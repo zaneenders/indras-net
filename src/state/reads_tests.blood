@@ -135,7 +135,8 @@ test "state scan validates limits and handles empty and adjacent ranges" {
 }
 
 test "verification: paginated state ranges match a sorted model through restarts" (seed: u64) {
-    verify.property(name: "state scan", seed: seed, trials: 12u64, shrink_replays: 64u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "state scan", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         let s = new_state()
         let expected = Map.new<str, str>()
         for i in 0..160 {

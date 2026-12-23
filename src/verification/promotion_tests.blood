@@ -379,7 +379,8 @@ test "promotion: a replacement must show the shared promotion after compaction" 
 
 @tag("regression")
 test "verification: replacement elections preserve committed writes across missed promotions and lost votes" (seed: u64) {
-    verify.property(name: "replacement election", seed: seed, trials: 16u64, shrink_replays: 32u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "replacement election", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         let before = t.pick(12)
         let delivery = t.pick(4)
         let after = t.pick(12)
@@ -446,7 +447,8 @@ priv fn election_during_change(change: NextChange, mut t: std.Tape) -> bool fail
 @tag("regression")
 @tag("review")
 test "replacement election: a stale voter can elect the replacement during joint removal" (seed: u64) {
-    verify.property(name: "joint removal election", seed: seed, trials: 12u64, shrink_replays: 24u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "joint removal election", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 24u64) { mut t =>
         election_during_change(.RemoveLeader, mut t) ?? false
     }
 }
@@ -454,7 +456,8 @@ test "replacement election: a stale voter can elect the replacement during joint
 @tag("regression")
 @tag("review")
 test "replacement election: a stale voter can elect the replacement before abort notification" (seed: u64) {
-    verify.property(name: "learner abort election", seed: seed, trials: 12u64, shrink_replays: 24u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "learner abort election", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 24u64) { mut t =>
         election_during_change(.AbortLearner, mut t) ?? false
     }
 }

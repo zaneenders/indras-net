@@ -58,7 +58,8 @@ priv fn receipt_turnover(mut t: std.Tape) -> bool fails { std.json.Bad } {
 }
 
 test "verification: evicted requests replay the original result and never overwrite newer edits" (seed: u64) {
-    verify.property(name: "receipt turnover", seed: seed, trials: 4u64, shrink_replays: 16u64) { mut t =>
+    let trials = 4u64
+    verify.property(name: "receipt turnover", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 16u64) { mut t =>
         receipt_turnover(mut t) ?? false
     }
 }

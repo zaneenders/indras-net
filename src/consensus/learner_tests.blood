@@ -181,7 +181,8 @@ priv fn learner_transfers(prefix: u64, step: u64, mode: str) -> bool
 
 @tag("regression")
 test "verification: snapshot admission tracks the slowest learner through retries and installation" (seed: u64) {
-    verify.property(name: "learner snapshot progress", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "learner snapshot progress", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         let prefix = 1 + t.pick(12)
         let step = 1 + t.pick(4)
         let mode = ["stalled", "retrying", "restarting", "installed"][t.pick(4)].clone()

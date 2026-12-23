@@ -9,8 +9,8 @@ blood build --release
 blood check && blood lint src examples/workspace/src && blood test
 # Run optimized tests and the worker schedules that require VM fibers.
 blood test --release --skip-tag deterministic && blood test --engine vm --tag deterministic
-# Run the property tests across 64 seeds.
-blood test -k "verification:" --seeds 64
+# Run all seeded tests, including VM worker schedules, across 64 seeds.
+blood test --seeds 64
 # Exercise delayed grants, lost replies, leader changes and receipt eviction.
 blood test -k "verification: lease" -k "verification: evicted" --seeds 128
 # Vary worker scheduling, claim races and lost completion replies.

@@ -80,7 +80,8 @@ priv fn mixed_recovery(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sim.Disk
 }
 
 test "verification: KV and in-memory commands agree across restarts, retries and lost projections" (seed: u64) {
-    verify.property(name: "replica store", seed: seed, trials: 4u64, shrink_replays: 32u64) { mut t =>
+    let trials = 4u64
+    verify.property(name: "replica store", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         provide { std.sim.SimDisk, std.sys.SimFs } {
             mixed_recovery(mut t) ?? false
         }

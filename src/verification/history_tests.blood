@@ -65,29 +65,41 @@ test "linearizable: overlapping writes, quorum reads, failover and an isolated s
     let read = observed_value(net.nodes[0])?
     calls.push(verify.Call.completed<Operation>(2, 4, 5, 0, .Get { value: read }))
     calls.push(verify.Call.completed<Operation>(1, 2, 6, 0, .Put { value: 2 }))
+    // Only the original leader sees this write before the partition.
+    let lost = put_value(mut net, 0, 4)
+    assert lost == second + 1 && net.nodes[0].commit == second
+    let premature = calls.clone()
+    premature.push(verify.Call.completed<Operation>(3, 7, 8, 0, .Put { value: 4 }))
+    calls.push(verify.Call.indeterminate<Operation>(3, 7, 0, .Put { value: 4 }))
     net.isolated = 0
     raft_elect(mut net.nodes[2])
     round_trip(mut net, 2, 1)?
     assert net.nodes[2].leader == "c"
     for _ in 0..3 { round_trip(mut net, 2, 1)? }
     let after = observed_value(net.nodes[2])?
-    calls.push(verify.Call.completed<Operation>(2, 7, 8, 0, .Get { value: after }))
+    assert after == 2
+    let observed = verify.Call.completed<Operation>(2, 9, 10, 0, .Get { value: after })
+    premature.push(observed)
+    let early = spec.try_linearizable(premature, options)
+    verify.breaks("acknowledge before replication", early, op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
+    calls.push(observed)
     let third = put_value(mut net, 2, 3)
     round_trip(mut net, 2, 1)?
     assert third > 0 && net.nodes[2].commit == third
-    calls.push(verify.Call.completed<Operation>(0, 9, 10, 0, .Put { value: 3 }))
+    calls.push(verify.Call.completed<Operation>(0, 11, 12, 0, .Put { value: 3 }))
     net.nodes[0].responsive = []
     round_trip(mut net, 0, 1)?
     assert !raft_responsive(net.nodes[0], net.nodes[0].voters)
     let stale = observed_value(net.nodes[0])?
     let invalid = calls.clone()
-    invalid.push(verify.Call.completed<Operation>(2, 11, 12, 0, .Get { value: stale }))
+    invalid.push(verify.Call.completed<Operation>(2, 13, 14, 0, .Get { value: stale }))
     let mutant = spec.try_linearizable(invalid, options)
     verify.breaks("serve isolated read", mutant, op: .Some("history"), kind: .Some(.Linearizability)).assert_caught()
     net.isolated = 3
     for _ in 0..3 { round_trip(mut net, 2, 0)? }
     let current = observed_value(net.nodes[0])?
-    calls.push(verify.Call.completed<Operation>(2, 11, 12, 0, .Get { value: current }))
+    assert current == 3 && net.nodes[0].log == net.nodes[2].log
+    calls.push(verify.Call.completed<Operation>(2, 13, 14, 0, .Get { value: current }))
     spec.linearizable(calls, options)
 }
 
@@ -139,9 +151,24 @@ fn concurrent_history(mut t: std.Tape) -> bool fails { std.json.Bad } {
             .Put { value: completed + 1 }))
         completed = completed + 1
     }
-    // Lose the old leader. Only a follower that received the final
-    // committed entry can win. Commit the new term before serving a read.
+    // Cut the next write before submission, before replication, after the
+    // follower appends, or after its reply. The client never gets an answer.
+    let cut = t.pick(4)
+    t.show("write cut", cut)
+    if cut > 0 {
+        clock = clock + 1
+        let last = put_value(mut net, 0, 6)
+        if last != indices[4] + 1 { return false }
+        calls.push(verify.Call.indeterminate<Operation>(5, clock, 0, .Put { value: 6 }))
+        let peer = 1 + t.pick(2)
+        send_packet(mut net, 0, peer)
+        for _ in 1..cut { deliver(mut net, 0)? }
+        if (raft_last(net.nodes[peer]) == last) != (cut >= 2) ||
+            (net.nodes[0].commit == last) != (cut == 3) { return false }
+    }
+    // Isolate the old leader and drop any in-flight request or reply.
     net.isolated = 0
+    while !net.pending.is_empty() { deliver(mut net, 0)? }
     let candidate = if raft_last(net.nodes[1]) >= raft_last(net.nodes[2]) { 1u64 } else { 2u64 }
     let voter = 3 - candidate
     raft_elect(mut net.nodes[candidate])
@@ -149,7 +176,11 @@ fn concurrent_history(mut t: std.Tape) -> bool fails { std.json.Bad } {
     for _ in 0..3 { round_trip(mut net, candidate, voter)? }
     let leader = net.nodes[candidate]
     if leader.leader != leader.id || raft_term_at(leader, leader.commit) != leader.term { return false }
-    calls.push(verify.Call.completed<Operation>(8, clock + 1, clock + 2, 0, .Get { value: observed_value(leader)? }))
+    let value = observed_value(leader)?
+    // An indeterminate call permits either result in the client history.
+    // The surviving logs tell us exactly which one Raft must expose.
+    if value != (if cut >= 2 { 6 } else { 5 }) { return false }
+    calls.push(verify.Call.completed<Operation>(8, clock + 1, clock + 2, 0, .Get { value }))
     let spec = verify.spec<Register, u64, Operation>(Register {})
     let proof = spec.try_linearizable(calls, .{
         name: "concurrent", max_configs: 100000, shrink_replays: 128, replay: "",
@@ -158,7 +189,8 @@ fn concurrent_history(mut t: std.Tape) -> bool fails { std.json.Bad } {
 }
 
 test "verification: concurrent histories linearize through reordered acknowledgements and failover" (seed: u64) {
-    verify.property(name: "histories", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+    let trials = 32u64
+    verify.property(name: "histories", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 128u64) { mut t =>
         concurrent_history(mut t) ?? false
     }
 }

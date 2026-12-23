@@ -250,7 +250,7 @@ test "transport: blocked replies respect the aggregate byte limit and close on s
     }
 }
 
-test "transport: repeated fragmented Raft frames converge after a lost acknowledgement" {
+test "transport: repeated fragmented Raft frames converge after a lost acknowledgement" (seed: u64) {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         let addr = std.sys.SocketAddr.localhost(7001)
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 })?
@@ -260,7 +260,7 @@ test "transport: repeated fragmented Raft frames converge after a lost acknowled
         raft_elect(mut a)
         raft_exchange(mut a, mut b)?
         for i in 0..128 { assert raft_submit(mut a, "record-$i") == i + 2 }
-        std.sim.TapeCtrl.seed(42)
+        std.sim.TapeCtrl.seed(seed)
         for turn in 0..5 {
             let client = std.sys.Net.connect(addr, .None)?
             defer std.sys.Net.close_quiet(move client)

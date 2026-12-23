@@ -49,7 +49,8 @@ test "reads: one failed read after nine healthy heartbeats preserves leadership"
 
 @tag("regression")
 test "verification: failed reads leave the heartbeat quorum independent of read timing" (seed: u64) {
-    verify.property(name: "read quorum", seed: seed, trials: 16u64, shrink_replays: 32u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "read quorum", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         let size = 2 + t.pick(4)
         let replies = t.pick(size)
         let ticks = 1 + t.pick(9)

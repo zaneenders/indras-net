@@ -129,6 +129,7 @@ test "job index selects only an expired blocker when another queue fills the glo
 
 // Recompute from the canonical job records, independent of the ordered index.
 fn selection_matches_scan(s: State, now: u64) -> bool {
+    if !valid_job_counts(s) { return false }
     let expected = ""
     let due = 0u64
     for id in s.jobs.records.keys_view() {
@@ -147,41 +148,97 @@ fn selection_matches_scan(s: State, now: u64) -> bool {
     actual.ok && actual.body == std.json.encode(job)
 }
 
-test "verification: indexed scheduling matches a scan through arbitrary job transitions" (seed: u64) {
-    verify.property(name: "indexed jobs", seed: seed, trials: 8u64, shrink_replays: 64u64) { mut t =>
-        let s = new_state()
-        let .Ok(job) = try std.json.decode<Submission>(sample_job()) else { return false }
-        for i in 0..16 {
-            job.id = "job-$i"
-            job.notBefore = t.pick(10)
-            if !enqueue(mut s, [job.clone()]).ok { return false }
-        }
-        let now = 10u64
-        for _ in 0..64 {
-            let id = "job-${t.pick(16)}"
-            let .Some(j) = s.jobs.get_cloned(id) else { return false }
-            let token = "${j.attempts}"
-            let op = t.pick(6)
-            if op == 0 {
-                let _ = write_job(mut s, ["jobs", "cancel", id, "$now"])
-            } else if j.state == "queued" {
-                let _ = write_job(mut s, ["jobs", "claim", id, token, "$now", "worker"])
-            } else if now >= j.expiresAt {
-                let _ = write_job(mut s, ["jobs", "expire", id, token, "$now", "${j.revision}"])
-            } else if op == 1 {
-                let _ = write_job(mut s, ["jobs", "renew", id, token, "$now", "${j.revision}", "${j.progress + 1}", "0"])
-            } else {
-                let outcome = if op == 2 { "succeeded" } else { "retryable" }
-                let _ = write_job(mut s, ["jobs", "finish", id, token, "$now", outcome, "result"])
-            }
-            now = now + t.pick(2000)
-            if !selection_matches_scan(s, now) { return false }
-            if t.pick(32) == 0 {
-                let .Ok(restored) = try std.json.decode<State>(std.json.encode(s)) else { return false }
-                s = move restored
-                if !selection_matches_scan(s, now) { return false }
-            }
-        }
-        true
+// All 16 jobs fit within the lease limit. Only backoff can delay a queued job.
+// The generator supplies the current attempt, revision and a monotonic clock.
+priv fn expected_job_state(j: Job, args: Vec<str>, now: u64) -> Option<str> {
+    if j.state != "queued" && j.state != "running" { return .None }
+    if args[1] == "cancel" { return .Some("cancelled") }
+    if j.state == "queued" {
+        if args[1] == "claim" && now >= j.eligibleAt { return .Some("running") }
+        return .None
     }
+    if now >= j.expiresAt {
+        if args[1] != "expire" { return .None }
+    } else {
+        if args[1] == "renew" { return .Some("running") }
+        if args[1] != "finish" { return .None }
+        if args[5] == "succeeded" { return .Some("succeeded") }
+    }
+    if j.attempts == j.submission.maximumAttempts { .Some("failed") } else { .Some("queued") }
+}
+
+priv fn indexed_schedule(mut t: std.Tape, mut reach: verify.ReachTracker, reject_claims: bool) -> verify.Check {
+    let s = new_state()
+    let .Ok(job) = try std.json.decode<Submission>(sample_job()) else {
+        return verify.Check.fail("setup", .Custom("submission"), "invalid sample job")
+    }
+    for i in 0..16 {
+        job.id = "job-$i"
+        job.notBefore = t.pick(10)
+        if !enqueue(mut s, [job.clone()]).ok { return verify.Check.fail("enqueue", .Custom("setup"), job.id) }
+    }
+    let now = 10u64
+    for step in 0..64 {
+        let id = "job-${t.pick(16)}"
+        let .Some(j) = s.jobs.get_cloned(id) else { return verify.Check.fail("lookup", .Custom("missing job"), id) }
+        let token = "${j.attempts}"
+        let op = t.pick(6)
+        let args: Vec<str> = if op == 0 {
+            ["jobs", "cancel", id, "$now"]
+        } else if j.state == "queued" {
+            ["jobs", "claim", id, token, "$now", "worker"]
+        } else if now >= j.expiresAt {
+            ["jobs", "expire", id, token, "$now", "${j.revision}"]
+        } else if op == 1 {
+            ["jobs", "renew", id, token, "$now", "${j.revision}", "${j.progress + 1}", "0"]
+        } else {
+            let outcome = if op == 2 { "succeeded" } else { "retryable" }
+            ["jobs", "finish", id, token, "$now", outcome, "result"]
+        }
+        let expected = expected_job_state(j, args, now)
+        let result = if reject_claims && args[1] == "claim" { failure("Job unavailable") }
+            else { write_job(mut s, args) }
+        if result.ok != expected.is_some() {
+            return verify.Check.fail(args[1], .Custom("acceptance"), "step $step, ${args[2]} at $now, accepted ${result.ok}")
+        }
+        let .Some(after) = s.jobs.get_view(args[2]) else { return verify.Check.fail(args[1], .Custom("missing job"), args[2]) }
+        if expected is .Some(state) {
+            if after.state != state {
+                return verify.Check.fail(args[1], .Custom("state"), "step $step, expected $state, got ${after.state}")
+            }
+            reach.reachable(args[1])
+        } else if std.json.encode(after) != std.json.encode(j) {
+            return verify.Check.fail(args[1], .Custom("rejected edit"), "step $step, ${args[2]}")
+        }
+        now = now + t.pick(2000)
+        if !selection_matches_scan(s, now) { return verify.Check.fail(args[1], .Custom("index"), "step $step") }
+        if t.pick(32) == 0 {
+            let .Ok(restored) = try std.json.decode<State>(std.json.encode(s)) else {
+                return verify.Check.fail("restore", .Custom("decode"), "step $step")
+            }
+            s = move restored
+            if !selection_matches_scan(s, now) { return verify.Check.fail("restore", .Custom("index"), "step $step") }
+        }
+    }
+    verify.Check.Pass
+}
+
+test "verification: indexed scheduling matches a scan through arbitrary job transitions" (seed: u64) {
+    let trials = 8u64
+    let options = verify.CampaignOptions {
+        seed: campaign_seed(seed, trials), trials, max_steps: 64, shrink_replays: 64, name: "indexed jobs",
+    }
+    let proof = verify.simulate("indexed jobs", options, |mut t: std.Tape, mut reach: verify.ReachTracker| -> verify.Check {
+        reach.expect(.Reachable, "claim")
+        indexed_schedule(mut t, mut reach, false)
+    })
+    proof.assert_ok()
+}
+
+test "scheduler verification catches a worker that cannot claim eligible jobs" {
+    let options = verify.CampaignOptions { seed: 1, trials: 1, max_steps: 64, shrink_replays: 16, name: "indexed jobs" }
+    let proof = verify.simulate("indexed jobs", options, |mut t: std.Tape, mut reach: verify.ReachTracker| -> verify.Check {
+        indexed_schedule(mut t, mut reach, true)
+    })
+    verify.breaks("reject eligible claims", proof, op: .Some("claim"), kind: .Some(.Custom("acceptance"))).assert_caught()
 }

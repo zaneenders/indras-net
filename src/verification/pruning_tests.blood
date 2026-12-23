@@ -30,7 +30,8 @@ priv fn turnover_command(sequence: u64) -> Vec<str> {
 
 @tag("regression")
 test "verification: rejected batches keep replay outcomes without retaining job inputs" (seed: u64) {
-    verify.property(name: "invalid batch receipts", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "invalid batch receipts", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         let input = "private-input-${t.pick(10000)}"
         let valid = std.json.encode(order_batch("old", input))
         let fault = t.pick(3)
@@ -131,7 +132,8 @@ priv fn prune_history(steps: u64, outcome: str, padding: u64, restart: bool) -> 
 
 @tag("regression")
 test "verification: pruning removes payloads before, during and after receipt eviction" (seed: u64) {
-    verify.property(name: "pruned receipts", seed: seed, trials: 6u64, shrink_replays: 16u64) { mut t =>
+    let trials = 6u64
+    verify.property(name: "pruned receipts", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 16u64) { mut t =>
         let steps = 1 + t.pick(6)
         let outcome = ["succeeded", "permanent", "cancelled"][t.pick(3)].clone()
         let phase = t.pick(3)

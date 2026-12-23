@@ -69,7 +69,8 @@ priv fn drop_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails { st
 
 test "verification: multi-voter removal commits once under reordered duplicate replies" (seed: u64) {
     provide { std.sys.Host, MemoryReplica } {
-        verify.property(name: "atomic voter removal", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
+        let trials = 8u64
+        verify.property(name: "atomic voter removal", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 48u64) { mut t =>
             drop_schedule(mut t) ?? false
         }
     }
@@ -144,7 +145,8 @@ priv fn receipt_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails {
 
 test "verification: membership receipts survive lost replies, admission timeouts and restarts" (seed: u64) {
     provide { std.sys.Host, MemoryReplica } {
-        verify.property(name: "membership receipts", seed: seed, trials: 6u64, shrink_replays: 64u64) { mut t =>
+        let trials = 6u64
+        verify.property(name: "membership receipts", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
             receipt_schedule(mut t) ?? false
         }
     }

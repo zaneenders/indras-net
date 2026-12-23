@@ -56,7 +56,8 @@ test "admission: a voter missing both configuration entries can help the survivi
 
 @tag("regression")
 test "verification: admission survives leader loss across delivery and restart schedules" (seed: u64) {
-    verify.property(name: "admission failover", seed: seed, trials: 24u64, shrink_replays: 48u64) { mut t =>
+    let trials = 24u64
+    verify.property(name: "admission failover", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 48u64) { mut t =>
         let before = t.pick(12)
         let after = t.pick(12)
         let delivery = t.pick(3)
@@ -119,7 +120,8 @@ test "admission: 65 writes per heartbeat cannot block checkpoints forever" {
 
 @tag("regression")
 test "verification: learner admission resolves under sustained replication lag" (seed: u64) {
-    verify.property(name: "learner lag", seed: seed, trials: 6u64, shrink_replays: 16u64) { mut t =>
+    let trials = 6u64
+    verify.property(name: "learner lag", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 16u64) { mut t =>
         let cadence = 1 + t.pick(4)
         let writes = 64 / cadence + 1 + t.pick(12)
         let rounds = 60 + t.pick(41)

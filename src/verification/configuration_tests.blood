@@ -66,7 +66,8 @@ priv fn configuration_edits(mut t: std.Tape) -> bool fails { std.sys.IoError, st
 }
 
 test "verification: configuration changes survive reload or restart and invalid edits are atomic" (seed: u64) {
-    verify.property(name: "node configuration", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
+    let trials = 8u64
+    verify.property(name: "node configuration", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 48u64) { mut t =>
         configuration_edits(mut t) ?? false
     }
 }
@@ -117,7 +118,8 @@ priv fn contact_recovery(mut t: std.Tape) -> bool fails { std.sys.IoError } {
 }
 
 test "verification: contact recovery accepts a complete history or falls back to configured seeds" (seed: u64) {
-    verify.property(name: "discovery contacts", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "discovery contacts", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         contact_recovery(mut t) ?? false
     }
 }

@@ -60,7 +60,8 @@ priv fn retirement_schedule(mut t: std.Tape) -> bool {
 }
 
 test "verification: SWIM retirement respects local reachability and incarnation under replay" (seed: u64) {
-    verify.property(name: "SWIM retirement", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "SWIM retirement", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         retirement_schedule(mut t)
     }
 }

@@ -75,7 +75,8 @@ priv fn delivery_schedule(mut t: std.Tape) -> bool
 }
 
 test "verification: lease delivery at the deadline is fenced and committed replies replay" (seed: u64) {
-    verify.property(name: "lease delivery", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+    let trials = 16u64
+    verify.property(name: "lease delivery", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         provide { LeaseTestEnv, MemoryReplica } { delivery_schedule(mut t) ?? false }
     }
 }
@@ -167,7 +168,8 @@ priv fn lease_handoff(mut t: std.Tape) -> bool
 }
 
 test "verification: lease results survive lost acknowledgments and a leader change" (seed: u64) {
-    verify.property(name: "lease handoff", seed: seed, trials: 12u64, shrink_replays: 64u64) { mut t =>
+    let trials = 12u64
+    verify.property(name: "lease handoff", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 64u64) { mut t =>
         provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimClockStore, std.sim.SimClock } {
             lease_handoff(mut t) ?? false
         }
@@ -261,7 +263,8 @@ priv fn sweep_schedule(mut t: std.Tape) -> bool
 }
 
 test "verification: lease sweeps expire only due attempts in bounded groups across queues" (seed: u64) {
-    verify.property(name: "lease sweeps", seed: seed, trials: 4u64, shrink_replays: 32u64) { mut t =>
+    let trials = 4u64
+    verify.property(name: "lease sweeps", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 32u64) { mut t =>
         provide { LeaseTestEnv, MemoryReplica } { sweep_schedule(mut t) ?? false }
     }
 }

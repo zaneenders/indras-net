@@ -87,7 +87,8 @@ priv fn swim_converges(mut t: std.Tape) -> bool {
 }
 
 test "verification: SWIM detects an isolated member and converges after loss, duplicates and restart" (seed: u64) {
-    verify.property(name: "SWIM healing", seed: seed, trials: 3u64, shrink_replays: 24u64) { mut t =>
+    let trials = 3u64
+    verify.property(name: "SWIM healing", seed: campaign_seed(seed, trials), trials: trials, shrink_replays: 24u64) { mut t =>
         swim_converges(mut t)
     }
 }

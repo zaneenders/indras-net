@@ -158,8 +158,9 @@ fn campaign_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
 }
 
 test "verification: packet schedules converge after partitions and restarts" (seed: u64) {
+    let trials = 32u64
     let proof = verify.simulate("network", verify.CampaignOptions {
-        seed, trials: 32, max_steps: 96, shrink_replays: 128, name: "network",
+        seed: campaign_seed(seed, trials), trials, max_steps: 96, shrink_replays: 128, name: "network",
     }, campaign_body)
     proof.assert_ok()
 }
