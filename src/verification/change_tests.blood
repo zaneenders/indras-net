@@ -7,7 +7,7 @@ priv fn acknowledge_change(mut r: Raft, id: str, index: u64) fails { std.json.Ba
 
 // Choose any nonempty proper subset and send duplicate acknowledgements
 // in different orders. Count both quorums independently of Raft's match map.
-priv fn drop_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.IoError } {
+priv fn drop_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails { std.json.Bad, std.sys.IoError } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv } {
         let c = discovery_fixture("7001", false)
@@ -68,15 +68,17 @@ priv fn drop_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.IoE
 }
 
 test "verification: multi-voter removal commits once under reordered duplicate replies" (seed: u64) {
-    verify.property(name: "atomic voter removal", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
-        drop_schedule(mut t) ?? false
+    provide { std.sys.Host, MemoryReplica } {
+        verify.property(name: "atomic voter removal", seed: seed, trials: 8u64, shrink_replays: 48u64) { mut t =>
+            drop_schedule(mut t) ?? false
+        }
     }
 }
 
 // A reservation has to survive the same crashes as the learner's entry.
 // Complete or abort admission, then lose the response and retry after a
 // further configuration change. The first reply must remain unchanged.
-priv fn receipt_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.IoError, std.Malformed } {
+priv fn receipt_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv } {
         let c = discovery_fixture("7001", false)
@@ -141,12 +143,14 @@ priv fn receipt_schedule(mut t: std.Tape) -> bool fails { std.json.Bad, std.sys.
 }
 
 test "verification: membership receipts survive lost replies, admission timeouts and restarts" (seed: u64) {
-    verify.property(name: "membership receipts", seed: seed, trials: 6u64, shrink_replays: 64u64) { mut t =>
-        receipt_schedule(mut t) ?? false
+    provide { std.sys.Host, MemoryReplica } {
+        verify.property(name: "membership receipts", seed: seed, trials: 6u64, shrink_replays: 64u64) { mut t =>
+            receipt_schedule(mut t) ?? false
+        }
     }
 }
 
-priv layer AdmissionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+priv layer AdmissionCuts: std.sim.CutSweepTarget needs { ReplicaStore, std.sys.Fs, std.sim.Disk } {
     let published: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
 
     fn setup() fails { std.sys.IoError } {
@@ -189,7 +193,7 @@ priv layer AdmissionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Dis
         let b = discovery_fixture("7002", false)
         let .Some(req) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "admit"])
             else { return false }
-        let .Some(reply) = change_result(n, req.key) else { return false }
+        let .Some(reply) = change_result(n, req.key)? else { return false }
         // The new term's no-op precedes the joint and stable entries.
         if n.raft.commit < 5 {
             return !published.get() && n.state.pending_change.is_some() && n.state.receipts.is_empty() &&
@@ -203,7 +207,7 @@ priv layer AdmissionCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Dis
 }
 
 test "membership publication: every WAL crash preserves the reservation or the committed receipt" {
-    provide { std.sim.SimDisk, std.sys.SimFs, AdmissionCuts } {
+    provide { std.sim.SimDisk, std.sys.SimFs, MemoryReplica, AdmissionCuts } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0 && sweep.passed()
     }

@@ -159,7 +159,7 @@ test "saved contacts and retirements belong to one cluster and local incarnation
 }
 
 test "a client never redirects to a retired seed and can still use a known voter" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, std.tasks.PoolTasks } {
         let c = discovery_fixture("7002", true)
         let n = fixture_node(c)
         let query: Vec<str> = ["store", "get", "key"]

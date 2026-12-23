@@ -1,7 +1,7 @@
 namespace indra
 
 test "crash: rotating after a torn append seals only the published prefix" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let cfg = demo_config(tmp.path(), "torn-rotation", "")?
@@ -29,7 +29,7 @@ test "crash: rotating after a torn append seals only the published prefix" {
 }
 
 test "crash: snapshot installation retains a matching suffix and discards a divergent log" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "leader", "")?
@@ -68,7 +68,7 @@ test "crash: snapshot installation retains a matching suffix and discards a dive
 }
 
 test "crash: every torn append prefix and full unpublished record recover the previous head" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let cfg = demo_config(tmp.path(), "crash", "")?
@@ -109,7 +109,7 @@ test "crash: every torn append prefix and full unpublished record recover the pr
 }
 
 test "crash: checkpoint publication switches generations before reclaiming the old WAL" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "generation", "")?
@@ -142,7 +142,7 @@ test "crash: checkpoint publication switches generations before reclaiming the o
 }
 
 test "checkpoint: admission snapshot supersedes a learner's pending local checkpoint" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "source", "")?
@@ -184,7 +184,7 @@ test "checkpoint: admission snapshot supersedes a learner's pending local checkp
 }
 
 test "crash: WAL rotation ignores an unpublished generation and rejects missing committed segments" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let cfg = demo_config(tmp.path(), "rotate", "")?

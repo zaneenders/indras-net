@@ -1,0 +1,270 @@
+namespace indra
+
+// The applied marker is in the same KV batch as rows, queue indexes and
+// receipts. A different Raft checkpoint invalidates the entire projection.
+@derive(std.Json)
+priv struct ProjectionHead {
+    scope: str, replica: str, base: u64, snapshot: str, prefix: str, index: u64, term: u64,
+    revision: u64, generation: u64, pending: Option<PendingMembership>,
+    front: u64, receipts: u64, receipt_bytes: u64, archived: u64,
+    leases: u64, active: u64, rows: u64, terminal: u64,
+}
+
+@derive(std.Json)
+priv struct SavedReceipt { id: str, result: Receipt }
+
+priv linear struct ReplicaDb {
+    db: kv.KvDb, index: u64, base: u64, prefix: str, front: u64, count: u64,
+    rows: u64, terminal: u64, archived: u64, pins: Vec<kv.Snapshot>,
+    keys: Set<str>, jobs: Set<str>, session: str, limit: str, catalog: Option<str>,
+}
+
+priv fn extend_prefix(prefix: str, entry: RaftEntry) -> str {
+    let hash = std.crypto.Sha256.new()
+    hash.update(prefix)
+    // Command payloads are already encoded. Hash the exact bytes once.
+    if entry.voters.is_empty() && entry.old.is_empty() && entry.target.is_empty() && entry.change.is_none() {
+        hash.update("command:${entry.term}:")
+        hash.update(entry.payload)
+    } else {
+        hash.update("membership:")
+        hash.update(std.json.encode(entry))
+    }
+    std.enc.hex_32(hash.finish())
+}
+
+priv fn committed_prefix(n: Node, index: u64) -> str {
+    let digest = n.journal.snapshot_id.clone()
+    for i in 0..(index - n.raft.base.index) { digest = extend_prefix(digest, n.raft.log[i]) }
+    digest
+}
+
+priv fn active_count(s: State) -> u64 {
+    let count = 0u64
+    for depth in s.queue_depths.values_view() { count += depth }
+    count
+}
+
+priv fn projection_head(n: Node, prefix: str, rows: u64, terminal: u64, archived: u64) -> ProjectionHead {
+    let s = n.state
+    ProjectionHead {
+        scope: binding(n.config), replica: n.raft.id.clone(), base: n.raft.base.index,
+        snapshot: n.journal.snapshot_id.clone(), prefix: prefix.clone(), index: n.applied, term: raft_term_at(n.raft, n.applied),
+        revision: s.revision, generation: s.data_generation, pending: s.pending_change.clone(),
+        front: s.receipt_front, receipts: s.receipts.len(), receipt_bytes: s.receipt_bytes, archived,
+        leases: s.leases, active: active_count(s), rows, terminal,
+    }
+}
+
+priv fn projection_matches(head: ProjectionHead, n: Node) -> bool {
+    head.scope == binding(n.config) && head.replica == n.raft.id && head.base == n.raft.base.index &&
+        head.snapshot == n.journal.snapshot_id && head.index >= n.raft.base.index && head.index <= n.raft.commit &&
+        head.term == raft_term_at(n.raft, head.index) && head.prefix == committed_prefix(n, head.index)
+}
+
+priv fn disk_decode<T: std.Json>(bytes: [u8]) -> T fails { kv.Error } {
+    let .Ok(item) = try std.json.decode_bytes<T>(bytes) else { fail .Corrupt }
+    move item
+}
+
+priv fn disk_job(bytes: [u8], id: str) -> Job fails { kv.Error } {
+    let job = disk_decode<Job>(bytes)?
+    if job.submission.id != id || !valid_job_record(job) { fail .Corrupt }
+    move job
+}
+
+priv fn load_row(mut db: kv.KvDb, mut tree: StateTree, key: str) needs { std.sys.Fs } fails { kv.Error } {
+    if key.len() >= kv.MAX_KEY_LEN || tree.read(key).is_some() { return }
+    if db.get("D$key")? is .Some(bytes) { tree.write(key, disk_decode<StoredValue>(bytes)?) }
+}
+
+priv fn queue_prefix(queue: str) -> str { "Q${queue.len()}:$queue/" }
+
+// K and T enumerate a pinned checkpoint without reading all payloads at
+// once. Large values are streamed by the background writer from that pin.
+priv fn project_row(mut batch: kv.WriteBatch, key: str, value: StoredValue) {
+    batch.put("D$key", std.json.encode(value))
+    if value.body.len() <= INLINE_LIMIT {
+        batch.put("K$key", b"")
+    } else {
+        let span = ValueSpan { offset: 0, length: value.body.len(), document: value.document, digest: file_digest(value.body) }
+        batch.put("K$key", std.json.encode(span))
+    }
+}
+
+priv fn project_job(mut batch: kv.WriteBatch, job: Job) {
+    let id = job.submission.id
+    let prefix = queue_prefix(job.submission.queue)
+    batch.put("J$id", std.json.encode(job))
+    batch.put("$prefix$id", std.json.encode(job_summary(job)))
+    if active_job(job) { batch.put("A$id", b"") }
+    else {
+        batch.delete("A$id")
+        batch.put("T$id", b"")
+    }
+}
+
+priv fn project_receipt(mut batch: kv.WriteBatch, s: State, slot: u64) fails { kv.Error } {
+    if slot >= s.receipt_ids.len() { fail .Corrupt }
+    let id = s.receipt_ids[slot]
+    let .Some(result) = s.receipts.get_view(id) else { fail .Corrupt }
+    batch.put("R$slot", std.json.encode(SavedReceipt { id: id.clone(), result: result.to_owned() }))
+}
+
+// The index enumerates a pinned checkpoint without materializing reply bodies.
+priv fn project_archived(mut batch: kv.WriteBatch, key: str, receipt: ArchivedReceipt) {
+    batch.put("E$key", std.json.encode(receipt))
+    batch.put("F$key", b"")
+}
+
+priv fn archived_receipt(mut store: ReplicaDb, id: str) -> Option<ArchivedReceipt> needs { std.sys.Fs } fails { kv.Error } {
+    if store.archived == 0 { return .None }
+    let key = file_digest(id)
+    if !store.db.contains("F$key")? { return .None }
+    let .Some(bytes) = store.db.get("E$key")? else { fail .Corrupt }
+    let saved = disk_decode<ArchivedReceipt>(bytes)?
+    if !file_id(saved.digest) { fail .Corrupt }
+    .Some(move saved)
+}
+
+priv fn stage_job(mut store: ReplicaDb, mut jobs: JobStore, id: str) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    if id.len() > 256 { return false }
+    if !store.jobs.insert(id.clone()) || jobs.contains(id) { return false }
+    let .Some(bytes) = store.db.get("J$id")? else { return true }
+    let archived = disk_job(bytes, id)?
+    if active_job(archived) { fail .Corrupt }
+    jobs.records.insert(id.clone(), move archived)
+    false
+}
+
+// Fetch just the conditions and terminal job identities needed by this
+// command. Queued and running jobs stay resident for the scheduler.
+priv fn stage_projection(mut store: ReplicaDb, mut s: State, args: Vec<str>, input: Option<StoreBatch>)
+    needs { std.sys.Fs } fails { kv.Error } {
+    if args.len() < 3 { return }
+    let (end, sequenced) = request_suffix(args)
+    if sequenced { store.session = args[end - 3].clone() }
+    else if end >= 4 && args[end - 2] == "--request-id" {
+        let id = args[end - 1]
+        if s.receipts.contains(id) { return }
+        if archived_receipt(mut store, id)? is .Some(saved) {
+            // A hit can only replay or conflict. Skip loading rows and jobs.
+            s.archive.insert(file_digest(id), move saved)
+            return
+        }
+    }
+    if args[0] == "catalog" { store.catalog = .Some(args[2].clone()) }
+    if args[0] == "jobs" && args[1] == "limit" { store.limit = args[2].clone() }
+    if args[0] == "store" {
+        if args[1] == "delete" { load_row(mut store.db, mut s.data, args[2])? }
+        if args[1] == "put" || args[1] == "delete" { let _ = store.keys.insert(args[2].clone()) }
+    }
+    if args[0] == "jobs" {
+        if args[1] == "enqueue" {
+            if (try std.json.decode<Submission>(args[2])) is .Ok(sub) { let _ = stage_job(mut store, mut s.jobs, sub.id)? }
+        } else if args[1] != "limit" { let _ = stage_job(mut store, mut s.jobs, args[2])? }
+    }
+    if input is .Some(batch) {
+        // Stop at the first rejection. A short list of absent-key checks or
+        // reused IDs must not pull arbitrary amounts of old data into memory.
+        for row in batch.conditions {
+            load_row(mut store.db, mut s.data, row.key)?
+            let .Ok(reason) = try condition_failure(s.data, row, b"") else { fail .Corrupt }
+            if reason.is_some() { return }
+        }
+        for row in batch.writes { let _ = store.keys.insert(row.key.clone()) }
+        for job in batch.jobs {
+            if !stage_job(mut store, mut s.jobs, job.id)? { break }
+        }
+    }
+}
+
+priv fn evict_terminal(mut jobs: JobStore, id: str) {
+    let .Some(job) = jobs.get_view(id) else { return }
+    if active_job(job) { return }
+    let queue = job.submission.queue.clone()
+    let empty = false
+    let _ = jobs.index.by_queue.modify(queue) { mut ids =>
+        let _ = ids.remove(id)
+        empty = ids.is_empty()
+    }
+    if empty { let _ = jobs.index.by_queue.remove(queue) }
+    let _ = jobs.records.remove(id)
+}
+
+priv fn commit_projection(mut store: ReplicaDb, mut n: Node) needs { std.sys.Fs } fails { kv.Error } {
+    if n.applied != store.index + 1 || n.applied > n.raft.commit { fail .Corrupt }
+    let batch = kv.WriteBatch.new()
+    let rows = store.rows
+    let terminal = store.terminal
+    if n.state.data_generation == n.applied {
+        for key in store.keys.items_view() {
+            let exists = store.db.contains("K$key")?
+            if n.state.data.read(key) is .Some(cell) {
+                if !exists { rows += 1 }
+                let .Inline { value } = cell else { fail .Corrupt }
+                project_row(mut batch, key, value)
+            } else if !exists {
+                if store.db.contains("D$key")? { fail .Corrupt }
+            } else {
+                if rows == 0 { fail .Corrupt }
+                rows -= 1
+                batch.delete("D$key")
+                batch.delete("K$key")
+            }
+        }
+    }
+    for id in store.jobs.items_view() {
+        if n.state.jobs.get_view(id) is .Some(job) {
+            if !active_job(job) && !store.db.contains("T$id")? { terminal += 1 }
+            project_job(mut batch, job)
+        }
+    }
+    if !store.session.is_empty() && n.state.sessions.lookup(store.session) is .Some(sequence) {
+        batch.put("S${store.session}", "$sequence")
+    }
+    if !store.limit.is_empty() && n.state.queue_limits.lookup(store.limit) is .Some(limit) {
+        batch.put("L${store.limit}", "$limit")
+    }
+    if store.catalog is .Some(key) && n.state.catalog.lookup(key) is .Some(copies) {
+        batch.put("C$key", "$copies")
+    }
+    let archived = store.archived
+    let front = n.state.receipt_front
+    let count = n.state.receipts.len()
+    if count != store.count || front != store.front {
+        if count == 0 || count > store.count + 1 { fail .Corrupt }
+        for i in 0..(store.count + 1 - count) {
+            let slot = (store.front + i) % RECEIPT_LIMIT
+            batch.delete("R$slot")
+        }
+        project_receipt(mut batch, n.state, (front + count - 1) % RECEIPT_LIMIT)?
+        // A changed ring can only have newly evicted entries. A replay
+        // leaves the ring untouched and its staged receipt already exists.
+        n.state.archive.for_each { key, saved => project_archived(mut batch, key, saved) }
+        archived += n.state.archive.len()
+    }
+    let prefix = if store.base == n.raft.base.index {
+        extend_prefix(store.prefix, n.raft.log[n.applied - n.raft.base.index - 1])
+    } else { committed_prefix(n, n.applied) }
+    batch.put("H", std.json.encode(projection_head(n, prefix, rows, terminal, archived)))
+    // The Raft journal is already durable. Share one WAL sync across
+    // consecutive entries in this committed group, including lease renewals.
+    store.db.write_batch_with(batch, if n.applied == n.raft.commit { .Stable } else { .Async })?
+    store.index = n.applied
+    store.prefix = move prefix
+    store.base = n.raft.base.index
+    store.rows = rows
+    store.terminal = terminal
+    store.front = front
+    store.count = count
+    store.archived = archived
+    n.state.archive = Map.new()
+    for id in store.jobs.items_view() { evict_terminal(mut n.state.jobs, id) }
+    store.jobs = Set.new()
+    store.session = ""
+    store.limit = ""
+    store.catalog = .None
+    store.keys = Set.new()
+    n.state.data = StateTree.empty()
+}

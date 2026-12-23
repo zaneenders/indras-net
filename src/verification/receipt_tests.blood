@@ -1,0 +1,76 @@
+namespace indra
+
+// Replay the same edits before and after a full turn of the hot receipt
+// cache. A failed condition must stay failed even when it would now pass.
+priv fn receipt_turnover(mut t: std.Tape) -> bool fails { std.json.Bad } {
+    let state = new_state()
+    let commands: Vec<Vec<str>> = []
+    let results: Vec<Reply> = []
+    let count = 1 + t.pick(8)
+    for i in 0..count {
+        let key = "title/${t.pick(3)}"
+        let id = "edit-$i"
+        let choice = t.pick(3)
+        let command: Vec<str> = if choice == 0 {
+            ["store", "put", key, "early-$i", "--request-id", id]
+        } else if choice == 1 {
+            ["store", "delete", key, "--request-id", id]
+        } else {
+            let batch = StoreBatch.new()
+            batch.require(key, .Some(StoredValue.text("newer")))
+            batch.put(key, StoredValue.text("late"))
+            ["store", "batch", std.json.encode(batch), "--request-id", id]
+        }
+        let result = apply(mut state, command)
+        if result.ok != (choice != 2) { return false }
+        commands.push(move command)
+        results.push(move result)
+    }
+    for i in 0..3 {
+        if !apply(mut state, ["store", "put", "title/$i", "newer", "--request-id", "replace-$i"]).ok { return false }
+    }
+    let session: Vec<str> = ["store", "delete", "title/3", "--session", "editor", "--sequence", "1"]
+    if !apply(mut state, session).ok { return false }
+    let at = t.pick(count)
+    let first = apply(mut state, commands[at])
+    if first.ok != results[at].ok || first.body != results[at].body { return false }
+    for i in 0..RECEIPT_LIMIT {
+        if !apply(mut state, ["store", "put", "title/3", "newer", "--request-id", "other-$i"]).ok { return false }
+    }
+    if t.pick(2) == 1 { state = std.json.decode<State>(std.json.encode(state))? }
+    let revision = state.revision
+    let generation = state.data_generation
+    for i in 0..count {
+        let pos = (at + i) % count
+        if state.receipts.contains("edit-$pos") { return false }
+        let conflict: Vec<str> = ["store", "put", "other", "conflict", "--request-id", "edit-$pos"]
+        let reuse_first = t.pick(2) == 1
+        if reuse_first && apply(mut state, conflict).body != REQUEST_CONFLICT { return false }
+        let reply = apply(mut state, commands[pos])
+        if reply.ok != results[pos].ok || reply.body != results[pos].body { return false }
+        if !reuse_first && apply(mut state, conflict).body != REQUEST_CONFLICT { return false }
+    }
+    if apply(mut state, session).body != "Sequence already processed" { return false }
+    for i in 0..4 {
+        if apply(mut state, ["store", "get", "title/$i"]).body != "newer" { return false }
+    }
+    state.revision == revision && state.data_generation == generation && state.data.read("other").is_none()
+}
+
+test "verification: evicted requests replay the original result and never overwrite newer edits" (seed: u64) {
+    verify.property(name: "receipt turnover", seed: seed, trials: 4u64, shrink_replays: 16u64) { mut t =>
+        receipt_turnover(mut t) ?? false
+    }
+}
+
+test "receipts: byte eviction cannot replay an old write over a newer value" {
+    let s = new_state()
+    let original: Vec<str> = ["store", "put", "key", "original", "--request-id", "old"]
+    let first = apply(mut s, original)
+    assert first.ok && apply(mut s, ["store", "put", "key", "newer", "--request-id", "new"]).ok
+    let value = std.text.repeat("a", 3000000)
+    for i in 0..6 { assert apply(mut s, ["store", "put", "pad", value.clone(), "--request-id", "pad-$i"]).ok }
+    assert !s.receipts.contains("old") && s.receipts.len() < RECEIPT_LIMIT
+    assert apply(mut s, original).body == first.body
+    assert apply(mut s, ["store", "get", "key"]).body == "newer"
+}

@@ -1,7 +1,7 @@
 namespace indra
 
 fn tick(mut n: Node)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     if n.config.client { return }
     let now = std.sys.Clock.now()
@@ -14,6 +14,7 @@ fn tick(mut n: Node)
     }
     if now >= n.heartbeat {
         raft_tick(mut n.raft)
+        propose_expirations(mut n)
         persist(mut n)?
         replicate(mut n)?
         if n.raft.leader == n.raft.id && n.timings.election_started > 0 {
@@ -114,8 +115,8 @@ fn file_loop(queue: std.sync.Channel<FileWork>, config: Config)
 }
 
 fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<FileWork>,
-    mut commands: Vec<str>, mut clients: Vec<std.os.Fd>, mut out: ReplyQueue, mut swim: SwimSockets)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    mut commands: Vec<Vec<str>>, mut clients: Vec<std.os.Fd>, mut out: ReplyQueue, mut swim: SwimSockets)
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     let .Ok(req) = try std.json.decode<Request>(data) else {
         std.sys.Net.close_quiet(move fd)
@@ -134,9 +135,8 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
         return
     }
     if !n.config.client && n.raft.leader == n.raft.id && is_write(req.args) {
-        let cmd = std.json.encode(req.args)
-        if cmd.len() > 4194304 { send_reply(mut out, move fd, failure("command exceeds 4 MiB")); return }
-        commands.push(move cmd)
+        if oversized_write(req.args) { send_reply(mut out, move fd, failure("command exceeds 4 MiB")); return }
+        commands.push(move req.args)
         clients.push_linear(move fd)
         return
     }
@@ -154,7 +154,7 @@ fn process(mut n: Node, move fd: std.os.Fd, data: str, queue: std.sync.Channel<F
 }
 
 fn event_loop(mut n: Node)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     let queue = std.sync.Channel.new<FileWork>(8)
     defer std.sync.Channel.close_drain(move queue) { move work =>
@@ -178,7 +178,7 @@ fn event_loop(mut n: Node)
 
 fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.Channel<Snapshot>,
     output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
     let listener = std.sys.Net.listen(address(n.config.listen)?, opts)?
@@ -210,7 +210,7 @@ fn accept_loop(mut n: Node, queue: std.sync.Channel<FileWork>, input: std.sync.C
         }
         let next = Vec.new_linear<Incoming>()
         defer Vec.drain_with(move next) { move request => discard_incoming(move request) }
-        let commands: Vec<str> = []
+        let commands: Vec<Vec<str>> = []
         let clients = Vec.new_linear<std.os.Fd>()
         defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
         while !pending.is_empty_linear() {
@@ -284,17 +284,20 @@ fn serve(c: Config, config_path: str, application: str) -> Reply
     }
     restore_members(mut n)
     if c.client {
-        run_service(mut n, application)?
+        provide { MemoryReplica } { run_service(mut n, application)? }
         return success("stopped")
     }
     std.sys.Fs.make_dir_all(c.directory)?
     let lock = std.sys.Fs.open(std.path.join(c.directory, "lock"), .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
-    let recovered = recover(mut n)?
-    n.timings.recovery = std.sys.Clock.now() - n.started
-    if !recovered.ok { return recovered }
-    if n.raft.voters.len() > 1 { reset_election(mut n)? }
-    run_service(mut n, application)?
-    success("stopped")
+    let path = std.path.join(c.directory, "state.kv")
+    provide { DiskReplica(path) } {
+        let recovered = recover(mut n)?
+        n.timings.recovery = std.sys.Clock.now() - n.started
+        if !recovered.ok { return recovered }
+        if n.raft.voters.len() > 1 { reset_election(mut n)? }
+        run_service(mut n, application)?
+        success("stopped")
+    }
 }

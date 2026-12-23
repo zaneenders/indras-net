@@ -67,3 +67,12 @@ pub fn Client.cancel_job(client: Client, id: str, observed_at: u64, request_id: 
     let result = client.request(args)
     if !result.ok { fail job_error(result.body) }
 }
+
+// Remove retained payloads while preserving the terminal job ID and status.
+pub fn Client.prune_job(client: Client, id: str, attempts: u64, request_id: RequestID)
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { JobError } {
+    let args: Vec<str> = ["jobs", "prune", id.clone(), "$attempts"]
+    append_request_id(request_id, mut args)
+    let result = client.request(args)
+    if !result.ok { fail job_error(result.body) }
+}

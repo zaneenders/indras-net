@@ -35,7 +35,7 @@ test "membership validates all endpoints and flags before changing the log" {
 }
 
 test "membership cannot reuse the request ID of a committed or in-flight write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv } {
         let a = fixture_node(discovery_fixture("7001", false))
         let b = fixture_node(discovery_fixture("7002", false))
@@ -60,7 +60,7 @@ test "membership cannot reuse the request ID of a committed or in-flight write" 
 }
 
 test "membership reservation outlives a full turnover of the write receipt ring" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let n = fixture_node(discovery_fixture("7001", false))
         raft_elect(mut n.raft)
         let b = discovery_fixture("7002", false)
@@ -73,20 +73,20 @@ test "membership reservation outlives a full turnover of the write receipt ring"
             assert apply(mut n.state, ["store", "put", "x", "value", "--request-id", "other-$i"]).ok
         }
         assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-0")
-        let .Some(reply) = change_result(n, req.key) else { assert false; return }
+        let .Some(reply) = change_result(n, req.key)? else { assert false; return }
         assert !reply.ok && reply.body == CHANGE_PENDING
         assert apply(mut n.state, ["store", "delete", "x", "--request-id", "held"]).body == REQUEST_CONFLICT
         assert n.state.data.read("x").is_some()
         for _ in 0..20 { raft_tick(mut n.raft) }
         let _ = replay(mut n)?
-        let .Some(done) = change_result(n, req.key) else { assert false; return }
+        let .Some(done) = change_result(n, req.key)? else { assert false; return }
         assert !done.ok && done.body == "membership change aborted"
         assert n.state.receipts.len() == RECEIPT_LIMIT && !n.state.receipts.contains("other-1")
     }
 }
 
 test "membership reserves its ID during admission, survives timeout and replays after compaction" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
@@ -131,7 +131,7 @@ test "membership reserves its ID during admission, survives timeout and replays 
 }
 
 test "membership atomically removes two voters and replays through the surviving leader" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
         let a = fixture_node(discovery_fixture("7001", false))
         let b = fixture_node(discovery_fixture("7002", false))

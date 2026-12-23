@@ -46,26 +46,43 @@ priv fn same_value(left: std.json.Value, right: std.json.Value) -> bool {
     }
 }
 
-priv fn write_batch(mut s: State, raw: str, receipt: str, image: [u8]) -> Reply fails { ValueUnavailable } {
-    let .Ok(batch) = try std.json.decode<StoreBatch>(raw) else {
-        return failure("Invalid batch")
+priv fn condition_failure(tree: StateTree, condition: StoreRow, image: [u8]) -> Option<str> fails { ValueUnavailable } {
+    let actual = tree.read(condition.key)
+    let .Some(expected) = condition.value else {
+        if actual.is_some() { return .Some("Condition failed") }
+        return .None
     }
+    let .Some(cell) = actual else { return .Some("Condition failed") }
+    let v = cell.resolve(image)?
+    if condition.document != v.document { return .Some("Condition failed") }
+    if v.body == expected { return .None }
+    if !condition.document { return .Some("Condition failed") }
+    let .Ok(doc) = try std.json.Value.parse(expected) else { return .Some("Invalid condition") }
+    if !doc.is_object() { return .Some("Invalid condition") }
+    let .Ok(stored) = try std.json.Value.parse(v.body) else { return .Some("Condition failed") }
+    if !same_value(stored, doc) { return .Some("Condition failed") }
+    .None
+}
+
+// Decode once for both disk lookups and the state machine. Invalid input
+// still goes through the normal request-ID and lease checks before rejection.
+priv fn command_batch(args: Vec<str>) -> Option<StoreBatch> {
+    if args.len() >= 3 && args[0] == "store" && args[1] == "batch" {
+        return (try std.json.decode<StoreBatch>(args[2])).ok()
+    }
+    if args.len() >= 10 && args[0] == "jobs" && args[1] == "finish" && args[5] == "succeeded" {
+        return (try std.json.decode<StoreBatch>(args[7])).ok()
+    }
+    .None
+}
+
+priv fn write_batch(mut s: State, batch: StoreBatch, receipt: str, image: [u8]) -> Reply fails { ValueUnavailable } {
     for condition in batch.conditions {
-        let actual = s.data.read(condition.key)
-        if condition.value is .Some(expected) {
-            let .Some(cell) = actual else { return failure("Condition failed") }
-            let v = cell.resolve(image)?
-            if condition.document != v.document { return failure("Condition failed") }
-            if v.body == expected { continue }
-            if !condition.document { return failure("Condition failed") }
-            let .Ok(doc) = try std.json.Value.parse(expected) else { return failure("Invalid condition") }
-            if !doc.is_object() { return failure("Invalid condition") }
-            let .Ok(stored) = try std.json.Value.parse(v.body) else { return failure("Condition failed") }
-            if !same_value(stored, doc) { return failure("Condition failed") }
-        } else if actual.is_some() { return failure("Condition failed") }
+        if condition_failure(s.data, condition, image)? is .Some(reason) { return failure(reason) }
     }
     let prepared: Vec<Option<StoredValue>> = []
     for row in batch.writes {
+        if row.key.len() >= kv.MAX_KEY_LEN { return failure("Key too large") }
         if row.value is .Some(body) {
             if row.document {
                 let .Some(doc) = parse_document(body) else { return failure("Invalid document") }

@@ -1,0 +1,26 @@
+namespace indra
+
+// Validate the fence on a private copy first. Reserve the completing job's
+// queue slot for a successor, restoring it on every rejection or I/O failure.
+priv fn finish_batch(mut s: State, args: Vec<str>, input: Option<StoreBatch>, image: [u8]) -> Reply fails { ValueUnavailable } {
+    if args[5] != "succeeded" { return failure("Only success can commit a batch") }
+    let .Some(token) = job_number(args[3]) else { return failure("Invalid job attempt") }
+    let .Some(now) = job_number(args[4]) else { return failure("Invalid time") }
+    let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+    if token != job.attempts { return failure("Stale attempt") }
+    let finished = transition(mut job, args.slice(0, 7), now)
+    if !finished.ok { return finished }
+    let .Some(batch) = input else { return failure("Invalid batch") }
+    let queue = job.submission.queue.clone()
+    let depth = s.queue_depths.lookup(queue) ?? 0
+    decrement(mut s.queue_depths, queue)
+    errdefer { s.queue_depths.insert(queue.clone(), depth) }
+    let written = write_batch(mut s, batch, "", image)?
+    if !written.ok {
+        s.queue_depths.insert(queue.clone(), depth)
+        return written
+    }
+    release_lease(mut s, queue)
+    s.jobs.save(move job)
+    finished
+}

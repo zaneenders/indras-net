@@ -1,8 +1,8 @@
 namespace indra
 
-fn order_request(id: str, input: str) -> Vec<str> {
+fn order_batch(id: str, input: str) -> StoreBatch {
     let key = "orders/$id"
-    let batch = StoreBatch {
+    StoreBatch {
         conditions: [StoreRow { key: key.clone(), value: .None, document: false }],
         writes: [StoreRow { key, value: .Some("accepted"), document: false }],
         jobs: [Submission {
@@ -13,7 +13,10 @@ fn order_request(id: str, input: str) -> Vec<str> {
             },
         }],
     }
-    ["store", "batch", std.json.encode(batch), "--request-id", "order-$id"]
+}
+
+fn order_request(id: str, input: str) -> Vec<str> {
+    ["store", "batch", std.json.encode(order_batch(id, input)), "--request-id", "order-$id"]
 }
 
 pub fn pack(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {

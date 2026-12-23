@@ -1,0 +1,196 @@
+namespace indra
+
+// Invalidate the marker before replacing any rows. A crash during import
+// leaves no eligible prefix, so recovery restarts from the verified snapshot.
+priv fn clear_projection(mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.Error } {
+    db.delete("H")?
+    loop {
+        let batch = kv.WriteBatch.new()
+        let _ = db.scan_each_while(.None, .None) { key, _ =>
+            if !std.bytes.eq(key, "!") { batch.delete(key) }
+            batch.len() < 1024 && batch.byte_len() < WAL_BYTES
+        }?
+        if batch.is_empty() { return }
+        db.write_batch(batch)?
+    }
+}
+
+priv fn flush_import(mut db: kv.KvDb, mut batch: kv.WriteBatch) needs { std.sys.Fs } fails { kv.Error } {
+    if batch.byte_len() >= WAL_BYTES || batch.len() >= 1024 {
+        db.write_batch(batch)?
+        batch.clear()
+    }
+}
+
+priv fn import_projection(mut db: kv.KvDb, n: Node, head: ProjectionHead) needs { std.sys.Fs } fails { kv.Error } {
+    clear_projection(mut db)?
+    let batch = kv.WriteBatch.new()
+    let .Ok(image) = try map_values(n.config, n.state.data) else { fail .Io }
+    defer { std.ReadMap.close(move image) ?? () }
+    let raw = image.view_of()[value_start(n.state.data)..image.len()]
+    let start = std.Bound<str>.Unbounded
+    loop {
+        let last = ""
+        try {
+            n.state.data.rows.for_each_range(start, .Unbounded) { key, cell =>
+                let .Ok(value) = try cell.resolve(raw) else { fail kv.Error.Corrupt }
+                project_row(mut batch, key, value)
+                if batch.byte_len() >= WAL_BYTES || batch.len() >= 1024 {
+                    last = key.clone()
+                    fail StatePageFull {}
+                }
+            }
+            break
+        } catch {
+            StatePageFull {} => {
+                flush_import(mut db, mut batch)?
+                start = .Excluded(move last)
+            },
+            _ => ?
+        }
+    }
+    for job in n.state.jobs.records.values_view() {
+        project_job(mut batch, job)
+        flush_import(mut db, mut batch)?
+    }
+    import_numbers(mut db, mut batch, "C", n.state.catalog)?
+    import_numbers(mut db, mut batch, "L", n.state.queue_limits)?
+    import_numbers(mut db, mut batch, "S", n.state.sessions)?
+    for i in 0..n.state.receipts.len() {
+        project_receipt(mut batch, n.state, (n.state.receipt_front + i) % RECEIPT_LIMIT)?
+        flush_import(mut db, mut batch)?
+    }
+    n.state.archive.for_each { key, saved =>
+        if !file_id(key) || !file_id(saved.digest) { fail kv.Error.Corrupt }
+        project_archived(mut batch, key, saved)
+        flush_import(mut db, mut batch)?
+    }
+    batch.put("H", std.json.encode(head))
+    db.write_batch(batch)?
+}
+
+priv fn import_numbers(mut db: kv.KvDb, mut batch: kv.WriteBatch, prefix: str, values: Map<str, u64>)
+    needs { std.sys.Fs } fails { kv.Error } {
+    for key in values.keys_view() {
+        let count = values.lookup(key) ?? 0
+        batch.put("$prefix$key", "$count")
+        flush_import(mut db, mut batch)?
+    }
+}
+
+priv fn load_numbers(db: kv.KvDb, prefix: str) -> Map<str, u64> needs { std.sys.Fs } fails { kv.Error } {
+    let values = Map.new<str, u64>()
+    let valid = true
+    let _ = db.scan_prefix_each_while(prefix) { key, bytes =>
+        let .Ok(name) = try std.text.from_utf8_slice(key[1..key.len]) else { valid = false; return false }
+        let .Ok(count) = try disk_decode<u64>(bytes) else { valid = false; return false }
+        if count == 0 { valid = false; return false }
+        values.insert(move name, count)
+        true
+    }?
+    if !valid { fail .Corrupt }
+    values
+}
+
+priv fn restore_control(mut db: kv.KvDb, move head: ProjectionHead) -> State needs { std.sys.Fs } fails { kv.Error } {
+    if head.front >= RECEIPT_LIMIT || head.receipts > RECEIPT_LIMIT ||
+        head.generation > head.revision || head.revision > head.index { fail .Corrupt }
+    let s = new_state()
+    s.revision = head.revision
+    s.data_generation = head.generation
+    s.leases = head.leases
+    s.queue_limits = load_numbers(db, "L")?
+    s.sessions = load_numbers(db, "S")?
+    s.catalog = load_numbers(db, "C")?
+    s.receipt_front = head.front
+    s.receipt_ids = Vec.filled(if head.front == 0 { head.receipts } else { RECEIPT_LIMIT }, "")
+    let valid = true
+    let _ = db.scan_prefix_each_while("R") { key, bytes =>
+        let .Ok(slot) = try disk_decode<u64>(key[1..key.len]) else { valid = false; return false }
+        if slot >= RECEIPT_LIMIT || (slot + RECEIPT_LIMIT - head.front) % RECEIPT_LIMIT >= head.receipts ||
+            !s.receipt_ids[slot].is_empty() { valid = false; return false }
+        let .Ok(saved) = try disk_decode<SavedReceipt>(bytes) else { valid = false; return false }
+        if saved.id.is_empty() || s.receipts.contains(saved.id) { valid = false; return false }
+        s.receipt_bytes += saved.id.len() + saved.result.command.len() + saved.result.reply.body.len()
+        s.receipt_ids[slot] = saved.id.clone()
+        s.receipts.insert(move saved.id, move saved.result)
+        true
+    }?
+    if !valid || s.receipts.len() != head.receipts || s.receipt_bytes != head.receipt_bytes { fail .Corrupt }
+    let active = db.scan_prefix("A")?
+    if active.len() != head.active { fail .Corrupt }
+    for entry in active {
+        let .Ok(id) = try std.text.from_utf8_slice(entry.key[1..entry.key.len()]) else { fail .Corrupt }
+        let .Some(bytes) = db.get("J$id")? else { fail .Corrupt }
+        let job = disk_job(bytes, id)?
+        if !active_job(job) { fail .Corrupt }
+        let queue = job.submission.queue
+        let depth = s.queue_depths.lookup(queue) ?? 0
+        s.queue_depths.insert(queue.clone(), depth + 1)
+        if job.state == "running" {
+            let leases = s.queue_leases.lookup(queue) ?? 0
+            s.queue_leases.insert(queue.clone(), leases + 1)
+        }
+        s.jobs.save(move job)
+    }
+    s.pending_change = move head.pending
+    if !valid_job_counts(s) { fail .Corrupt }
+    move s
+}
+
+priv fn restore_projection(mut store: ReplicaDb, mut n: Node) needs { std.sys.Fs } fails { kv.Error } {
+    let active = active_count(n.state)
+    if active > n.state.jobs.records.len() { fail .Corrupt }
+    let head = projection_head(n, n.journal.snapshot_id, n.state.data.rows.len(), n.state.jobs.records.len() - active, n.state.archive.len())
+    import_projection(mut store.db, n, head)?
+    activate_projection(mut store, mut n, move head)?
+}
+
+priv fn resume_projection(mut store: ReplicaDb, mut n: Node) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let .Some(bytes) = store.db.get("H")? else { return false }
+    let head = disk_decode<ProjectionHead>(bytes)?
+    if !projection_matches(head, n) { return false }
+    // A missing archive index entry would turn a retry into a new write.
+    // Validate the keys without fetching reply bodies, then rebuild on loss.
+    let valid = true
+    let index = store.db.scan_prefix_each_while("F") { key, value =>
+        if key.len != 65 || value.len != 0 { valid = false; return false }
+        for i in 1..key.len {
+            if !std.enc.is_lower_hex_byte(key[i]) { valid = false; return false }
+        }
+        true
+    }?
+    if !valid || index.rows != head.archived { return false }
+    activate_projection(mut store, mut n, move head)?
+    true
+}
+
+priv fn activate_projection(mut store: ReplicaDb, mut n: Node, move head: ProjectionHead)
+    needs { std.sys.Fs } fails { kv.Error } {
+    store.rows = head.rows
+    store.terminal = head.terminal
+    store.base = head.base
+    store.prefix = head.prefix.clone()
+    store.index = head.index
+    store.front = head.front
+    store.count = head.receipts
+    store.archived = head.archived
+    store.keys = Set.new()
+    store.jobs = Set.new()
+    store.session = ""
+    store.limit = ""
+    store.catalog = .None
+    n.state = restore_control(mut store.db, move head)?
+    n.applied = store.index
+}
+
+// A local checkpoint replaces the journal prefix while retaining every later
+// commit. Publish its new identity only after the Raft head is durable.
+priv fn rebase_projection(mut store: ReplicaDb, n: Node) needs { std.sys.Fs } fails { kv.Error } {
+    if store.index != n.applied || n.applied < n.raft.base.index { fail .Corrupt }
+    let prefix = committed_prefix(n, n.applied)
+    let head = projection_head(n, prefix, store.rows, store.terminal, store.archived)
+    store.db.put("H", std.json.encode(head))?
+    store.prefix = move prefix
+    store.base = n.raft.base.index
+}

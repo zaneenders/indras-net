@@ -42,7 +42,12 @@ priv fn commit_checkpoint(c: Config, path: str, prepared: Prepared) needs { std.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(c.directory))?
 }
 
-priv fn prepare(c: Config, move snap: Snapshot) -> Prepared needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn prepare(c: Config, move snap: Snapshot) -> Prepared needs { ReplicaStore } fails { std.sys.IoError } {
+    defer ReplicaStore.unpin()
+    ReplicaStore.build_checkpoint(c, move snap)?
+}
+
+priv fn prepare_memory(c: Config, move snap: Snapshot) -> Prepared needs { std.sys.Fs } fails { std.sys.IoError } {
     let values = std.mem.replace(mut snap.state.data, StateTree.empty())
     let spills: Vec<Spill> = []
     let size = 0u64
@@ -114,7 +119,7 @@ priv fn prepare(c: Config, move snap: Snapshot) -> Prepared needs { std.sys.Fs }
 
 // The snapshot may have been superseded by a newer incoming snapshot.
 // Otherwise retain every entry appended while the worker was running.
-priv fn publish(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn publish(mut n: Node, move prepared: Prepared) needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError } {
     let index = prepared.base.index
     if index <= n.raft.base.index {
         std.sys.Fs.remove(staged(n.config))?
@@ -127,14 +132,16 @@ priv fn publish(mut n: Node, move prepared: Prepared) needs { std.sys.Fs } fails
     let released = rebind_values(mut n.state, prepared)
     let suffix = n.raft.log.slice(index - n.raft.base.index, n.raft.log.len())
     n.raft.log = move suffix
+    let bytes = prepared.bytes
     publish_generation(mut n, move prepared)?
+    ReplicaStore.rebase(n)?
     // Host allocators can retain both the captured and live payloads after
     // compaction. Avoid a process-wide trim on small checkpoints.
-    if released >= 16 * 1024 * 1024 { let _ = std.mem.trim_heap() }
+    if std.num.max(released, bytes) >= 16 * 1024 * 1024 { let _ = std.mem.trim_heap() }
 }
 
 priv fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
-    needs { std.sys.Fs } {
+    needs { ReplicaStore } {
     loop {
         let .Ok(snap) = try input.recv() else { return }
         let result: Result<Prepared, std.sys.IoError> = try prepare(c, move snap)
@@ -144,7 +151,7 @@ priv fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: 
 
 priv fn checkpoint_step(mut n: Node, mut started: Option<CheckpointStart>, input: std.sync.Channel<Snapshot>,
     output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
-    needs { std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    needs { ReplicaStore, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     if started is .Some(start) {
         let .Ok(result) = output.try_recv() else { return }
         match move result {
@@ -159,6 +166,8 @@ priv fn checkpoint_step(mut n: Node, mut started: Option<CheckpointStart>, input
     let now = std.sys.Clock.now()
     if capture(n) is .Some(snap) {
         let index = snap.base.index
+        ReplicaStore.pin(index)?
         if input.try_send(move snap) is .Ok { started = .Some(CheckpointStart { time: now, index }) }
+        else { ReplicaStore.unpin() }
     }
 }

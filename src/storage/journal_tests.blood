@@ -9,7 +9,7 @@ fn fixture_node(c: Config) -> Node {
 }
 
 test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let config = demo_config(tmp.path(), "source", "")?
@@ -61,7 +61,7 @@ test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas
 }
 
 test "a voter receiving a long snapshot confirms contact without acknowledging the prefix early" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "leader", "")?
@@ -111,7 +111,7 @@ test "a voter receiving a long snapshot confirms contact without acknowledging t
 }
 
 test "a transfer spanning two checkpoints installs only its own prefix before catching up" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "source", "")?
@@ -175,7 +175,7 @@ test "a transfer spanning two checkpoints installs only its own prefix before ca
 }
 
 test "publishing a follower checkpoint preserves a newer incoming snapshot" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "voter", "")?
@@ -212,7 +212,7 @@ test "publishing a follower checkpoint preserves a newer incoming snapshot" {
 }
 
 test "a well-encoded snapshot with contradictory membership cannot replace durable state" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "voter", "")?
@@ -236,7 +236,7 @@ test "a well-encoded snapshot with contradictory membership cannot replace durab
 }
 
 test "a stable snapshot cannot strand an unfinished membership request" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)
@@ -263,7 +263,7 @@ test "a stable snapshot cannot strand an unfinished membership request" {
 }
 
 test "missing replica head cannot bootstrap and an unpublished segment is ignored" {
-    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "replica", "")?
@@ -282,7 +282,7 @@ test "missing replica head cannot bootstrap and an unpublished segment is ignore
 }
 
 test "snapshot chunks survive duplicates, corruption and restart without publishing a partial prefix" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "leader", "")?
@@ -333,14 +333,15 @@ test "snapshot chunks survive duplicates, corruption and restart without publish
     }
 }
 
-fn checkpoint(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn checkpoint(mut n: Node) needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError } {
     let .Some(snap) = capture(n) else { return }
+    ReplicaStore.pin(snap.base.index)?
     let prepared = prepare(n.config, move snap)?
     publish(mut n, move prepared)?
 }
 
 test "background checkpoint retains concurrent writes and membership entries across restart" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "leader", "")?
@@ -364,7 +365,7 @@ test "background checkpoint retains concurrent writes and membership entries acr
 }
 
 test "group commit maps each command to its own durable result and receipt" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "group", "")?
@@ -373,8 +374,7 @@ test "group commit maps each command to its own durable result and receipt" {
         let first: Vec<str> = ["store", "put", "k", "v", "--request-id", "a"]
         let second: Vec<str> = ["store", "delete", "k", "--request-id", "b"]
         let conflict: Vec<str> = ["store", "delete", "k", "--request-id", "a"]
-        let replies = commit_group(mut n, [std.json.encode(first), std.json.encode(second),
-            std.json.encode(conflict), std.json.encode(first)])?
+        let replies = commit_group(mut n, [first.clone(), second, conflict, first.clone()])?
         assert replies.len() == 4 && replies[0].ok && replies[1].body.contains("removed=true")
         assert !replies[2].ok && replies[3].body == replies[0].body
         assert n.raft.commit == 5 && n.journal.segments == 1

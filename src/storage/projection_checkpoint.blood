@@ -1,0 +1,204 @@
+namespace indra
+
+// A pin never leaves its owning KvDb. A foreign handle would be a programming
+// error; preserve linear ownership even on that impossible error path.
+priv fn check_pin(result: Result<(), kv.Snapshot>) { assert result.is_ok() }
+
+priv fn release_owned_pin(mut db: kv.KvDb, move pin: kv.Snapshot) {
+    let result = db.release_snapshot(move pin)
+    check_pin(result)
+    match move result {
+        .Ok { .. } => (),
+        .Err { error: foreign } => release_owned_pin(mut db, move foreign),
+    }
+}
+
+priv fn release_pin(mut store: ReplicaDb) {
+    let .Ok(pin) = try store.pins.pop_linear() else { return }
+    release_owned_pin(mut store.db, move pin)
+}
+
+priv fn snapshot_index(db: kv.KvDb, pins: Vec<kv.Snapshot>, lower: str, upper: str) -> Vec<kv.Entry>
+    needs { std.sys.Fs } fails { kv.Error } {
+    if pins.len_linear() != 1 { fail .Usage }
+    db.scan_at(.Some(lower), .Some(upper), pins.view_linear()[0])?
+}
+
+priv fn pinned_bytes(mut store: ReplicaDb, key: str) -> Vec<u8> needs { std.sys.Fs } fails { kv.Error } {
+    if store.pins.len_linear() != 1 { fail .Usage }
+    let .Some(bytes) = store.db.get_at(key, store.pins.view_linear()[0])? else { fail .Corrupt }
+    move bytes
+}
+
+priv fn pinned_row(lock: Mutex<ReplicaDb>, key: str) -> StoredValue needs { std.sys.Fs } fails { kv.Error } {
+    let bytes = lock.with_try { mut store => pinned_bytes(mut store, "D$key")? }
+    disk_decode<StoredValue>(bytes)?
+}
+
+// The generated snapshot holds the scheduler and control state. Stream the
+// disk-backed collections into their JSON objects, in the same format
+// the Raft decoder consumes. Only the key index and one payload are pinned
+// in the writer's memory, independent of the total size of the job history.
+priv struct CheckpointWriter { buffer: std.bytes.Bytes, hash: std.crypto.Sha256, length: u64 }
+
+priv fn CheckpointWriter.flush(mut w: CheckpointWriter, file: std.sys.AtomicFile)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.buffer.len() == 0 { return }
+    file.write_all(w.buffer.view_of())?
+    w.hash.update(w.buffer.view_of())
+    w.buffer.clear()
+}
+
+priv fn CheckpointWriter.write(mut w: CheckpointWriter, file: std.sys.AtomicFile, bytes: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.length += bytes.len
+    if bytes.len >= 65536 {
+        w.flush(file)?
+        file.write_all(bytes)?
+        w.hash.update(bytes)
+    } else {
+        w.buffer.push_bytes(bytes)
+        if w.buffer.len() >= 65536 { w.flush(file)? }
+    }
+}
+
+priv fn checkpoint_slots(metadata: [u8]) -> (u64, u64, u64) fails { kv.Error } {
+    let .Ok(state) = try std.json.Cursor.new(metadata).field("state") else { fail .Corrupt }
+    let .Ok(data) = try state.field("data") else { fail .Corrupt }
+    let .Ok(jobs) = try state.field("jobs") else { fail .Corrupt }
+    let .Ok(archive) = try state.field("archive") else { fail .Corrupt }
+    let a = data.offset()
+    let b = jobs.offset()
+    let c = archive.offset()
+    if b >= c || c + 1 >= metadata.len || metadata[c] != '{' || metadata[c + 1] != '}' { fail .Corrupt }
+    if a + 1 >= b || metadata[a] != '{' || metadata[a + 1] != '}' || metadata[b] != '{' {
+        fail .Corrupt
+    }
+    (a + 1, b + 1, c + 1)
+}
+
+priv fn index_key(entry: kv.Entry) -> str fails { kv.Error } {
+    let .Ok(key) = try std.text.from_utf8_slice(entry.key[1..entry.key.len()]) else { fail .Corrupt }
+    move key
+}
+
+// Read at most one page of contiguous inline values under the lock. Large
+// values stay out of the page and are fetched separately for the raw section.
+priv fn stream_rows(lock: Mutex<ReplicaDb>, rows: Vec<kv.Entry>, file: std.sys.AtomicFile, mut w: CheckpointWriter)
+    -> u64 needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
+    let size = 0u64
+    let i = 0u64
+    while i < rows.len() {
+        let key = index_key(rows[i])?
+        if !rows[i].value.is_empty() {
+            let span = disk_decode<ValueSpan>(rows[i].value)?
+            if span.length <= INLINE_LIMIT { fail .Corrupt }
+            span.offset = size
+            size += span.length
+            if i > 0 { w.write(file, b",")? }
+            w.write(file, std.json.encode(key))?
+            w.write(file, b":")?
+            w.write(file, std.json.encode(ValueCell.Body { span: move span }))?
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < rows.len() && end - i < 128 && rows[end].value.is_empty() { end += 1 }
+        let lower = "D$key"
+        let upper = "D${index_key(rows[end - 1])?}\0"
+        let page = lock.with_try { store => snapshot_index(store.db, store.pins, lower, upper)? }
+        if page.len() != end - i { fail .Corrupt }
+        for row in page {
+            if !std.bytes.eq(row.key[1..row.key.len()], rows[i].key[1..rows[i].key.len()]) { fail .Corrupt }
+            let value = disk_decode<StoredValue>(row.value)?
+            if value.body.len() > INLINE_LIMIT { fail .Corrupt }
+            if i > 0 { w.write(file, b",")? }
+            w.write(file, std.json.encode(index_key(row)?))?
+            w.write(file, b":")?
+            w.write(file, std.json.encode(ValueCell.Inline { value: move value }))?
+            i += 1
+        }
+    }
+    size
+}
+
+priv fn stream_projection(lock: Mutex<ReplicaDb>, snap: Snapshot, file: std.sys.AtomicFile, mut w: CheckpointWriter)
+    needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
+    let bytes = lock.with_try { mut store => pinned_bytes(mut store, "H")? }
+    let head = disk_decode<ProjectionHead>(bytes)?
+    if head.index != snap.base.index || head.term != snap.base.term ||
+        head.active != snap.state.jobs.records.len() || !snap.state.data.rows.is_empty() { fail .Corrupt }
+    let metadata = std.json.encode(snap)
+    let (data, jobs, archive) = checkpoint_slots(metadata)?
+    w.write(file, metadata[0..data])?
+    let rows = lock.with_try { store => snapshot_index(store.db, store.pins, "K", "L")? }
+    if rows.len() != head.rows { fail .Corrupt }
+    let size = stream_rows(lock, rows, file, mut w)?
+    w.write(file, metadata[data..jobs])?
+    let ids = lock.with_try { store => snapshot_index(store.db, store.pins, "T", "U")? }
+    if ids.len() != head.terminal { fail .Corrupt }
+    let first = true
+    for entry in ids {
+        let id = index_key(entry)?
+        let bytes = lock.with_try { mut store => pinned_bytes(mut store, "J$id")? }
+        let job = disk_job(bytes, id)?
+        if active_job(job) || snap.state.jobs.contains(id) { fail .Corrupt }
+        if !first { w.write(file, b",")? }
+        first = false
+        w.write(file, std.json.encode(id))?
+        w.write(file, b":")?
+        w.write(file, std.json.encode(job))?
+    }
+    if !first && head.active > 0 { w.write(file, b",")? }
+    w.write(file, metadata[jobs..archive])?
+    let receipts = lock.with_try { store => snapshot_index(store.db, store.pins, "F", "G")? }
+    if receipts.len() != head.archived { fail .Corrupt }
+    for i in 0..receipts.len() {
+        let key = index_key(receipts[i])?
+        let bytes = lock.with_try { mut store => pinned_bytes(mut store, "E$key")? }
+        let saved = disk_decode<ArchivedReceipt>(bytes)?
+        if !file_id(key) || !file_id(saved.digest) { fail .Corrupt }
+        if i > 0 { w.write(file, b",")? }
+        w.write(file, std.json.encode(key))?
+        w.write(file, b":")?
+        w.write(file, bytes)?
+    }
+    w.write(file, metadata[archive..metadata.len()])?
+    if size > 0 {
+        w.write(file, b"\n")?
+        for entry in rows {
+            if entry.value.is_empty() { continue }
+            let key = index_key(entry)?
+            let span = disk_decode<ValueSpan>(entry.value)?
+            let value = pinned_row(lock, key)?
+            if value.document != span.document || value.body.len() != span.length || file_digest(value.body) != span.digest {
+                fail .Corrupt
+            }
+            w.write(file, value.body)?
+        }
+    }
+    w.flush(file)?
+}
+
+priv fn prepare_projection(lock: Mutex<ReplicaDb>, c: Config, move snap: Snapshot) -> Prepared
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = staged(c)
+    let file = std.sys.AtomicFile.create(path, 384)?
+    let w = CheckpointWriter { buffer: std.bytes.Bytes.new(), hash: std.crypto.Sha256.new(), length: 0 }
+    try {
+        stream_projection(lock, snap, file, mut w)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            file.abort()
+            fail std.sys.IoError { kind, path }
+        },
+        e => {
+            file.abort()
+            fail db_error(path, e)
+        },
+    }
+    file.commit_durable(.Stable)?
+    Prepared {
+        base: move snap.base, digest: std.enc.hex_32(w.hash.finish()), bytes: w.length, source: .None, spills: [],
+    }
+}

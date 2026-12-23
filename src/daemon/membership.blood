@@ -72,9 +72,10 @@ fn change_target(r: Raft, request: ChangeRequest, replica: str) -> Option<Vec<st
 
 // A committed admission can span arbitrary writes. Its reservation stays
 // outside the receipt ring until a stable configuration commits.
-fn apply_membership(mut s: State, entry: RaftEntry) fails { std.json.Bad } {
+fn apply_membership(mut s: State, entry: RaftEntry) needs { ReplicaStore } fails { std.json.Bad, std.sys.IoError } {
     if entry.change is .Some(key) {
-        if s.pending_change.is_some() || s.receipts.contains(key.id) { fail raft_bad() }
+        if s.pending_change.is_some() || s.receipts.contains(key.id) ||
+            s.archive.contains(file_digest(key.id)) || ReplicaStore.archived(key.id)?.is_some() { fail raft_bad() }
         let target = if entry.target.is_empty() { entry.voters.clone() } else { entry.target.clone() }
         s.pending_change = .Some(PendingMembership { key: key.clone(), target })
     }
@@ -92,8 +93,9 @@ fn pending_result(active: ChangeKey, key: ChangeKey) -> Reply {
     failure(CHANGE_PENDING)
 }
 
-fn change_result(n: Node, key: ChangeKey) -> Option<Reply> {
+fn change_result(n: Node, key: ChangeKey) -> Option<Reply> needs { ReplicaStore } fails { std.sys.IoError } {
     if saved_result(n.state, key.id, key.command) is .Some(reply) { return .Some(move reply) }
+    if ReplicaStore.archived(key.id)? is .Some(saved) { return .Some(archived_reply(saved, key.command)) }
     if n.state.pending_change is .Some(active) { return .Some(pending_result(active.key, key)) }
     // Before the opening entry commits, the log itself holds the reservation.
     for i in (n.applied - n.raft.base.index)..n.raft.log.len() {
@@ -103,12 +105,12 @@ fn change_result(n: Node, key: ChangeKey) -> Option<Reply> {
 }
 
 fn membership(mut n: Node, args: Vec<str>) -> Reply
-    needs { std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    needs { ReplicaStore, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let .Some(request) = parse_change(args) else {
         return failure("expected add-node PEER [--replace OLD] or drop-node PEER ... with --request-id ID")
     }
     let _ = replay(mut n)?
-    if change_result(n, request.key) is .Some(reply) { return move reply }
+    if change_result(n, request.key)? is .Some(reply) { return move reply }
     // An earlier uncommitted write could still claim this request ID.
     if n.raft.commit != raft_last(n.raft) || !n.raft.learners.is_empty() || !n.raft.old.is_empty() {
         return failure("waiting for earlier entries, retry with the same request ID")

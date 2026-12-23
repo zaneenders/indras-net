@@ -18,7 +18,7 @@ test "configuration is exclusive and rejects overlapping service roots" {
 }
 
 test "recover a durable command and its receipt after a restart" {
-    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, LocalSockets, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let config = demo_config(tmp.path(), "single", "")?
@@ -65,19 +65,19 @@ test "recover a durable command and its receipt after a restart" {
 test "metrics keep the newest 256 writes and expose per-voter lag" {
     let c = discovery_fixture("7001", false)
     let n = fixture_node(c)
-    assert metrics(n).write_p99_us == 0
+    assert metrics(n, .None).write_p99_us == 0
     for i in 1..=300 { record_write(mut n.timings, i * 1000, i % 10 != 0) }
     raft_elect(mut n.raft)
     let peer = "127.0.0.1:7002"
     let _ = raft_change(mut n.raft, [replica_id(c), peer.clone()], .None)
-    let m = metrics(n)
+    let m = metrics(n, .None)
     assert m.write_count == 300 && m.write_errors == 30
     assert m.write_p50_us == 172 && m.write_p95_us == 288 && m.write_p99_us == 298
     assert m.replication_lag.get(peer)? == 2
 }
 
 test "removed seeds route to remaining voters without serving local data or redirecting to themselves" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, std.tasks.PoolTasks } {
         let c = discovery_fixture("7001", false)
         let n = fixture_node(c)
         let other = discovery_fixture("7002", false)
@@ -115,7 +115,7 @@ test "handoff to a lagging, non-voting or stale target is refused" {
 }
 
 test "reusing a voter endpoint requires a distinct journal and admission through the old quorum" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let founder = demo_config(tmp.path(), "a", "")?

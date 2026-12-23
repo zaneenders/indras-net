@@ -1,0 +1,512 @@
+namespace indra
+
+priv fn disk_submit(mut n: Node, args: Vec<str>) -> Reply
+    needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    assert raft_submit(mut n.raft, std.json.encode(args)) > 0
+    persist(mut n)?
+    replay(mut n)?
+}
+
+priv fn repeat_finish(id: str, attempt: u64, now: u64, expected: str, request: str) -> Vec<str> fails { std.json.Bad } {
+    let batch = StoreBatch.new()
+    batch.require("orders/$id", .Some(StoredValue.text(expected)))
+    batch.put("tasks/$id", StoredValue.text("generated"))
+    batch.delete("orders/$id")
+    let job = std.json.decode<Submission>(sample_job())?
+    job.id = "next-$id"
+    job.notBefore = 86400000
+    batch.enqueue(move job)
+    ["jobs", "finish", id.clone(), "$attempt", "$now", "succeeded", "done", std.json.encode(batch), "--request-id", request.clone()]
+}
+
+test "kv: fenced completion commits edits and a successor with one receipt across restart" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "worker", "")?
+        let path = "${c.directory}/state.kv"
+        let complete = repeat_finish("today", 1, 20, "accepted", "finish")?
+        let original = ""
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("today", "books"))?.ok
+            assert n.state.data.rows.is_empty()
+            assert disk_submit(mut n, ["jobs", "claim", "today", "0", "1", "alpha", "--request-id", "start"])?.ok
+            for rejected in [
+                repeat_finish("today", 1, 20, "changed", "conflict")?,
+                repeat_finish("today", 2, 20, "accepted", "stale")?,
+                repeat_finish("today", 1, 10000, "accepted", "late")?,
+            ] {
+                assert !disk_submit(mut n, rejected)?.ok
+                assert n.state.leases == 1 && !n.state.jobs.contains("next-today")
+                assert !ReplicaStore.query(n, ["store", "get", "tasks/today"]).ok
+                assert ReplicaStore.query(n, ["store", "get", "orders/today"]).body == "accepted"
+            }
+            let reply = disk_submit(mut n, complete)?
+            assert reply.ok
+            original = reply.body.clone()
+            assert n.state.leases == 0 && !n.state.jobs.contains("today")
+            let status = std.json.decode<Status>(status(n).body)?
+            let .Some(stats) = status.metrics.storage else { assert false; return }
+            assert stats.applied == n.applied && stats.rows == 1 && stats.terminal_jobs == 1
+            assert n.state.jobs.contains("next-today") && valid_job_counts(n.state)
+            assert !ReplicaStore.query(n, ["store", "get", "orders/today"]).ok
+            // Publish another command in Raft, then stop before KV applies it.
+            assert raft_submit(mut n.raft, std.json.encode<Vec<str>>(["store", "put", "new", "suffix", "--session", "s", "--sequence", "1"])) > 0
+            persist(mut n)?
+        }
+        {
+            let db = kv.KvDb.open(path)?
+            defer kv.KvDb.close_quiet(move db)
+            let .Some(header) = db.get("H")? else { assert false; return }
+            let stamp = disk_decode<ProjectionHead>(header)?
+            assert stamp.index == 7
+            assert db.contains("Dtasks/today")? && !db.contains("Dorders/today")?
+            assert db.contains("Jtoday")? && !db.contains("Atoday")? && db.contains("Anext-today")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok && n.applied == 8
+            assert ReplicaStore.query(n, ["store", "get", "new"]).body == "suffix"
+            assert n.state.sessions.lookup("s") == .Some(1)
+            assert ReplicaStore.query(n, ["jobs", "show", "today"]).body == original
+            assert ReplicaStore.query(n, ["store", "get", "tasks/today"]).body == "generated"
+            assert !n.state.jobs.contains("today") && n.state.jobs.contains("next-today")
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, complete)?.body == original
+            let different = order_request("today", "replacement")
+            different[4] = "reused-id"
+            assert disk_submit(mut n, different)?.body == "Job ID already exists"
+            assert !ReplicaStore.query(n, ["store", "get", "orders/today"]).ok
+            let page = std.json.decode<JobPage>(ReplicaStore.query(n, ["jobs", "page", "pack", "", "1"]).body)?
+            assert page.entries.len() == 1 && page.next == .Some("next-today")
+            let tail = std.json.decode<JobPage>(ReplicaStore.query(n, ["jobs", "page", "pack", "next-today", "1"]).body)?
+            assert tail.entries.len() == 1 && tail.entries[0].state == "succeeded" && tail.next.is_none()
+        }
+    }
+}
+
+test "kv: a lost projection rebuilds the checkpoint, archived jobs, and a concurrent suffix" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "source", "")?
+        let path = "${c.directory}/state.kv"
+        let body = std.text.repeat("🎯", INLINE_LIMIT)
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("old", "book"))?.ok
+            assert disk_submit(mut n, ["jobs", "cancel", "old", "5", "--request-id", "cancel"])?.ok
+            assert disk_submit(mut n, ["jobs", "enqueue", sample_job(), "--request-id", "pending"])?.ok
+            let batch = StoreBatch.new()
+            batch.put("a", StoredValue.text(body))
+            batch.put("a\0", StoredValue.text("next"))
+            batch.put("b", StoredValue.text("last"))
+            for i in 0..1025 { batch.put("z$i", StoredValue.text("$i")) }
+            assert disk_submit(mut n, ["store", "batch", std.json.encode(batch), "--session", "test", "--sequence", "1"])?.ok
+            for _ in raft_last(n.raft)..CHECKPOINT_INTERVAL { let _ = raft_submit(mut n.raft, "") }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            let .Some(snap) = capture(n) else { assert false; return }
+            ReplicaStore.pin(snap.base.index)?
+            let update = StoreBatch.new()
+            update.delete("b")
+            update.put("a", StoredValue.text("$body!"))
+            assert disk_submit(mut n, ["store", "batch", std.json.encode(update), "--session", "test", "--sequence", "2"])?.ok
+            let prepared = prepare(c, move snap)?
+            let saved = decode_checkpoint(std.sys.Fs.read(staged(c))?)?
+            assert saved.state.data.read("b").is_some()
+            assert saved.state.jobs.contains("old") && saved.state.jobs.contains("j") && valid_job_counts(saved.state)
+            let .Some(.Body { span }) = saved.state.data.read("a") else { assert false; return }
+            assert span.digest == file_digest(body)
+            publish(mut n, move prepared)?
+            assert n.state.data.rows.is_empty()
+        }
+        {
+            let db = kv.KvDb.open(path)?
+            defer kv.KvDb.close_quiet(move db)
+            let .Some(bytes) = db.get("H")? else { assert false; return }
+            let head = disk_decode<ProjectionHead>(bytes)?
+            assert head.base == CHECKPOINT_INTERVAL && head.index == CHECKPOINT_INTERVAL + 1
+            assert head.terminal == 1 && head.rows == 1028
+            db.delete("Kz0")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok && n.applied == CHECKPOINT_INTERVAL + 1
+            assert ReplicaStore.query(n, ["store", "get", "a"]).body == "$body!"
+            // A missing index entry must never become a new Raft checkpoint.
+            let snap = Snapshot {
+                base: Base {
+                    index: n.applied, term: raft_term_at(n.raft, n.applied),
+                    voters: n.raft.voters.clone(), retired: n.raft.retired.clone(),
+                }, state: n.state.clone(),
+            }
+            ReplicaStore.pin(n.applied)?
+            assert (try prepare(c, move snap)).is_err()
+            ReplicaStore.pin(n.applied)?
+            ReplicaStore.unpin()
+        }
+        std.sys.Fs.remove_tree(path)?
+        for _ in 0..2 {
+            provide { DiskReplica(path) } {
+                let n = fixture_node(c)
+                assert recover(mut n)?.ok && n.applied == CHECKPOINT_INTERVAL + 1
+                assert n.state.data.rows.is_empty() && n.state.jobs.records.len() == 1
+                assert n.state.jobs.contains("j") && !n.state.jobs.contains("old")
+                assert n.state.sessions.lookup("test") == .Some(2)
+                assert ReplicaStore.query(n, ["store", "get", "a"]).body == "$body!"
+                assert !ReplicaStore.query(n, ["store", "get", "b"]).ok
+                assert ReplicaStore.query(n, ["store", "get", "z999"]).body == "999"
+                let job = std.json.decode<Job>(ReplicaStore.query(n, ["jobs", "show", "old"]).body)?
+                assert job.state == "cancelled"
+                let page = std.json.decode<StatePage>(ReplicaStore.query(n, ["store", "scan", "a", "c", "1"]).body)?
+                let .Some(cursor) = page.nextCursor else { assert false; return }
+                assert cursor.after == "a"
+                let next: Vec<str> = ["store", "scan", "a", "c", "1", std.json.encode(cursor)]
+                let tail = std.json.decode<StatePage>(ReplicaStore.query(n, next).body)?
+                assert tail.entries.len() == 1 && tail.entries[0].key == "a\0" && tail.nextCursor.is_none()
+            }
+        }
+    }
+}
+
+test "kv: an interrupted rebuild and foreign replica cannot leave stale records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let a = demo_config(tmp.path(), "a", "")?
+        let b = demo_config(tmp.path(), "b", "")?
+        let path = "${a.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(a)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("old", "old"))?.ok
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(b)
+            assert recover(mut n)?.ok && n.applied == 0
+            assert !ReplicaStore.query(n, ["jobs", "show", "old"]).ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("new", "new"))?.ok
+        }
+        {
+            let db = kv.KvDb.open(path)?
+            defer kv.KvDb.close_quiet(move db)
+            db.delete("H")?
+            db.put("Dunpublished", std.json.encode(StoredValue.text("stale")))?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(b)
+            assert recover(mut n)?.ok && n.applied == 2
+            assert !ReplicaStore.query(n, ["store", "get", "unpublished"]).ok
+            assert ReplicaStore.query(n, ["store", "get", "orders/new"]).body == "accepted"
+            assert n.state.jobs.contains("new") && !n.state.jobs.contains("old")
+        }
+    }
+}
+
+test "kv: committed steps survive a lost attempt and cannot be overwritten by a stale worker" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let path = "${c.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("video", "source"))?.ok
+            assert disk_submit(mut n, ["jobs", "claim", "video", "0", "0", "first", "--request-id", "c1"])?.ok
+            let step: Vec<str> = ["jobs", "checkpoint", "video", "1", "1", "3", "poster", "--request-id", "step"]
+            let result = disk_submit(mut n, step)?
+            assert result.ok && disk_submit(mut n, step)?.body == result.body
+            assert !disk_submit(mut n, ["jobs", "checkpoint", "video", "1", "2", "3", "other", "--request-id", "conflict"])?.ok
+            assert disk_submit(mut n, ["jobs", "expire", "video", "1", "9000", "1", "--request-id", "expiry"])?.ok
+        }
+        std.sim.Disk.crash(0)
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            let claim = disk_submit(mut n, ["jobs", "claim", "video", "1", "10000", "second", "--request-id", "c2"])?
+            let job = std.json.decode<Job>(claim.body)?
+            assert job.attempts == 2 && job.checkpoint == .Some(JobStep { number: 3, output: "poster" })
+            assert !disk_submit(mut n, ["jobs", "checkpoint", "video", "1", "10001", "4", "lost", "--request-id", "old"])?.ok
+            assert !disk_submit(mut n, repeat_finish("video", 1, 10001, "accepted", "old-finish")?)?.ok
+            assert !ReplicaStore.query(n, ["store", "get", "tasks/video"]).ok
+            assert disk_submit(mut n, ["jobs", "checkpoint", "video", "2", "10001", "4", "encoded", "--request-id", "current"])?.ok
+        }
+    }
+}
+
+test "kv: faults between Raft commit and KV group sync recover every workflow effect" {
+    let edges = 0u64
+    let run = 0u64
+    while run <= 2 * edges {
+        let cut = (run + 1) / 2
+        let before = run % 2 == 1
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let c = discovery_fixture("7001", false)
+            create_replica(c)?
+            let path = "${c.directory}/state.kv"
+            provide { DiskReplica(path) } {
+                let n = fixture_node(c)
+                assert recover(mut n)?.ok
+                raft_elect(mut n.raft)
+                persist(mut n)?
+                assert replay(mut n)?.ok
+                let commands: Vec<Vec<str>> = [
+                    order_request("recover", "item"),
+                    ["jobs", "claim", "recover", "0", "0", "worker", "--request-id", "claim"],
+                    ["jobs", "renew", "recover", "1", "1", "1", "1", "1", "--request-id", "renew"],
+                    repeat_finish("recover", 1, 2, "accepted", "done")?,
+                ]
+                for cmd in commands { assert raft_submit(mut n.raft, std.json.encode(cmd)) > 0 }
+                persist(mut n)?
+                let _ = std.sim.Disk.run(.Cut { at: cut, before })?
+                let applied: Option<Reply> = try replay(mut n)
+                let .Cut { edges: observed, hit } = std.sim.Disk.run(.CutState)? else { assert false; return }
+                if cut == 0 {
+                    assert !hit && observed > 0 && applied.is_some()
+                    edges = observed
+                } else { assert hit && applied.is_none() }
+                let _ = std.sim.Disk.run(.CutCrash { seed: run })?
+            }
+            provide { DiskReplica(path) } {
+                let n = fixture_node(c)
+                assert recover(mut n)?.ok && n.applied == 5
+                assert !ReplicaStore.query(n, ["store", "get", "orders/recover"]).ok
+                assert ReplicaStore.query(n, ["store", "get", "tasks/recover"]).body == "generated"
+                let job = std.json.decode<Job>(ReplicaStore.query(n, ["jobs", "show", "recover"]).body)?
+                assert job.state == "succeeded" && job.stage == 1 && job.progress == 1
+                assert n.state.jobs.contains("next-recover") && n.state.leases == 0
+                assert n.state.receipts.len() == 4 && n.state.receipts.contains("done")
+                raft_elect(mut n.raft)
+                assert disk_submit(mut n, order_request("recover", "item"))?.ok
+                assert disk_submit(mut n, repeat_finish("recover", 1, 2, "accepted", "done")?)?.ok
+                assert n.state.queue_depths.lookup("pack") == .Some(1)
+            }
+        }
+        run += 1
+    }
+    assert edges > 0
+}
+
+test "kv: explicit pruning preserves identity and terminal status through offline compaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "retention", "")?
+        let path = "${c.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("old", "private-input"))?.ok
+            assert !disk_submit(mut n, ["jobs", "prune", "old", "0", "--request-id", "early"])?.ok
+            assert disk_submit(mut n, ["jobs", "claim", "old", "0", "1", "worker", "--request-id", "claim"])?.ok
+            assert !disk_submit(mut n, ["jobs", "prune", "old", "1", "--request-id", "running"])?.ok
+            assert disk_submit(mut n, ["jobs", "checkpoint", "old", "1", "2", "1", "step", "--request-id", "step"])?.ok
+            assert disk_submit(mut n, ["jobs", "finish", "old", "1", "3", "succeeded", "result", "--request-id", "finish"])?.ok
+            assert !disk_submit(mut n, ["jobs", "prune", "old", "0", "--request-id", "stale"])?.ok
+            assert disk_submit(mut n, ["jobs", "prune", "old", "1", "--request-id", "prune"])?.ok
+        }
+        {
+            let lock = std.sys.Fs.open(std.path.join(c.directory, "lock"), .ReadWriteCreateNoFollow)?
+            defer std.sys.Fs.close_quiet(move lock)
+            std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+            assert compact_projection(c)?.body == "stop this replica before compaction"
+        }
+        assert compact_projection(c)?.ok
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            let reply = ReplicaStore.query(n, ["jobs", "show", "old"])
+            let job = std.json.decode<Job>(reply.body)?
+            assert job.state == "succeeded" && job.pruned && job.history.is_empty()
+            assert job.attempts == 1 && job.checkpoint.is_none() && job.submission.input.is_empty()
+            let submission = std.json.decode<Submission>(sample_job())?
+            submission.id = "old"
+            raft_elect(mut n.raft)
+            let again = disk_submit(mut n, ["jobs", "enqueue", std.json.encode(submission), "--request-id", "again"])?
+            assert again.body == "Job ID already exists" && valid_job_counts(n.state)
+        }
+    }
+}
+
+test "kv: identical replica, index and term still require the same committed history" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "fork", "")?
+        let path = "${c.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("old", "a"))?.ok && n.applied == 2
+        }
+        // Replace only the journal with a separately initialized copy.
+        provide { MemoryReplica } {
+            let n = fixture_node(c)
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, order_request("new", "b"))?.ok && n.applied == 2
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok && n.applied == 2
+            assert n.state.jobs.contains("new") && !n.state.jobs.contains("old")
+            assert !ReplicaStore.query(n, ["store", "get", "orders/old"]).ok
+            assert ReplicaStore.query(n, ["store", "get", "orders/new"]).body == "accepted"
+        }
+    }
+}
+
+test "kv: evicted receipts and session fences survive compaction, restart and checkpoint rebuild" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "ring", "")?
+        let path = "${c.directory}/state.kv"
+        let command: Vec<str> = ["store", "put", "key", "first", "--session", "writer", "--sequence", "1"]
+        let original: Vec<str> = ["store", "put", "key", "original", "--request-id", "early"]
+        let batch = StoreBatch.new()
+        batch.require("key", .Some(StoredValue.text("updated")))
+        batch.put("key", StoredValue.text("wrong"))
+        let rejected: Vec<str> = ["store", "batch", std.json.encode(batch), "--request-id", "condition"]
+        let receipt = ""
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            let first = disk_submit(mut n, original)?
+            assert first.ok
+            receipt = first.body.clone()
+            assert disk_submit(mut n, rejected)?.body == "Condition failed"
+            assert disk_submit(mut n, command)?.ok
+            for i in 0..RECEIPT_LIMIT {
+                let args: Vec<str> = ["store", "put", "key", "updated", "--request-id", "r$i"]
+                assert raft_submit(mut n.raft, std.json.encode(args)) > 0
+            }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            assert n.state.receipt_front == 3 && n.state.receipts.len() == RECEIPT_LIMIT
+            checkpoint(mut n)?
+        }
+        assert compact_projection(c)?.ok
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            assert n.state.receipt_front == 3 && n.state.receipts.len() == RECEIPT_LIMIT
+            assert !n.state.receipts.contains("session:writer:1") && n.state.receipts.contains("r0")
+            assert !n.state.receipts.contains("early") && n.state.archive.is_empty()
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, original)?.body == receipt
+            assert disk_submit(mut n, rejected)?.body == "Condition failed"
+            let membership = ChangeKey { id: "early", command: "different" }
+            let .Some(conflict) = change_result(n, membership)? else { assert false; return }
+            assert !conflict.ok && conflict.body == REQUEST_CONFLICT
+            assert disk_submit(mut n, command)?.body == "Sequence already processed"
+            assert ReplicaStore.query(n, ["store", "get", "key"]).body == "updated"
+            assert disk_submit(mut n, ["store", "delete", "key", "--session", "writer", "--sequence", "2"])?.ok
+            assert !n.state.receipts.contains("r0") && n.state.archive.is_empty()
+        }
+        // A truncated archive index must invalidate the projection. Treating
+        // this as a new request would resurrect the deleted key.
+        {
+            let db = replica_database(path, false)?
+            defer kv.KvDb.close_quiet(move db)
+            let hash = file_digest("early")
+            db.delete("E$hash")?
+            db.delete("F$hash")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, original)?.body == receipt
+            assert !ReplicaStore.query(n, ["store", "get", "key"]).ok
+        }
+        // Only the checkpoint and journal suffix survive. The first two
+        // receipts were evicted before the pin and r0 after it.
+        std.sys.Fs.remove_tree(path)?
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok && n.raft.base.index > 0
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, original)?.body == receipt
+            assert disk_submit(mut n, rejected)?.body == "Condition failed"
+            assert disk_submit(mut n, command)?.body == "Sequence already processed"
+            assert disk_submit(mut n, ["store", "put", "key", "updated", "--request-id", "r0"])?.ok
+            assert disk_submit(mut n, ["store", "delete", "key", "--request-id", "early"])?.body == REQUEST_CONFLICT
+            assert !ReplicaStore.query(n, ["store", "get", "key"]).ok && n.state.archive.is_empty()
+        }
+    }
+}
+
+test "kv: a nonempty unrelated database is never repurposed or compacted" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "unrelated", "")?
+        let path = "${c.directory}/state.kv"
+        private_directory(path)?
+        {
+            let db = kv.KvDb.open(path)?
+            defer kv.KvDb.close_quiet(move db)
+            db.put("original", "other app")?
+        }
+        let result = try {
+            let db = replica_database(path, true)?
+            kv.KvDb.close_quiet(move db)
+        }
+        assert result.is_err()
+        assert (try compact_projection(c)).is_err()
+        let db = kv.KvDb.open(path)?
+        defer kv.KvDb.close_quiet(move db)
+        let .Some(value) = db.get("original")? else { assert false; return }
+        assert std.bytes.eq(value, "other app") && !db.contains("!")?
+    }
+}
+
+test "kv: maximum keys page across a NUL boundary and oversized batches leave no edits" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "keys", "")?
+        let path = "${c.directory}/state.kv"
+        let key = std.text.repeat("a", kv.MAX_KEY_LEN - 1)
+        let too_long = "$key!"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            let ok = StoreBatch.new()
+            ok.put(key, StoredValue.text("first"))
+            ok.put("b", StoredValue.text("second"))
+            assert disk_submit(mut n, ["store", "batch", std.json.encode(ok), "--request-id", "max"])?.ok
+            let bad = StoreBatch.new()
+            bad.delete(key)
+            bad.put(too_long, StoredValue.text("oversized"))
+            let reply = disk_submit(mut n, ["store", "batch", std.json.encode(bad), "--request-id", "too-long"])?
+            assert !reply.ok && reply.body == "Key too large"
+            assert !disk_submit(mut n, ["store", "put", too_long.clone(), "x", "--request-id", "reject"])?.ok
+        }
+        assert compact_projection(c)?.ok
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            let page = std.json.decode<StatePage>(ReplicaStore.query(n, ["store", "scan", "", "c", "1"]).body)?
+            let .Some(cursor) = page.nextCursor else { assert false; return }
+            assert cursor.after == key && page.entries[0].value.body == "first"
+            let args: Vec<str> = ["store", "scan", "", "c", "1", std.json.encode(cursor)]
+            let next = std.json.decode<StatePage>(ReplicaStore.query(n, args).body)?
+            assert next.entries.len() == 1 && next.entries[0].key == "b" && next.nextCursor.is_none()
+        }
+    }
+}

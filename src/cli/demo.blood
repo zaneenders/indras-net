@@ -92,7 +92,44 @@ fn demo_membership(leader: Config, b: str, c: str) -> Reply needs { std.sys.Net,
         return failure("missing final replica status")
     }
     if !current.stable || current.voters != remaining { return failure("retry changed membership") }
-    success("verified checkpoint transfer, application socket, records, scans, owned blobs, SWIM recovery, files, failover, retry, packing job, restart, leadership transfer and membership receipts")
+    success("verified checkpoint transfer, application socket, records, scans, owned blobs, SWIM recovery, files, failover, atomic completion retry, packing job, restart, leadership transfer and membership receipts")
+}
+
+// Close immediately after sending the completion. Check the edit independently
+// before stopping the leader, then replay this exact command on its successor.
+priv fn unconfirmed_order(scope_id: str, leader: str, observer: str) -> Vec<str>
+    needs { std.sys.Clock, std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let time = rpc(scope_id, leader, ["jobs", "time"])
+    if !time.ok { return [] }
+    let now = time.body
+    let setup: Vec<Vec<str>> = [
+        order_request("dispatch", "books"),
+        ["jobs", "claim", "dispatch", "0", now.clone(), "alpha", "--request-id", "dispatch-claim"],
+        ["jobs", "checkpoint", "dispatch", "1", now.clone(), "1", "approved", "--request-id", "dispatch-step"],
+    ]
+    for request in setup {
+        if !rpc(scope_id, leader, request).ok { return [] }
+    }
+    let batch = order_batch("42", "books")
+    batch.require("orders/dispatch", .Some(StoredValue.text("accepted")))
+    batch.delete("orders/dispatch")
+    let finish: Vec<str> = [
+        "jobs", "finish", "dispatch", "1", now.clone(), "succeeded", "sent", std.json.encode(batch),
+        "--request-id", "dispatch-finish",
+    ]
+    {
+        let fd = std.sys.Net.connect(address(leader)?, .Some(std.os.Timespec { sec: 1, nsec: 0 }))?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let frame = std.json.encode(Request { scope_id: scope_id.clone(), args: finish.clone() })
+        send_frame(fd, frame, std.sys.Clock.now() + 1000000000)?
+    }
+    for _ in 0..50 {
+        let visible = routed(scope_id, observer, ["store", "get", "orders/42"])
+        if visible.ok && visible.body == "accepted" { return move finish }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    []
 }
 
 fn demo(check: bool) -> Reply
@@ -141,8 +178,8 @@ fn demo(check: bool) -> Reply
     let saved = demo_application(root, c.peer) ?? failure("application or owned blob RPC failed")
     if !saved.ok { return saved }
     if !demo_sees(b, a, "alive") { return failure("SWIM did not discover alpha") }
-    let order = pack(scope_id, b.peer, ["pack", "42", "books"])
-    if !order.ok { return order }
+    let finish = unconfirmed_order(scope_id, a.peer, b.peer)?
+    if finish.is_empty() { return failure("unconfirmed workflow did not publish its successor") }
     std.sys.Process.kill(alpha.pid().to_u64(), 9)?
     let deadline = std.sys.Clock.now() + 8000000000
     while std.sys.Clock.now() < deadline {
@@ -156,6 +193,15 @@ fn demo(check: bool) -> Reply
         if !retry.ok || retry.body != initial.body { return failure("lost request receipt") }
         let updated = routed(scope_id, c.peer, ["store", "put", "demo", "recovered", "--request-id", "after"])
         if !updated.ok { return updated }
+        let completed = routed(scope_id, c.peer, finish)
+        if !completed.ok { return completed }
+        let parent = routed(scope_id, b.peer, ["jobs", "show", "dispatch"])
+        let .Ok(dispatch) = try std.json.decode<Job>(parent.body) else { return failure("lost parent job") }
+        if !parent.ok || parent.body != completed.body || dispatch.state != "succeeded" ||
+            dispatch.checkpoint != .Some(JobStep { number: 1, output: "approved" }) ||
+            routed(scope_id, b.peer, ["store", "get", "orders/dispatch"]).ok {
+            return failure("inconsistent workflow after election")
+        }
         let worked = worker(scope_id, b.peer, ["worker", "--name", "beta", "--once"])
         if !worked.ok { return worked }
         let job = routed(scope_id, c.peer, ["jobs", "show", "42"])

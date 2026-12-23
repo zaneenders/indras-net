@@ -132,7 +132,7 @@ test "transport: truncated and reset connections fail without waiting for the re
 }
 
 test "transport: a stalled reply cannot block a healthy reader or extend its own deadline" {
-    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    provide { MemoryReplica, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
         std.sim.SimDisk, std.sys.SimFs, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
         let n = fixture_node(discovery_fixture("7001", false))
         let swim = open_swim(n.config)?
@@ -141,7 +141,7 @@ test "transport: a stalled reply cannot block a healthy reader or extend its own
         defer std.sync.Channel.close_drain(move queue) { move work =>
             match move work { .Request { fd, .. } => std.sys.Net.close_quiet(move fd) }
         }
-        let commands: Vec<str> = []
+        let commands: Vec<Vec<str>> = []
         let clients = Vec.new_linear<std.os.Fd>()
         defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
         let addr = std.sys.SocketAddr.localhost(7001)

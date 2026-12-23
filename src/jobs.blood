@@ -26,8 +26,13 @@ pub struct Attempt {
     pub outcome: str, pub result: str,
 }
 
+@derive(std.Json, Eq)
+pub struct JobStep { pub number: u64, pub output: str }
+
 @derive(std.Json)
 pub struct Job {
+    pub checkpoint: Option<JobStep>,
+    pub pruned: bool,
     pub submission: Submission,
     pub state: str,
     pub attempts: u64,
@@ -169,7 +174,7 @@ fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
     depth.for_each { queue, count => s.queue_depths.insert(queue.clone(), count) }
     for job in jobs {
         s.jobs.save(Job {
-            submission: job.clone(), state: "queued", attempts: 0, eligibleAt: job.notBefore,
+            checkpoint: .None, pruned: false, submission: job.clone(), state: "queued", attempts: 0, eligibleAt: job.notBefore,
             revision: 0, expiresAt: 0, deadline: 0, stage: 0, progress: 0, lastAdvancedAt: .None, history: [],
         })
     }
@@ -184,6 +189,20 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
         }
         s.queue_limits.insert(args[2].clone(), limit)
         return success("$limit")
+    }
+    if args[1] == "prune" && args.len() == 4 {
+        let .Some(expected) = job_number(args[3]) else { return failure("Invalid job attempt") }
+        let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
+        if job.attempts != expected { return failure("Stale attempt") }
+        if active_job(job) { return failure("Job still active") }
+        // Retain the ID and final status. Reusing an ID could make an old
+        // completion or a delayed enqueue apply to a different job.
+        job.pruned = true
+        job.submission.input = ""
+        job.checkpoint = .None
+        job.history = []
+        s.jobs.save(move job)
+        return success("pruned")
     }
     if args[1] == "cancel" && args.len() == 4 {
         let .Some(now) = job_number(args[3]) else { return failure("Invalid time") }
@@ -249,6 +268,30 @@ fn retry_delay(job: Job) -> u64 {
     delay
 }
 
+priv fn advances(job: Job, stage: u8, progress: u64) -> bool {
+    job.lastAdvancedAt.is_none() || stage > job.stage || (stage == job.stage && progress > job.progress)
+}
+
+// Check both the old grant and any shorter window a claim or renewal would
+// issue. Only use time recorded in the log, including during recovery.
+priv fn stale_delivery(s: State, args: Vec<str>, at: u64) -> bool {
+    if args.len() < 6 { return false }
+    let .Some(sampled) = job_number(args[4]) else { return false }
+    if sampled > at { return true }
+    let .Some(job) = s.jobs.get_view(args[2]) else { return false }
+    if args[1] == "claim" {
+        return at >= job_deadline(sampled, std.num.min(LEASE_MS, job.submission.attemptPolicy.initial_ms()))
+    }
+    if args[1] == "expire" || job.state != "running" { return false }
+    if at >= job.expiresAt { return true }
+    if args[1] != "renew" || args.len() != 8 { return false }
+    let .Some(progress) = job_number(args[6]) else { return false }
+    let parsed: Option<u8> = try std.num.parse_u8(args[7])
+    let .Some(stage) = parsed else { return false }
+    let .Some(window) = job.submission.attemptPolicy.stall_ms(stage) else { return false }
+    advances(job, stage, progress) && at >= job_deadline(sampled, window)
+}
+
 fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
     let op = args[1]
     if op == "claim" && args.len() == 6 {
@@ -274,6 +317,19 @@ fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
     if job.state != "running" { return failure("No active lease") }
     let i = job.history.len() - 1
     if now < (job.lastAdvancedAt ?? job.history[i].startedAt) { return failure("Stale time") }
+    if op == "checkpoint" && args.len() == 7 {
+        if now >= job.expiresAt { return failure("Stale lease") }
+        let number = job_number(args[5]) ?? 0
+        if number == 0 || args[6].len() > JOB_RESULT_BYTES { return failure("Invalid job checkpoint") }
+        let step = JobStep { number, output: args[6].clone() }
+        if job.checkpoint is .Some(previous) {
+            if previous == step { return success(std.json.encode(job)) }
+            if number <= previous.number { return failure("Stale job checkpoint") }
+        }
+        // Saving output never extends a lease or claims progress.
+        job.checkpoint = .Some(move step)
+        return success(std.json.encode(job))
+    }
     if op == "renew" || op == "expire" {
         let .Some(revision) = job_number(args[5]) else { return failure("Invalid lease revision") }
         if revision != job.revision { return failure("Stale lease") }
@@ -287,7 +343,7 @@ fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
             let parsed: Option<u8> = try std.num.parse_u8(args[7])
             let .Some(stage) = parsed else { return failure("Invalid stage") }
             let .Some(window) = job.submission.attemptPolicy.stall_ms(stage) else { return failure("Invalid stage") }
-            advanced = job.lastAdvancedAt.is_none() || stage > job.stage || (stage == job.stage && progress > job.progress)
+            advanced = advances(job, stage, progress)
             if advanced {
                 job.stage = stage
                 job.progress = progress

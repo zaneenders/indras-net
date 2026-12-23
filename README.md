@@ -11,8 +11,10 @@ blood check && blood lint src examples/workspace/src && blood test
 blood test --release --skip-tag deterministic && blood test --engine vm --tag deterministic
 # Run the property tests across 64 seeds.
 blood test -k "verification:" --seeds 64
-# Vary the schedule for long-running workers and racing claims.
-blood test --engine vm -k "long attempts" -k "racing claims" --seeds 64
+# Exercise delayed grants, lost replies, leader changes and receipt eviction.
+blood test -k "verification: lease" -k "verification: evicted" --seeds 128
+# Vary worker scheduling, claim races and lost completion replies.
+blood test --engine vm -k "long attempts" -k "racing claims" -k "lost atomic finish" --seeds 64
 # Check required membership transitions and invariants.
 blood test -k "coverage:"
 # Explore elections, check linearizability and simulate crashes.
@@ -21,7 +23,7 @@ blood test src/verification
 blood bench --samples 10
 # Check cluster failover, application reads, owned files, jobs and retries.
 ./indra demo --check
-# Run a Blood client through interrupted restore, concurrent edits and job execution.
+# Restart a worker from its saved step and commit a repeat edit with job completion.
 blood run workspace.main -- ./indra
 # Stream 4 GiB plus one byte through the application socket. Allow 9 GiB of temporary space.
 blood run --release workspace.main -- ./indra --large-media
@@ -30,13 +32,14 @@ blood run --release workspace.main -- ./indra --large-media
 # Inspect voters, services and application state in the second terminal.
 ./indra monitor --json
 ./indra discovery
-# Receipts retain up to 4096 requests within a 16 MiB budget, always keeping the newest.
+# Reuse the same request ID to recover the original result after retries or restart.
 ./indra store put greeting hello --request-id welcome
+# Store keys can use up to 65,534 bytes.
 ./indra store get greeting
 # Read up to 100 keys together, or scan a half-open key range.
 ./indra store values '["greeting","missing"]'
 ./indra store scan g h 20
-# Use consecutive sequence numbers starting at 1 to prevent replay after receipt eviction.
+# Use consecutive sequence numbers starting at 1 to bound stored retry history.
 ./indra store put greeting hello --session demo-client --sequence 1
 # Limit simultaneous packing leases.
 ./indra jobs limit pack 2 --request-id pack-limit
@@ -46,6 +49,8 @@ blood run --release workspace.main -- ./indra --large-media
 ./indra jobs show 42
 # List failed jobs in the packing queue.
 ./indra jobs dead --queue pack
+# Prune a terminal job after one attempt, retaining its ID and status.
+./indra jobs prune 42 1 --request-id prune-42
 # Upload a file, verify a shared download and save a replicated blob.
 ./indra setu send README.md --peer beta
 ./indra setu get README.md --peer beta --output /tmp/indra-readme
@@ -64,4 +69,6 @@ mkdir -p -m 700 "$HOME/.local/state/indra-blood/run"
 ./indra store transfer 127.0.0.1:7332
 # Remove one or more voters in a single change.
 ./indra store drop-node 127.0.0.1:7332 --request-id remove-beta
+# Compact and verify the local KV database with its daemon stopped.
+./indra storage compact
 ```

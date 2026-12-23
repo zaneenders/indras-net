@@ -1,7 +1,7 @@
 namespace indra
 
 test "storage: disk full while creating the first WAL segment allows an in-place retry" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)
@@ -30,7 +30,7 @@ test "storage: disk full while creating the first WAL segment allows an in-place
 
 test "storage: torn WAL writes and failed file syncs preserve the published head and allow retry" {
     for fault in 0..4 {
-        provide { std.sim.SimDisk, std.sys.SimFs } {
+        provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
             let c = discovery_fixture("7001", false)
             create_replica(c)?
             let n = fixture_node(c)
@@ -83,7 +83,7 @@ priv fn submit_claim(mut n: Node) needs { std.sys.Fs } fails { std.sys.IoError }
     persist(mut n)?
 }
 
-priv layer ClaimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+priv layer ClaimCuts: std.sim.CutSweepTarget needs { ReplicaStore, std.sys.Fs, std.sim.Disk } {
     // Only a completed publication promises the client a durable claim.
     let published: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
 
@@ -137,14 +137,14 @@ priv layer ClaimCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } 
 }
 
 test "storage: losing a claim acknowledgement at any WAL publication step grants a single lease on retry" {
-    provide { std.sim.SimDisk, std.sys.SimFs, ClaimCuts } {
+    provide { std.sim.SimDisk, std.sys.SimFs, MemoryReplica, ClaimCuts } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.passed()
     }
 }
 
-priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+priv layer CheckpointCuts: std.sim.CutSweepTarget needs { ReplicaStore, std.sys.Fs, std.sim.Disk } {
     fn setup() fails { std.sys.IoError } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
@@ -207,7 +207,7 @@ priv layer CheckpointCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Di
 }
 
 test "storage: every cut around checkpoint publication retains the acknowledged suffix" {
-    provide { std.sim.SimDisk, std.sys.SimFs, CheckpointCuts } {
+    provide { std.sim.SimDisk, std.sys.SimFs, MemoryReplica, CheckpointCuts } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0 && sweep.checks() > sweep.edges() * 2
@@ -215,7 +215,7 @@ test "storage: every cut around checkpoint publication retains the acknowledged 
     }
 }
 
-priv layer InstallCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk } {
+priv layer InstallCuts: std.sim.CutSweepTarget needs { ReplicaStore, std.sys.Fs, std.sim.Disk } {
     let acknowledged: std.cell.Cell<bool> = std.cell.Cell.new<bool>(false)
 
     fn setup() fails { std.sys.IoError } {
@@ -282,7 +282,7 @@ priv layer InstallCuts: std.sim.CutSweepTarget needs { std.sys.Fs, std.sim.Disk 
 }
 
 test "storage: every crash during snapshot receipt keeps an entire committed generation" {
-    provide { std.sim.SimDisk, std.sys.SimFs, InstallCuts } {
+    provide { std.sim.SimDisk, std.sys.SimFs, MemoryReplica, InstallCuts } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.passed()

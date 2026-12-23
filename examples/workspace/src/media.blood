@@ -45,11 +45,13 @@ priv fn upload_media(client: indra.Client, chunks: u64)
     let _ = client.commit(publish, .Id("publish-video"))?
 }
 
-priv layer Download(path: str): indra.JobHandler needs { indra.SocketDial, std.sys.Fs, std.sys.Clock, std.sys.Net } {
+priv layer Download(path: str): indra.JobHandler needs { indra.SocketDial, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
     fn run(context: indra.JobContext) -> indra.JobOutcome {
         let .Ok(ref) = try std.json.decode<indra.OwnedBlobRef>(context.input) else { return .Permanent("invalid-reference") }
         let received = try context.client.owned_get(ref, path) { at => context.report(1, at) }
         if received.is_err() { return .Retryable("download") }
+        let step = indra.JobStep { number: 1, output: ref.sha256.clone() }
+        if (try context.save_step(step)).is_err() { return .Retryable("save-receipt") }
         if !context.report(7, ref.byte_count) { return .Retryable("lease-lost") }
         .Succeeded(ref.sha256.clone())
     }
@@ -67,6 +69,7 @@ priv fn download_media(client: indra.Client, path: str)
     let results = provide { Download(path) } { worker.poll()? }
     let .Some(job) = client.job_status(worker.definition, "media-1")? else { fail Check { reason: "lost media job" } }
     if results.len() != 1 || results[0].is_err() || job.state != "succeeded" || job.stage != 7 || job.history.is_empty() ||
+        job.checkpoint != .Some(indra.JobStep { number: 1, output: ref.sha256.clone() }) ||
         job.progress != ref.byte_count || job.history[0].result != ref.sha256 || std.sys.Fs.stat(path)?.len != ref.byte_count {
         fail Check { reason: "incorrect media download or progress" }
     }

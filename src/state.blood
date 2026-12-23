@@ -6,6 +6,16 @@ const RECEIPT_BYTES: u64 = 16777216
 @derive(std.Json)
 struct Receipt { command: str, reply: Reply }
 
+// The hot ring keeps exact commands. After eviction, keep just their
+// fingerprints and original outcomes, including failed preconditions.
+@derive(std.Json)
+priv struct ArchivedReceipt { digest: str, reply: Reply }
+
+priv fn archived_reply(saved: ArchivedReceipt, command: str) -> Reply {
+    if saved.digest != file_digest(command) { return failure(REQUEST_CONFLICT) }
+    saved.reply.clone()
+}
+
 @derive(std.Json)
 struct PendingMembership { key: ChangeKey, target: Vec<str> }
 
@@ -20,6 +30,7 @@ pub struct State {
     queue_limits: Map<str, u64>,
     queue_leases: Map<str, u64>,
     receipts: Map<str, Receipt>,
+    archive: Map<str, ArchivedReceipt>,
     pending_change: Option<PendingMembership>,
     receipt_ids: Vec<str>,
     receipt_front: u64,
@@ -36,7 +47,7 @@ pub fn new_state() -> State {
         jobs: JobStore.new(),
         queue_depths: Map.new(),
         sessions: Map.new(), queue_limits: Map.new(), queue_leases: Map.new(),
-        receipts: Map.new(), pending_change: .None,
+        receipts: Map.new(), archive: Map.new(), pending_change: .None,
         receipt_ids: [], receipt_front: 0, receipt_bytes: 0,
         leases: 0,
         revision: 0,
@@ -48,7 +59,7 @@ pub fn is_write(args: Vec<str>) -> bool {
     let op = args[1]
     if args[0] == "catalog" { return op == "put" }
     if args[0] == "jobs" {
-        return op == "limit" || op == "cancel" || op == "enqueue" || op == "claim" || op == "renew" || op == "finish" || op == "expire"
+        return op == "limit" || op == "prune" || op == "cancel" || op == "enqueue" || op == "claim" || op == "checkpoint" || op == "renew" || op == "finish" || op == "expire"
     }
     args[0] == "store" &&
         (op == "put" || op == "delete" || op == "batch")
@@ -81,10 +92,13 @@ priv fn read_state(s: State, args: Vec<str>, scope_id: str, image: [u8]) -> Repl
     success(value.body)
 }
 
-priv fn write_state(mut s: State, args: Vec<str>, id: str, image: [u8]) -> Reply fails { ValueUnavailable } {
-    if args[0] == "jobs" { return write_job(mut s, args) }
+priv fn write_state(mut s: State, args: Vec<str>, id: str, input: Option<StoreBatch>, image: [u8]) -> Reply fails { ValueUnavailable } {
+    if args[0] == "jobs" {
+        if args.len() == 8 && args[1] == "finish" { return finish_batch(mut s, args, input, image)? }
+        return write_job(mut s, args)
+    }
     if args[0] == "catalog" {
-        if args.len() != 4 { return failure("Expected catalog put DIGEST COPIES") }
+        if args.len() != 4 || args[2].len() >= kv.MAX_KEY_LEN { return failure("Expected catalog put DIGEST COPIES") }
         let copies = std.num.parse_u64(args[3]) ?? 0
         if copies == 0 { return failure("Expected a positive copy count") }
         let desired = std.num.max(copies, s.catalog.get_cloned(args[2]) ?? 0)
@@ -94,8 +108,10 @@ priv fn write_state(mut s: State, args: Vec<str>, id: str, image: [u8]) -> Reply
     let receipt = "index=${s.revision} request_id=$id"
     if args[1] == "batch" {
         if args.len() != 3 { return failure("Expected store batch JSON") }
-        return write_batch(mut s, args[2], receipt, image)?
+        let .Some(batch) = input else { return failure("Invalid batch") }
+        return write_batch(mut s, batch, receipt, image)?
     }
+    if args.len() >= 3 && args[2].len() >= kv.MAX_KEY_LEN { return failure("Key too large") }
     if args[1] == "delete" {
         if args.len() != 3 { return failure("Expected store delete KEY") }
         let removed = s.data.delete(args[2])
@@ -121,17 +137,23 @@ priv fn write_state(mut s: State, args: Vec<str>, id: str, image: [u8]) -> Reply
 // command logic with bytes borrowed from their immutable checkpoint.
 pub fn apply(mut s: State, args: Vec<str>) -> Reply {
     if !is_write(args) { return read_state(s, args, "", b"") }
-    apply_write(mut s, args, b"") ?? failure(VALUE_UNAVAILABLE)
+    apply_write(mut s, args, command_batch(args), .None, b"") ?? failure(VALUE_UNAVAILABLE)
+}
+
+priv fn request_suffix(args: Vec<str>) -> (u64, bool) {
+    let n = args.len()
+    let end = if n >= 5 && args[n - 1] == "--json" &&
+        (args[n - 3] == "--request-id" || args[n - 3] == "--sequence") { n - 1 } else { n }
+    (end, end >= 6 && args[end - 4] == "--session" && args[end - 2] == "--sequence")
 }
 
 // The same command stream must produce the same receipts on replay, including
 // failed preconditions. A storage fault must never become a recorded outcome.
-priv fn apply_write(mut s: State, args: Vec<str>, image: [u8]) -> Reply fails { ValueUnavailable } {
+priv fn apply_write(mut s: State, args: Vec<str>, batch: Option<StoreBatch>, arrival: Option<u64>, image: [u8])
+    -> Reply fails { ValueUnavailable } {
     let n = args.len()
     if n < 4 { return failure("Expected --request-id ID") }
-    let end = if n >= 5 && args[n - 1] == "--json" &&
-        (args[n - 3] == "--request-id" || args[n - 3] == "--sequence") { n - 1 } else { n }
-    let sequenced = end >= 6 && args[end - 4] == "--session" && args[end - 2] == "--sequence"
+    let (end, sequenced) = request_suffix(args)
     let id = args[end - 1].clone()
     let cut = end - 2
     let seq = 0u64
@@ -158,7 +180,8 @@ priv fn apply_write(mut s: State, args: Vec<str>, image: [u8]) -> Reply fails { 
     let prior = s.revision
     errdefer { s.revision = prior }
     s.revision = prior + 1
-    let reply = write_state(mut s, operation, id, image)?
+    let reply = if arrival is .Some(at) && stale_delivery(s, operation, at) { failure("Stale lease") }
+        else { write_state(mut s, operation, id, batch, image)? }
     if sequenced { s.sessions.insert(args[cut + 1].clone(), seq) }
     save_result(mut s, id, move command, move reply)
 }
@@ -166,12 +189,17 @@ priv fn apply_write(mut s: State, args: Vec<str>, image: [u8]) -> Reply fails { 
 const REQUEST_CONFLICT: str = "Request ID already used for a different command"
 
 fn saved_result(s: State, id: str, command: str) -> Option<Reply> {
-    let .Some(saved) = s.receipts.get_view(id) else { return .None }
-    if saved.command != command { return .Some(failure(REQUEST_CONFLICT)) }
-    .Some(saved.reply.clone())
+    if s.receipts.get_view(id) is .Some(saved) {
+        if saved.command != command { return .Some(failure(REQUEST_CONFLICT)) }
+        return .Some(saved.reply.clone())
+    }
+    if s.archive.is_empty() || id.starts_with("session:") { return .None }
+    let .Some(old) = s.archive.get_view(file_digest(id)) else { return .None }
+    .Some(archived_reply(old, command))
 }
 
-// Ordinary writes and membership changes share a bounded receipt namespace.
+// Session high-water marks fence evicted sequence numbers. Ordinary writes
+// and membership changes share one durable request ID namespace.
 fn save_result(mut s: State, id: str, move command: str, move reply: Reply) -> Reply {
     let cost = id.len() + command.len() + reply.body.len()
     while s.receipts.len() > 0 && (s.receipts.len() >= RECEIPT_LIMIT || s.receipt_bytes + cost > RECEIPT_BYTES) {
@@ -179,6 +207,9 @@ fn save_result(mut s: State, id: str, move command: str, move reply: Reply) -> R
         s.receipt_front = (s.receipt_front + 1) % RECEIPT_LIMIT
         let .Some(old) = s.receipts.remove(key) else { continue }
         s.receipt_bytes = s.receipt_bytes - key.len() - old.command.len() - old.reply.body.len()
+        if !key.starts_with("session:") {
+            s.archive.insert(file_digest(key), ArchivedReceipt { digest: file_digest(old.command), reply: move old.reply })
+        }
     }
     let tail = (s.receipt_front + s.receipts.len()) % RECEIPT_LIMIT
     if tail == s.receipt_ids.len() { s.receipt_ids.push(id.clone()) }

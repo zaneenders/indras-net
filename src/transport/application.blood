@@ -47,7 +47,7 @@ priv fn accepts_application(args: Vec<str>) -> bool {
         return op == "get" || op == "values" || op == "scan" || op == "batch" || op == "put" || op == "delete"
     }
     args[0] == "jobs" && (op == "time" || op == "page" || op == "show" || op == "next" || op == "enqueue" ||
-        op == "claim" || op == "renew" || op == "finish" || op == "expire" || op == "cancel")
+        op == "claim" || op == "checkpoint" || op == "renew" || op == "finish" || op == "expire" || op == "prune" || op == "cancel")
 }
 
 priv fn application_dispatch(id: ApplicationIdentity, message: ApplicationRequest) -> Reply

@@ -25,7 +25,7 @@ test "review: an unadmitted replacement cannot elect a leader missing a committe
 }
 
 test "review: a lagging voter makes progress across checkpoints" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "leader", "")?

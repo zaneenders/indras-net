@@ -135,7 +135,7 @@ fn publish_generation(mut n: Node, move prepared: Prepared) needs { std.sys.Fs }
 }
 
 
-fn recover(mut n: Node) -> Reply needs { std.sys.Fs }
+fn recover(mut n: Node) -> Reply needs { ReplicaStore, std.sys.Fs }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let path = std.path.join(n.config.directory, "raft.json")
     if !std.sys.Fs.exists(path)? { return failure("missing replica state, restore from backup") }
@@ -148,14 +148,13 @@ fn recover(mut n: Node) -> Reply needs { std.sys.Fs }
     n.journal = new_journal()
     n.state = new_state()
     let r = replica_raft(n.config)
+    let image = if head.base == 0 { std.ReadMap.empty() } else { map_checkpoint(segment_path(n.config, head.base, 0))? }
+    defer { std.ReadMap.close(move image) ?? () }
     if head.base > 0 {
-        let image = map_checkpoint(segment_path(n.config, head.base, 0))?
-        defer { std.ReadMap.close(move image) ?? () }
         if !std.bytes.is_valid_utf8(image.view_of()) { return failure("invalid checkpoint text") }
-        let snap = decode_checkpoint(image.view_of())?
-        if !valid_snapshot(snap, head.base, r.initial, head.term) { return failure("wrong checkpoint") }
-        r.base = move snap.base
-        n.state = move snap.state
+        let field = std.json.Cursor.new(image.view_of()).field("base")?
+        r.base = std.json.decode_bytes<Base>(field.raw()?)?
+        if r.base.index != head.base || !raft_valid_base(r.base, r.initial, head.term) { return failure("wrong checkpoint") }
         n.journal.digest = file_digest(image.view_of())
         n.journal.snapshot_id = n.journal.digest.clone()
         n.journal.snapshot_bytes = image.len()
@@ -190,6 +189,16 @@ fn recover(mut n: Node) -> Reply needs { std.sys.Fs }
     n.raft = raft_load(raft_save(r))?
     n.raft.saved = n.raft.log.len()
     n.applied = head.base
+    // A matching store proves that this exact checkpoint was already
+    // materialized. The full image and journal checksums above still apply.
+    if !ReplicaStore.resume(mut n)? {
+        if head.base > 0 {
+            let snap = decode_checkpoint(image.view_of())?
+            if !valid_snapshot(snap, head.base, n.raft.initial, head.term) { return failure("wrong checkpoint") }
+            n.state = move snap.state
+        }
+        ReplicaStore.restore(mut n)?
+    }
     let _ = replay(mut n)?
     std.sys.Fs.remove(pinned_snapshot(n.config)) ?? ()
     std.sys.Fs.remove(incoming_path(n.config)) ?? ()

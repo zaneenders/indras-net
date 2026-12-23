@@ -14,7 +14,7 @@ test "admission waits until the learner has every entry before the joint configu
 }
 
 test "crash: a lost joint append can be recovered before the first two-voter election" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { MemoryReplica, std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let source = demo_config(tmp.path(), "founder", "")?

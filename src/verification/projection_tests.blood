@@ -1,0 +1,88 @@
+namespace indra
+
+// Compare the same command stream against the public state machine and the
+// on-disk replica. Reopening between groups also exercises receipt recovery.
+priv fn mixed_command(mut t: std.Tape, model: State, i: u64) -> Vec<str> fails { std.json.Bad } {
+    let id = "j${t.pick(4)}"
+    let request = "r$i"
+    let key = "key/${t.pick(5)}"
+    let op = t.pick(10)
+    if op == 0 { return ["store", "put", key, "v$i", "--request-id", request] }
+    if op == 1 { return ["store", "delete", key, "--request-id", request] }
+    if op == 2 { return ["jobs", "limit", "pack", "${1 + t.pick(3)}", "--request-id", request] }
+    if op == 3 { return ["catalog", "put", key, "${1 + t.pick(5)}", "--request-id", request] }
+    if op == 4 {
+        let batch = StoreBatch.new()
+        if t.pick(2) == 1 { batch.require(key, .None) }
+        batch.put(key, StoredValue.text("one"))
+        batch.put("$key\0", StoredValue.text("two"))
+        if t.pick(2) == 1 { batch.delete(key) }
+        return ["store", "batch", std.json.encode(batch), "--request-id", request]
+    }
+    let .Some(job) = model.jobs.get_view(id) else { return order_request(id, "text") }
+    if op == 5 || !active_job(job) {
+        if op == 6 { return ["jobs", "prune", id, "${job.attempts}", "--request-id", request] }
+        let order = order_request(id, "replacement")
+        order[4] = request
+        return order
+    }
+    if op == 7 { return ["jobs", "cancel", id, "$i", "--request-id", request] }
+    if job.state == "queued" { return ["jobs", "claim", id, "0", "$i", "worker", "--request-id", request] }
+    if op == 8 { return ["jobs", "checkpoint", id, "1", "$i", "$i", "done", "--request-id", request] }
+    repeat_finish(id, 1, i, "accepted", request)?
+}
+
+priv fn matches_replica(n: Node, model: State) -> bool needs { ReplicaStore } {
+    if !valid_job_counts(n.state) || model.leases != n.state.leases || model.catalog != n.state.catalog ||
+        model.queue_limits != n.state.queue_limits || model.queue_depths != n.state.queue_depths ||
+        model.data_generation != n.state.data_generation || model.receipt_bytes != n.state.receipt_bytes ||
+        model.receipts.len() != n.state.receipts.len() || !n.state.data.rows.is_empty() { return false }
+    let queries: Vec<Vec<str>> = [
+        ["store", "scan", "", "z", "100"], ["jobs", "page", "pack", "", "100"],
+        ["jobs", "list", "--queue", "pack"], ["jobs", "next", "pack", "packing-slip", "2", "100", "3"],
+    ]
+    for args in queries {
+        let memory = read_state(model, args, binding(n.config), b"")
+        let disk = ReplicaStore.query(n, args)
+        if !memory.ok || !disk.ok || memory.body != disk.body { return false }
+    }
+    true
+}
+
+priv fn mixed_recovery(mut t: std.Tape) -> bool needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = discovery_fixture("7001", false)
+    create_replica(c)?
+    let path = "${c.directory}/state.kv"
+    let model = new_state()
+    let commands: Vec<Vec<str>> = []
+    for round in 0..3 {
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            if !recover(mut n)?.ok || !matches_replica(n, model) { return false }
+            raft_elect(mut n.raft)
+            persist(mut n)?
+            let _ = replay(mut n)?
+            for _ in 0..16 {
+                let args = if !commands.is_empty() && t.pick(6) == 0 { commands[t.pick(commands.len())].clone() }
+                    else { mixed_command(mut t, model, n.applied)? }
+                model.revision = n.applied
+                let expected = apply(mut model, args)
+                let actual = disk_submit(mut n, args)?
+                if expected.ok != actual.ok || expected.body != actual.body { return false }
+                commands.push(move args)
+            }
+            if !matches_replica(n, model) { return false }
+        }
+        std.sim.Disk.crash(t.pick(1000))
+        if round == 1 { std.sys.Fs.remove_tree(path)? }
+    }
+    true
+}
+
+test "verification: KV and in-memory commands agree across restarts, retries and lost projections" (seed: u64) {
+    verify.property(name: "replica store", seed: seed, trials: 4u64, shrink_replays: 32u64) { mut t =>
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            mixed_recovery(mut t) ?? false
+        }
+    }
+}

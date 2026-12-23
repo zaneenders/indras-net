@@ -4,5 +4,6 @@ Package {
     version: "0.1.0"
     entry: "indra.main"
     ffi: Ffi {}
+    deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

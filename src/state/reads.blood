@@ -18,7 +18,11 @@ priv struct StatePageFull {}
 priv fn StateRows.append(mut rows: StateRows, key: str, cell: ValueCell, limit: u64, image: [u8])
     fails { StatePageFull, ValueUnavailable } {
     if rows.entries.len() == limit { fail StatePageFull {} }
-    let entry = StateEntry { key: key.clone(), value: cell.resolve(image)? }
+    rows.add(key, cell.resolve(image)?)?
+}
+
+fn StateRows.add(mut rows: StateRows, key: str, move value: StoredValue) fails { StatePageFull } {
+    let entry = StateEntry { key: key.clone(), value: move value }
     let scratch: [u8; 1] = [0u8; 1]
     let size = 0u64
     std.Json.to_json(entry, mut scratch, mut size)
@@ -27,26 +31,36 @@ priv fn StateRows.append(mut rows: StateRows, key: str, cell: ValueCell, limit: 
     rows.bytes += size + 1
 }
 
-priv fn state_values(s: State, args: Vec<str>, image: [u8]) -> Reply {
-    if args.len() != 3 { return failure("invalidKeys") }
+priv struct ReadFailure { reason: str }
+
+priv fn requested_keys(args: Vec<str>) -> Vec<str> fails { ReadFailure } {
+    if args.len() != 3 { fail ReadFailure { reason: "invalidKeys" } }
     let input = std.json.Cursor.new(args[2])
     let count = 0u64
     let seen = Set.new<str>()
-    let rows = StateRows { entries: [], bytes: 0 }
+    let keys: Vec<str> = []
     loop {
-        let .Ok(next) = try input.next_elem() else { return failure("invalidKeys") }
+        let .Ok(next) = try input.next_elem() else { fail ReadFailure { reason: "invalidKeys" } }
         let .Some(item) = next else { break }
-        if count == STATE_READ_LIMIT { return failure("invalidLimit") }
+        if count == STATE_READ_LIMIT { fail ReadFailure { reason: "invalidLimit" } }
         count += 1
-        let .Ok(key) = try item.as_str() else { return failure("invalidKeys") }
-        if !seen.insert(key.clone()) { continue }
+        let .Ok(key) = try item.as_str() else { fail ReadFailure { reason: "invalidKeys" } }
+        if seen.insert(key.clone()) { keys.push(move key) }
+    }
+    if !input.at_end() { fail ReadFailure { reason: "invalidKeys" } }
+    keys
+}
+
+priv fn state_values(s: State, args: Vec<str>, image: [u8]) -> Reply {
+    let keys = try { requested_keys(args)? } catch { e => return failure(e.reason) }
+    let rows = StateRows { entries: [], bytes: 0 }
+    for key in keys {
         let .Some(value) = s.data.read(key) else { continue }
         try { rows.append(key, value, STATE_READ_LIMIT, image)? } catch {
             StatePageFull {} => return failure("batchTooLarge"),
             ValueUnavailable {} => return failure(VALUE_UNAVAILABLE),
         }
     }
-    if !input.at_end() { return failure("invalidKeys") }
     success(std.json.encode(rows.entries))
 }
 
@@ -59,21 +73,31 @@ priv fn cursor_matches(cursor: StateCursor, digest: str, lower: str, upper: str)
     cursor.queryDigest == digest && cursor.after >= lower && cursor.after < upper
 }
 
-priv fn state_scan(s: State, args: Vec<str>, scope_id: str, image: [u8]) -> Reply {
-    if args.len() != 5 && args.len() != 6 { return failure("invalidRange") }
+priv struct ScanRequest { lower: str, upper: str, limit: u64, digest: str }
+
+priv fn requested_scan(generation: u64, args: Vec<str>, scope_id: str) -> ScanRequest fails { ReadFailure } {
+    if args.len() != 5 && args.len() != 6 { fail ReadFailure { reason: "invalidRange" } }
     let lower = args[2]
     let upper = args[3]
-    if lower > upper { return failure("invalidRange") }
+    if lower > upper { fail ReadFailure { reason: "invalidRange" } }
     let limit = std.num.parse_u64(args[4]) ?? 0
-    if limit == 0 || limit > STATE_READ_LIMIT { return failure("invalidLimit") }
+    if limit == 0 || limit > STATE_READ_LIMIT { fail ReadFailure { reason: "invalidLimit" } }
     let digest = scan_digest(scope_id, lower, upper)
-    let start = std.Bound<str>.Included(lower.clone())
+    let start = lower.clone()
     if args.len() == 6 {
-        let .Ok(cursor) = try std.json.decode<StateCursor>(args[5]) else { return failure("invalidCursor") }
-        if !cursor_matches(cursor, digest, lower, upper) { return failure("invalidCursor") }
-        if cursor.generation != s.data_generation { return failure("snapshotChanged") }
-        start = std.Bound<str>.Excluded(move cursor.after)
+        let .Ok(cursor) = try std.json.decode<StateCursor>(args[5]) else { fail ReadFailure { reason: "invalidCursor" } }
+        if !cursor_matches(cursor, digest, lower, upper) { fail ReadFailure { reason: "invalidCursor" } }
+        if cursor.generation != generation { fail ReadFailure { reason: "snapshotChanged" } }
+        start = move cursor.after
+        start.push("\0")
     }
+    ScanRequest { lower: move start, upper: upper.clone(), limit, digest }
+}
+
+priv fn state_scan(s: State, args: Vec<str>, scope_id: str, image: [u8]) -> Reply {
+    let request = try { requested_scan(s.data_generation, args, scope_id)? } catch { e => return failure(e.reason) }
+    let ScanRequest { lower, upper, limit, digest } = move request
+    let start = std.Bound<str>.Included(move lower)
     let rows = StateRows { entries: [], bytes: 0 }
     let next: Option<StateCursor> = try {
         s.data.rows.for_each_range(start, std.Bound<str>.Excluded(upper.clone()),

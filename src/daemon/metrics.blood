@@ -17,8 +17,16 @@ fn record_write(mut stats: Timings, elapsed: u64, ok: bool) {
     stats.count = stats.count + 1
 }
 
+@derive(std.Json, Copy)
+pub struct KvMetrics {
+    pub applied: u64, pub rows: u64, pub terminal_jobs: u64,
+    pub memtable_bytes: u64, pub table_bytes: u64, pub blob_bytes: u64,
+    pub active_snapshots: u64, pub compaction_faults: u64,
+}
+
 @derive(std.Json)
 pub struct Metrics {
+    pub storage: Option<KvMetrics>,
     pub swim: SwimStats,
     pub write_count: u64, pub write_errors: u64,
     pub write_p50_us: u64, pub write_p95_us: u64, pub write_p99_us: u64,
@@ -33,7 +41,7 @@ fn percentile_us(sorted: Vec<u64>, percentile: u64) -> u64 {
     sorted[(sorted.len() * percentile - 1) / 100] / 1000
 }
 
-fn metrics(n: Node) -> Metrics {
+fn metrics(n: Node, storage: Option<KvMetrics>) -> Metrics {
     let samples = n.timings.writes.clone()
     samples.sort()
     let lag = Map.new<str, u64>()
@@ -43,7 +51,7 @@ fn metrics(n: Node) -> Metrics {
         }
     }
     Metrics {
-        swim: n.discovery.stats,
+        storage, swim: n.discovery.stats,
         write_count: n.timings.count, write_errors: n.timings.errors,
         write_p50_us: percentile_us(samples, 50), write_p95_us: percentile_us(samples, 95),
         write_p99_us: percentile_us(samples, 99), recovery_us: n.timings.recovery / 1000,

@@ -1,7 +1,7 @@
 namespace indra
 
 test "the journal byte budget can trigger an early checkpoint only at an applied boundary" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         let n = fixture_node(c)
         n.journal.size = CHECKPOINT_BYTES
@@ -20,7 +20,7 @@ test "the journal byte budget can trigger an early checkpoint only at an applied
 }
 
 test "spilled values survive writes racing capture, repeated checkpoints and restart" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)
@@ -87,7 +87,7 @@ test "spilled values survive writes racing capture, repeated checkpoints and res
 }
 
 test "a new install supersedes captures even when the worker opens its retired input late" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "replica", "")?
@@ -137,7 +137,7 @@ test "a new install supersedes captures even when the worker opens its retired i
 }
 
 test "a damaged pending checkpoint never replaces the last good generation or its suffix" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)
@@ -192,7 +192,7 @@ test "checkpoint spans reject bad bounds, unclaimed tails and inconsistent body 
 }
 
 test "unavailable values fail reads and stop conditional replay without consuming the session" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)

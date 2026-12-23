@@ -55,6 +55,7 @@ priv fn run(args: Vec<str>) -> Reply
     if !valid_config(config, path) { return failure("invalid config at $path") }
     if cmd[0] == "config" && (cmd.get(1) ?? "") == "check" { return success(std.json.encode(config)) }
     if cmd[0] == "configure" { return configure(path, mut config, cmd)? }
+    if cmd == ["storage", "compact"] { return compact_projection(config)? }
     if cmd[0] == "daemon" {
         if cmd.len() == 1 { return serve(config, path, std.sys.Env.var("INDRA_APPLICATION_SOCKET") ?? "")? }
         if cmd.len() != 3 || cmd[1] != "--application-socket" || !cmd[2].starts_with("/") {

@@ -1,9 +1,17 @@
 namespace workspace
 
-priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Clock, std.sys.Net } {
+priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Clock, std.sys.Net, std.sys.Random } {
     fn run(context: indra.JobContext) -> indra.JobOutcome {
         if !context.active() { return .Retryable("lost lease") }
-        let marker = "generated/${context.id}"
+        let .Some(step) = context.resume else {
+            if context.attempt != 1 { return .Permanent("missing saved step") }
+            let step = indra.JobStep { number: 1, output: "generated/${context.id}" }
+            if (try context.save_step(step)).is_err() { return .Retryable("save failed") }
+            // Interrupt this example after saving the step, before the edit.
+            return .Retryable("interrupted")
+        }
+        if step.number != 1 || step.output != "generated/${context.id}" { return .Permanent("invalid saved step") }
+        let marker = step.output
         let completed = indra.StoredValue.text(context.input)
         let generated = indra.StoreBatch.new()
         generated.require(marker, .None)
@@ -12,17 +20,7 @@ priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Cloc
         generated.put("tasks/today", indra.StoredValue.text(context.input))
         generated.put(marker, completed.clone())
         generated.delete("repeat/pending")
-        let id = indra.RequestID.Id("generate-${context.id}")
-        let result = try context.client.commit(generated, id)
-        match result {
-            .Ok(_) => .Succeeded(context.input.clone()),
-            .Err(.ConditionFailed) => {
-                let .Ok(value) = try context.client.value(marker) else { return .Retryable("unconfirmed") }
-                if value == .Some(completed) { return .Succeeded(context.input.clone()) }
-                .Permanent("rule changed")
-            },
-            .Err(_) => .Retryable("unconfirmed"),
-        }
+        .Commit { output: context.input.clone(), batch: move generated }
     }
 }
 
@@ -36,10 +34,28 @@ priv fn save(client: indra.Client) -> str
     batch.put("repeat/pending", indra.StoredValue.text("today"))
     batch.enqueue(indra.Submission {
         id: "today", queue: "repeat", name: "generate", version: 1, input: "morning",
-        maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000, notBefore: 0,
+        maximumAttempts: 3, initialRetryDelay: 0, maximumRetryDelay: 0, notBefore: 0,
         attemptPolicy: .FixedTimeout(15_000),
     })
     client.commit(batch, .Id("schedule"))?
+}
+
+priv fn repeat_worker(client: indra.Client, name: str) -> indra.Worker {
+    indra.Worker {
+        client: client.clone(), name: name.clone(), max_concurrent: 1,
+        definition: indra.JobDefinition { queue: "repeat", name: "generate", version: 1 },
+    }
+}
+
+priv fn interrupt_repeat(client: indra.Client)
+    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { indra.StateError, indra.JobError, Check } {
+    let worker = repeat_worker(client, "original")
+    let results = provide { RepeatWorker } { worker.poll()? }
+    if results.len() != 1 || !(results[0] is .Ok(.Finished { outcome: .Retryable("interrupted"), .. })) ||
+        client.value("tasks/today")?.is_some() {
+        fail Check { reason: "expected an interrupted first attempt with no edit" }
+    }
 }
 
 priv fn generate(client: indra.Client)
@@ -47,10 +63,7 @@ priv fn generate(client: indra.Client)
     fails { indra.StateError, indra.JobError, Check } {
     let before = client.scan("repeat/", "repeat/~", .None, 1)?
     if before.nextCursor.is_none() { fail Check { reason: "missing index" } }
-    let worker = indra.Worker {
-        client: client.clone(), name: "example", max_concurrent: 1,
-        definition: indra.JobDefinition { queue: "repeat", name: "generate", version: 1 },
-    }
+    let worker = repeat_worker(client, "replacement")
     let results = provide { RepeatWorker } { worker.poll()? }
     if results.len() != 1 || !(results[0] is .Ok(.Finished { outcome: .Succeeded(_), .. })) {
         fail Check { reason: "repeat job failed" }
@@ -59,8 +72,14 @@ priv fn generate(client: indra.Client)
     if !(page is .Err(.SnapshotChanged)) { fail Check { reason: "stale cursor accepted" } }
     if client.status()?.workers.len() != 1 { fail Check { reason: "missing worker registration" } }
     let jobs = client.jobs_page("repeat", "", 10)?
-    if jobs.entries.len() != 1 || jobs.entries[0].state != "succeeded" || jobs.entries[0].lastAdvancedAt.is_some() {
+    if jobs.entries.len() != 1 || jobs.entries[0].state != "succeeded" || jobs.entries[0].attempts != 2 ||
+        jobs.entries[0].lastAdvancedAt.is_some() || client.value("generated/today")? != .Some(indra.StoredValue.text("morning")) {
         fail Check { reason: "unexpected repeat job status" }
+    }
+    client.prune_job("today", 2, .Id("prune-today"))?
+    let .Some(job) = client.job_status(worker.definition, "today")? else { fail Check { reason: "missing terminal ID" } }
+    if !job.pruned || job.state != "succeeded" || job.checkpoint.is_some() || !job.history.is_empty() {
+        fail Check { reason: "unexpected retained job history" }
     }
 }
 
@@ -106,6 +125,7 @@ priv fn exercise(binary: str, chunks: u64)
         defer original.abort()
         let client = connect(root)?
         let saved = save(client)?
+        interrupt_repeat(client)?
         upload_media(client, chunks)?
         stage_checkpoint(client, items, digest)?
         saved
@@ -132,5 +152,5 @@ pub fn main()
     }
     let chunks = if args.len() == 2 { 4096u64 } else { 1u64 }
     provide { indra.LocalSockets, std.tasks.PoolTasks } { exercise(args[0], chunks)? }
-    std.sys.Stdio.eprintln("verified checkpoint recovery, archive restore, repeat jobs, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
+    std.sys.Stdio.eprintln("verified checkpoint recovery, archive restore, saved steps, atomic repeat edits, pruning, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
 }

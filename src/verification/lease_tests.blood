@@ -1,0 +1,267 @@
+namespace indra
+
+priv layer LeaseTestEnv = {
+    std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+    std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed, std.tasks.PoolTasks,
+}
+
+// A first delivery can arrive late even though the handler sampled the
+// leader's time before its lease expired. No other worker has polled yet.
+test "leases: a delayed first completion cannot commit edits or enqueue its successor" {
+    provide { LeaseTestEnv } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        provide { DiskReplica("${c.directory}/state.kv") } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert transact(mut n, order_request("today", "books"))?.ok
+            let start = transact(mut n, ["jobs", "time"])?.body
+            let claim = transact(mut n, ["jobs", "claim", "today", "0", start, "worker", "--request-id", "claim"])?
+            assert claim.ok
+            let expiry = std.json.decode<Job>(claim.body)?.expiresAt
+            std.sim.ClockCtrl.set_mono((expiry - 1) * 1000000)
+            let time = std.num.parse_u64(transact(mut n, ["jobs", "time"])?.body)?
+            let finish = repeat_finish("today", 1, time, "accepted", "late")?
+            std.sim.ClockCtrl.advance(708000000)
+            let result = transact(mut n, finish)?
+            assert !result.ok && result.body == "Stale lease"
+            assert !ReplicaStore.query(n, ["store", "get", "tasks/today"]).ok
+            assert ReplicaStore.query(n, ["store", "get", "orders/today"]).body == "accepted"
+            assert !ReplicaStore.query(n, ["jobs", "show", "next-today"]).ok
+            assert valid_job_counts(n.state)
+        }
+    }
+}
+
+priv fn delivery_schedule(mut t: std.Tape) -> bool
+    needs { ReplicaStore, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sim.ClockCtrl }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let c = discovery_fixture("7001", false)
+    create_replica(c)?
+    let n = fixture_node(c)
+    raft_elect(mut n.raft)
+    let start = 1 + t.pick(50000)
+    std.sim.ClockCtrl.set_mono(start * 1000000)
+    if !transact(mut n, order_request("j", "books"))?.ok { return false }
+    let claim: Vec<str> = ["jobs", "claim", "j", "0", "$start", "worker", "--request-id", "claim"]
+    let op = t.pick(5)
+    if op != 0 && !transact(mut n, claim)?.ok { return false }
+    let sampled = start + t.pick(9000)
+    let request: Vec<str> = if op == 0 { claim.clone() }
+        else if op == 1 { ["jobs", "renew", "j", "1", "$sampled", "1", "1", "1", "--request-id", "renew"] }
+        else if op == 2 { ["jobs", "checkpoint", "j", "1", "$sampled", "1", "saved", "--request-id", "step"] }
+        else if op == 3 { ["jobs", "finish", "j", "1", "$sampled", "succeeded", "done", "--request-id", "finish"] }
+        else { repeat_finish("j", 1, sampled, "accepted", "finish")? }
+    let delivery = start + 8999 + t.pick(3)
+    std.sim.ClockCtrl.set_mono(delivery * 1000000)
+    let before = std.json.encode(n.state.jobs)
+    let result = transact(mut n, request)?
+    if result.ok != (delivery < start + 9000) { return false }
+    if !result.ok && (result.body != "Stale lease" || std.json.encode(n.state.jobs) != before) { return false }
+    if n.state.jobs.contains("next-j") != (op == 4 && result.ok) { return false }
+    if n.state.data.read("tasks/j").is_some() != (op == 4 && result.ok) { return false }
+
+    // Replaying the committed log or a lost reply later must give the
+    // original answer, even when the receiving leader's clock has advanced.
+    let after = std.json.encode(n.state.jobs)
+    std.sim.ClockCtrl.advance(30000000000)
+    let reboot = fixture_node(c)
+    if !recover(mut reboot)?.ok { return false }
+    raft_elect(mut reboot.raft)
+    let duplicate = transact(mut reboot, request)?
+    duplicate.ok == result.ok && duplicate.body == result.body &&
+        std.json.encode(reboot.state.jobs) == after && valid_job_counts(reboot.state)
+}
+
+test "verification: lease delivery at the deadline is fenced and committed replies replay" (seed: u64) {
+    verify.property(name: "lease delivery", seed: seed, trials: 16u64, shrink_replays: 64u64) { mut t =>
+        provide { LeaseTestEnv, MemoryReplica } { delivery_schedule(mut t) ?? false }
+    }
+}
+
+test "leases: a leader requeues an abandoned attempt without worker traffic" {
+    provide { LeaseTestEnv, MemoryReplica } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        assert transact(mut n, order_request("orphan", "books"))?.ok
+        assert transact(mut n, ["jobs", "claim", "orphan", "0", "0", "worker", "--request-id", "start"])?.ok
+        std.sim.ClockCtrl.advance(9000000000)
+        tick(mut n)?
+        let .Some(job) = n.state.jobs.get_view("orphan") else { assert false; return }
+        assert job.state == "queued" && job.eligibleAt == 10000 && job.attempts == 1
+        assert job.history[0].outcome == "leaseExpired"
+        assert n.state.leases == 0 && n.state.queue_leases.is_empty() && valid_job_counts(n.state)
+    }
+}
+
+// A receives the completion, B may receive the entry without returning
+// its acknowledgment, then B and C elect a leader after the deadline.
+priv fn lease_handoff(mut t: std.Tape) -> bool
+    needs { ReplicaStore, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl } fails { std.json.Bad, std.sys.IoError } {
+    let a = fixture_node(discovery_fixture("7001", false))
+    let b = fixture_node(discovery_fixture("7002", false))
+    let c = fixture_node(discovery_fixture("7003", false))
+    let voters: Vec<str> = [a.raft.id.clone(), b.raft.id.clone(), c.raft.id.clone()]
+    a.raft = raft_new(replica_id(a.config), voters)
+    b.raft = raft_new(replica_id(b.config), voters)
+    c.raft = raft_new(replica_id(c.config), voters)
+    raft_elect(mut a.raft)
+    raft_exchange(mut a.raft, mut b.raft)?
+    let start = t.pick(10000)
+    std.sim.ClockCtrl.set_mono(start * 1000000)
+    let claim: Vec<str> = ["jobs", "claim", "j", "0", "$start", "worker", "--request-id", "claim"]
+    if raft_submit(mut a.raft, log_command(order_request("j", "books"))) != 2 ||
+        raft_submit(mut a.raft, log_command(claim)) != 3 { return false }
+    for _ in 0..2 {
+        raft_exchange(mut a.raft, mut b.raft)?
+        raft_exchange(mut a.raft, mut c.raft)?
+    }
+    if a.raft.commit != 3 || b.raft.commit != 3 || c.raft.commit != 3 { return false }
+    let _ = replay(mut a)?
+    let _ = replay(mut b)?
+    let _ = replay(mut c)?
+    let finish = repeat_finish("j", 1, start + t.pick(9000), "accepted", "finish")?
+    let before = t.pick(2) == 0
+    let sent = t.pick(2) == 0
+    std.sim.ClockCtrl.set_mono((start + (if before { 8999u64 } else { 9000u64 })) * 1000000)
+    if raft_submit(mut a.raft, log_command(finish)) != 4 { return false }
+    if sent {
+        let reply = raft_receive(mut b.raft, raft_request(a.raft, b.raft.id))?
+        if !std.json.decode<RaftReply>(reply)?.success { return false }
+    }
+    std.sim.ClockCtrl.advance((1 + t.pick(30000)) * 1000000)
+    if t.pick(2) == 0 { b.raft = raft_load(raft_save(b.raft))? }
+    let prior = raft_last(b.raft)
+    propose_expirations(mut b)
+    if raft_last(b.raft) != prior { return false }
+    raft_elect(mut b.raft)
+    for _ in 0..4 { raft_exchange(mut b.raft, mut c.raft)? }
+    if b.raft.leader != b.raft.id || b.raft.commit != prior + 1 { return false }
+    let _ = replay(mut b)?
+    let won = before && sent
+    if b.state.jobs.contains("next-j") != won { return false }
+    let base = raft_last(b.raft)
+    for _ in 0..3 { propose_expirations(mut b) }
+    // No quorum yet. Only one expiration may be pending, and it cannot
+    // release the slot locally until C acknowledges it.
+    if raft_last(b.raft) != base + (if won { 0u64 } else { 1u64 }) || (b.state.leases == 0) != won { return false }
+    for _ in 0..2 { raft_exchange(mut b.raft, mut c.raft)? }
+    let _ = replay(mut b)?
+    if raft_submit(mut b.raft, log_command(finish)) == 0 { return false }
+    for _ in 0..2 { raft_exchange(mut b.raft, mut c.raft)? }
+    let retry = replay(mut b)?
+    // C applies everything at a different wall time.
+    std.sim.ClockCtrl.set_wall_skew(-1000000000)
+    let other = replay(mut c)?
+    if retry.ok != won || retry.ok != other.ok || retry.body != other.body ||
+        !valid_job_counts(b.state) || b.state.leases != 0 || std.json.encode(b.state) != std.json.encode(c.state) {
+        return false
+    }
+    let .Some(job) = b.state.jobs.get_view("j") else { return false }
+    job.history.len() == 1 && job.history[0].outcome == (if won { "succeeded" } else { "leaseExpired" }) &&
+        b.state.jobs.contains("next-j") == won && b.state.data.read("tasks/j").is_some() == won &&
+        b.state.data.read("orders/j").is_some() != won
+}
+
+test "verification: lease results survive lost acknowledgments and a leader change" (seed: u64) {
+    verify.property(name: "lease handoff", seed: seed, trials: 12u64, shrink_replays: 64u64) { mut t =>
+        provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimClockStore, std.sim.SimClock } {
+            lease_handoff(mut t) ?? false
+        }
+    }
+}
+
+test "leases: grouped writes preserve reply order, fence shortened stages and replay once" {
+    provide { LeaseTestEnv, MemoryReplica } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        let n = fixture_node(c)
+        raft_elect(mut n.raft)
+        let batch = order_batch("j", "books")
+        batch.jobs[0].attemptPolicy = .WhileProgressing {
+            startWithin: 9000, stallAfter: [JobStageTimeout { stage: 1, milliseconds: 100 }],
+        }
+        assert transact(mut n, ["store", "batch", std.json.encode(batch), "--request-id", "order"])?.ok
+        assert transact(mut n, ["jobs", "claim", "j", "0", "0", "handler", "--request-id", "start"])?.ok
+        std.sim.ClockCtrl.advance(200000000)
+        let expired: Vec<str> = ["jobs", "renew", "j", "1", "100", "1", "10", "1", "--request-id", "expired"]
+        let renewed: Vec<str> = ["jobs", "renew", "j", "1", "101", "1", "10", "1", "--request-id", "renewed"]
+        let future: Vec<str> = ["jobs", "expire", "j", "1", "9000", "1", "--request-id", "future"]
+        let replies = commit_group(mut n, [future, expired.clone(), renewed.clone()])?
+        assert replies.len() == 3 && !replies[0].ok && !replies[1].ok && replies[2].ok
+        assert std.json.decode<Job>(replies[2].body)?.expiresAt == 201
+        std.sim.ClockCtrl.advance(1000000)
+        let late = repeat_finish("j", 1, 200, "accepted", "late")?
+        let edit: Vec<str> = ["store", "put", "other", "value", "--request-id", "fresh"]
+        let conflict: Vec<str> = ["jobs", "checkpoint", "j", "1", "200", "1", "bad", "--request-id", "renewed"]
+        let results = commit_group(mut n, [renewed, late, edit, expired, conflict])?
+        assert results.len() == 5 && results[0].ok && results[0].body == replies[2].body
+        assert !results[1].ok && results[1].body == "Stale lease" && results[2].ok
+        assert !results[3].ok && results[3].body == replies[1].body
+        assert !results[4].ok && results[4].body == REQUEST_CONFLICT
+        assert n.state.data.read("other").is_some() && n.state.data.read("tasks/j").is_none()
+        assert n.state.leases == 1 && !n.state.jobs.contains("next-j")
+    }
+}
+
+priv fn sweep_schedule(mut t: std.Tape) -> bool
+    needs { ReplicaStore, std.sys.Fs, std.sys.Clock, std.sim.ClockCtrl, std.tasks.Tasks, std.sys.Net, std.sys.Random }
+    fails { std.json.Bad, std.sys.IoError, std.os.Errno } {
+    let c = discovery_fixture("7001", false)
+    let n = fixture_node(c)
+    create_replica(c)?
+    raft_elect(mut n.raft)
+    let count = 17 + t.pick(14)
+    let due: Vec<str> = []
+    let commands: Vec<Vec<str>> = []
+    for i in 0..=count {
+        let sub = std.json.decode<Submission>(sample_job())?
+        let id = "j${count - i}"
+        let window = if i == count { 30000u64 } else { 1000 + t.pick(4) }
+        sub.id = id.clone()
+        sub.queue = "q${t.pick(3)}"
+        sub.maximumAttempts = 1 + t.pick(2)
+        sub.attemptPolicy = .FixedTimeout(window)
+        commands.push(["jobs", "enqueue", std.json.encode(sub), "--request-id", "submit-$id"])
+        commands.push(["jobs", "claim", id.clone(), "0", "0", "gone", "--request-id", "start-$id"])
+        if i < count { due.push("$window-$id") }
+    }
+    for result in commit_group(mut n, commands)? { if !result.ok { return false } }
+    due.sort()
+    let prior = n.applied
+    // A heartbeat takes at most 16 expired leases, oldest first. A live
+    // long attempt must keep its slot even though its worker has vanished.
+    for pass in 0..2 {
+        let now = 1003 + pass * 150
+        std.sim.ClockCtrl.set_mono(now * 1000000)
+        tick(mut n)?
+        let handled = if pass == 0 { 16u64 } else { count }
+        if n.applied != prior + handled || n.state.leases != count + 1 - handled || !valid_job_counts(n.state) {
+            return false
+        }
+        for i in 0..count {
+            let id = due[i].split("-")[1]
+            let .Some(job) = n.state.jobs.get_view(id) else { return false }
+            if i >= handled {
+                if job.state != "running" { return false }
+            } else {
+                let end = if i < 16 { 1003u64 } else { 1153u64 }
+                if job.history[0].outcome != "leaseExpired" || job.history[0].finishedAt != .Some(end) { return false }
+                if job.submission.maximumAttempts == 1 {
+                    if job.state != "failed" { return false }
+                } else if job.state != "queued" || job.eligibleAt != end + 100 { return false }
+            }
+        }
+    }
+    let .Some(live) = n.state.jobs.get_view("j0") else { return false }
+    live.state == "running" && live.expiresAt == 15000 && n.state.receipts.len() == commands.len()
+}
+
+test "verification: lease sweeps expire only due attempts in bounded groups across queues" (seed: u64) {
+    verify.property(name: "lease sweeps", seed: seed, trials: 4u64, shrink_replays: 32u64) { mut t =>
+        provide { LeaseTestEnv, MemoryReplica } { sweep_schedule(mut t) ?? false }
+    }
+}

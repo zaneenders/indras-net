@@ -48,6 +48,15 @@ priv layer VideoHandler: JobHandler needs { WorkerProbe, WorkerStore, std.sys.Cl
             if context.report(1, 1) { return .Permanent("fixed job allowed progress") }
             return .Succeeded("repeated")
         }
+        if context.input == "repeat" {
+            let edits = StoreBatch.new()
+            edits.require("tasks/next", .None)
+            edits.put("tasks/next", StoredValue.text("generated"))
+            let child = video_job("tomorrow", "ok", 60_000)
+            child.notBefore += 86_400_000
+            edits.enqueue(move child)
+            return .Commit { output: "scheduled", batch: move edits }
+        }
         if context.input == "short" {
             if context.report(7, 1) || !context.report(0, 0) { return .Permanent("invalid stages") }
             return .Succeeded("stage zero")
@@ -409,4 +418,48 @@ test "worker: competing polls fence the loser and never run the same offer twice
         assert WorkerProbe.calls() == 3 && video_status("retry")?.attempts == 2
         assert video_status("succeed")?.attempts == 1
     }
+}
+
+@tag("deterministic")
+test "worker: a lost atomic finish reply preserves edits and one delayed successor" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let pool = video_pool(1)
+        assert submit_video(video_job("today", "repeat", 60_000))
+        WorkerProbe.drop_reply("finish")
+        let result = poll_slots(pool)?
+        assert result.len() == 1 && result[0] is .Ok(.Finished { outcome: .Succeeded("scheduled"), .. })
+        assert WorkerProbe.calls() == 1 && poll_slots(pool)?.is_empty()
+        assert video_status("today")?.state == "succeeded"
+        assert video_status("tomorrow")?.state == "queued"
+        assert WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+        std.sys.Clock.sleep(std.time.seconds(86_400))
+        assert poll_slots(pool)?[0] is .Ok(.Finished { id: "tomorrow", .. })
+        assert WorkerProbe.calls() == 2 && poll_slots(pool)?.is_empty()
+    }
+}
+
+test "jobs: fenced success frees exactly one queue slot and rolls back on overflow" {
+    let s = new_state()
+    assert apply(mut s, order_request("today", "ready")).ok
+    let job = std.json.decode<Submission>(sample_job())?
+    let pending: Vec<Submission> = []
+    for i in 1..JOB_QUEUE_DEPTH {
+        job.id = "pending-$i"
+        pending.push(job.clone())
+    }
+    assert enqueue(mut s, pending).ok
+    assert apply(mut s, ["jobs", "claim", "today", "0", "1", "worker", "--request-id", "claim"]).ok
+    let over = repeat_finish("today", 1, 2, "accepted", "overflow")?
+    let batch = std.json.decode<StoreBatch>(over[7])?
+    job.id = "too-many"
+    batch.enqueue(move job)
+    over[7] = std.json.encode(batch)
+    assert apply(mut s, over).body == "Queue is full"
+    assert s.leases == 1 && valid_job_counts(s) && !s.jobs.contains("next-today")
+    assert !apply(mut s, ["store", "get", "tasks/today"]).ok
+    assert apply(mut s, ["store", "get", "orders/today"]).body == "accepted"
+    assert apply(mut s, repeat_finish("today", 1, 3, "accepted", "finish")?).ok
+    assert s.leases == 0 && valid_job_counts(s) && s.jobs.contains("next-today")
+    assert s.queue_depths.lookup("pack") == .Some(JOB_QUEUE_DEPTH)
 }

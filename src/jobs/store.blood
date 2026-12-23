@@ -108,9 +108,18 @@ fn valid_job_counts(s: State) -> bool {
     true
 }
 
+priv fn active_job(job: Job) -> bool { job.state == "queued" || job.state == "running" }
+
 priv fn valid_job_record(job: Job) -> bool {
-    if !valid_submission(job.submission) || job.attempts > job.submission.maximumAttempts ||
-        job.history.len() != std.num.min(job.attempts, RETAINED_ATTEMPTS) { return false }
+    if !valid_submission(job.submission) || job.attempts > job.submission.maximumAttempts { return false }
+    if job.pruned {
+        return job.submission.input.is_empty() && job.history.is_empty() && job.checkpoint.is_none() &&
+            (job.state == "cancelled" || (job.attempts > 0 && (job.state == "failed" || job.state == "succeeded")))
+    }
+    if job.history.len() != std.num.min(job.attempts, RETAINED_ATTEMPTS) { return false }
+    if job.checkpoint is .Some(step) && (step.number == 0 || step.output.len() > JOB_RESULT_BYTES || job.attempts == 0) {
+        return false
+    }
     if job.attempts == 0 {
         return (job.state == "queued" || job.state == "cancelled") && job.revision == 0 &&
             job.eligibleAt == job.submission.notBefore && job.expiresAt == 0 && job.deadline == 0 &&

@@ -7,7 +7,12 @@ pub struct Worker {
     pub max_concurrent: u64,
 }
 
-pub enum JobOutcome { Succeeded { output: str }, Retryable { code: str }, Permanent { code: str } }
+pub enum JobOutcome {
+    Succeeded { output: str },
+    Commit { output: str, batch: StoreBatch },
+    Retryable { code: str },
+    Permanent { code: str },
+}
 
 pub enum JobActivity {
     Expired { id: str },
@@ -27,6 +32,7 @@ priv struct LocalLease { until: u64, progress: Option<ProgressSample> }
 pub struct JobContext {
     pub client: Client, pub definition: JobDefinition, pub worker: str,
     pub id: str, pub attempt: u64, pub input: str,
+    pub resume: Option<JobStep>,
     priv policy: JobAttemptPolicy,
     priv lease: Mutex<LocalLease>,
 }
@@ -104,6 +110,24 @@ priv fn job_mutation(move args: Vec<str>, until: u64) -> Job
     args.push(id.text())
     let reply = worker_request(args, until)?
     decode_job(reply)?
+}
+
+// A retry receives the last committed step in JobContext.resume. References
+// to durable artifacts belong here, never the media bytes themselves.
+pub fn JobContext.save_step(context: JobContext, step: JobStep)
+    needs { SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random } fails { JobError } {
+    if !context.active() { fail .LeaseLost }
+    if step.number == 0 || step.output.len() > JOB_RESULT_BYTES { fail .Rejected("Invalid job checkpoint") }
+    let until = context.lease.with { value => value.until }
+    provide { WorkerRemote(context.client) } {
+        let now = job_time(until)?
+        let job = job_mutation([
+            "jobs", "checkpoint", context.id.clone(), "${context.attempt}", "${now.ms}", "${step.number}", step.output.clone(),
+        ], until)?
+        if job.submission.id != context.id || job.state != "running" || job.attempts != context.attempt ||
+            job.checkpoint != .Some(step.clone()) { fail .InvalidResponse }
+    }
+    if !context.active() { fail .LeaseLost }
 }
 
 priv fn local_deadline(time: JobTime, expiry: u64) -> u64 {
@@ -218,6 +242,7 @@ priv fn invoke_handler(context: JobContext, claim: Job, started: u64) -> JobOutc
 priv fn job_result(outcome: JobOutcome) -> (str, str) {
     match outcome {
         .Succeeded(value) => ("succeeded", value.clone()),
+        .Commit { output, .. } => ("succeeded", output.clone()),
         .Retryable(code) => ("retryable", code.clone()),
         .Permanent(code) => ("permanent", code.clone()),
     }
@@ -226,6 +251,7 @@ priv fn job_result(outcome: JobOutcome) -> (str, str) {
 priv fn bounded_outcome(move outcome: JobOutcome) -> JobOutcome {
     let bytes = match outcome {
         .Succeeded(value) => value.len(),
+        .Commit { output, .. } => output.len(),
         .Retryable(code) => code.len(),
         .Permanent(code) => code.len(),
     }
@@ -258,19 +284,22 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
     let context = JobContext {
         client: worker.client.clone(), worker: worker.name.clone(), definition: worker.definition.clone(),
         id: id.clone(), attempt: claim.attempts, input: claim.submission.input.clone(),
-        policy: claim.submission.attemptPolicy.clone(), lease: Mutex.new(LocalLease { until, progress: .None }),
+        resume: claim.checkpoint.clone(), policy: claim.submission.attemptPolicy.clone(), lease: Mutex.new(LocalLease { until, progress: .None }),
     }
     defer close_context(move context)
     let outcome = bounded_outcome(invoke_handler(context, claim, time.start)?)
     let (kind, result) = job_result(outcome)
     let finish_by = context.lease.with { value => value.until }
     let now = job_time(finish_by)?
-    let finished = job_mutation([
+    let command: Vec<str> = [
         "jobs", "finish", id.clone(), "${claim.attempts}", "${now.ms}", kind, result,
-    ], finish_by)?
+    ]
+    if outcome is .Commit { batch, .. } { command.push(std.json.encode(batch)) }
+    let finished = job_mutation(move command, finish_by)?
     if finished.submission.id != id || finished.attempts != claim.attempts || finished.state == "running" {
         fail .InvalidResponse
     }
+    if outcome is .Commit { output, .. } { outcome = .Succeeded(output.clone()) }
     .Finished { id: id.clone(), attempt: claim.attempts, outcome: move outcome }
 }
 

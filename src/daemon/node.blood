@@ -42,11 +42,11 @@ fn peers(n: Node) -> Vec<str> {
     ids
 }
 
-fn status(n: Node) -> Reply needs { std.sys.Clock } {
+fn status(n: Node) -> Reply needs { ReplicaStore, std.sys.Clock } {
     let services = n.discovery.members[0].services.clone()
     success(std.json.encode(Status {
         workers: recent_workers(n.timings, std.sys.Clock.now()),
-        metrics: metrics(n),
+        metrics: metrics(n, ReplicaStore.stats()),
         stable: n.raft.old.is_empty() && n.raft.learners.is_empty() && n.raft.commit >= n.raft.config_index,
         config_index: n.raft.config_index,
         name: n.config.name.clone(), store: n.config.store.clone(), bootstrap: n.config.genesis.clone(),
@@ -57,31 +57,60 @@ fn status(n: Node) -> Reply needs { std.sys.Clock } {
     }))
 }
 
-fn apply_next(mut n: Node) -> Reply needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+fn apply_next(mut n: Node) -> Reply needs { ReplicaStore, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
     let entry = n.raft.log[n.applied - n.raft.base.index]
     let result = success("ok")
     if !entry.voters.is_empty() {
         apply_membership(mut n.state, entry)?
     } else if !entry.payload.is_empty() {
-        let args = std.json.decode<Vec<str>>(entry.payload)?
+        let args: Vec<str> = []
+        let arrival: Option<u64> = .None
+        let expiry = false
+        if entry.payload.starts_with("{") {
+            let record = std.json.decode<LeaseRecord>(entry.payload)?
+            match move record {
+                .Request { at, args: command } => {
+                    args = move command
+                    arrival = .Some(at)
+                },
+                .Expire { at, id, attempt, revision } => {
+                    args = ["jobs", "expire", move id, "$attempt", "$at", "$revision"]
+                    expiry = true
+                },
+            }
+        } else { args = std.json.decode<Vec<str>>(entry.payload)? }
+        let batch = command_batch(args)
+        ReplicaStore.stage(mut n.state, args, batch)?
         let prior = n.state.revision
         errdefer { n.state.revision = prior }
         n.state.revision = n.applied
-        if is_write(args) && args[0] == "store" && args[1] == "batch" && n.state.data.source.is_some() {
+        if expiry {
+            // The attempt and revision fence a stale timer. Internal expiries
+            // have no client ID and consume no client receipt slots.
+            result = write_job(mut n.state, args)
+        } else if !is_write(args) {
+            result = apply(mut n.state, args)
+        } else if n.state.data.source.is_some() && batch.is_some() {
             let image = map_values(n.config, n.state.data)?
             defer { std.ReadMap.close(move image) ?? () }
             let bytes = image.view_of()[value_start(n.state.data)..image.len()]
-            let .Ok(reply) = try apply_write(mut n.state, args, bytes) else {
+            let .Ok(reply) = try apply_write(mut n.state, args, batch, arrival, bytes) else {
                 fail std.sys.IoError { kind: .Invalid, path: segment_path(n.config, n.raft.base.index, 0) }
             }
             result = move reply
-        } else { result = apply(mut n.state, args) }
+        } else {
+            let .Ok(reply) = try apply_write(mut n.state, args, batch, arrival, b"") else {
+                fail std.sys.IoError { kind: .Invalid, path: n.config.directory.clone() }
+            }
+            result = move reply
+        }
     }
     n.applied = n.applied + 1
+    ReplicaStore.commit(mut n)?
     result
 }
 
-fn replay(mut n: Node) -> Reply needs { std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+fn replay(mut n: Node) -> Reply needs { ReplicaStore, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
     let result = success("ok")
     while n.applied < n.raft.commit { result = apply_next(mut n)? }
     result
@@ -93,7 +122,7 @@ fn reset_election(mut n: Node) needs { std.sys.Clock, std.sys.Random } fails { s
 }
 
 fn transact(mut n: Node, args: Vec<str>) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if n.raft.leader.is_empty() { return failure("leader unknown, retry after election") }
     if n.raft.leader != n.raft.id { return failure("redirect ${replica_endpoint(n.raft.leader)}") }
     let change = args[0] == "store" && args.len() >= 2 && (args[1] == "add-node" || args[1] == "drop-node")
@@ -111,25 +140,31 @@ fn transact(mut n: Node, args: Vec<str>) -> Reply
             !raft_responsive(n.raft, n.raft.voters) {
             return failure("could not confirm read quorum")
         }
-        if args == ["jobs", "time"] { return success("${std.sys.Clock.wall().ns / 1000000}") }
-        return read_live(n, args)
+        if args == ["jobs", "time"] { return success("${leader_millis()}") }
+        return ReplicaStore.query(n, args)
     }
     if write {
-        let data = std.json.encode(args)
-        if data.len() > 4194304 { return failure("command exceeds 4 MiB") }
-        let responses = commit_group(mut n, [move data])?
+        if oversized_write(args) { return failure("command exceeds 4 MiB") }
+        let responses = commit_group(mut n, [args.clone()])?
         return responses[0].clone()
     }
     membership(mut n, args)?
 }
 
-fn commit_group(mut n: Node, commands: Vec<str>) -> Vec<Reply>
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+priv fn oversized_write(args: Vec<str>) -> bool {
+    let scratch: [u8; 1] = [0u8; 1]
+    let size = 0u64
+    std.Json.to_json(args, mut scratch, mut size)
+    size > 4194304
+}
+
+fn commit_group(mut n: Node, commands: Vec<Vec<str>>) -> Vec<Reply>
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let results: Vec<Reply> = []
     let first = raft_last(n.raft) + 1
     let last = first - 1
     for cmd in commands {
-        let index = raft_submit(mut n.raft, cmd)
+        let index = raft_submit(mut n.raft, log_command(cmd))
         if index == 0 { break }
         last = index
     }
@@ -172,7 +207,7 @@ fn redirect_to_replica(n: Node) -> Reply {
 }
 
 fn handle(mut n: Node, args: Vec<str>) -> Reply
-    needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     if args.is_empty() { return failure("missing command") }
     if args[0] == "worker-presence" { return observe_worker(mut n.timings, args, std.sys.Clock.now()) }
@@ -188,8 +223,10 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     }
     if args[0] == "snapshot" {
         let .Ok(chunk) = try std.json.decode<SnapshotChunk>(args[2]) else { return failure("invalid chunk") }
+        let prior = n.applied
         let result = receive_snapshot(mut n, chunk)?
         persist(mut n)?
+        if n.applied != prior { ReplicaStore.restore(mut n)? }
         if n.raft.contact { reset_election(mut n)? }
         return result
     }
@@ -206,7 +243,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     // receipt directly even when it can no longer accept a proposal.
     if args[0] == "membership-result" {
         let .Some(request) = parse_change(args) else { return failure("invalid membership query") }
-        return change_result(n, request.key) ?? failure(CHANGE_UNCONFIRMED)
+        return change_result(n, request.key)? ?? failure(CHANGE_UNCONFIRMED)
     }
     if args[0] == "reload" { return reload(mut n) }
     if args[0] == "discovery" || args[0] == "join" || args[0] == "retire" {

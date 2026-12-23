@@ -38,22 +38,22 @@ test "document conditions validate types and retain every duplicate occurrence" 
     let raw = r#"{"b":1,"a":2,"b":3}"#
     let row = StoreRow { key: "doc", value: .Some(raw), document: true }
     let batch = StoreBatch { conditions: [], writes: [row.clone()], jobs: [] }
-    assert write_batch(mut s, std.json.encode(batch), "created", b"")?.ok
+    assert write_batch(mut s, batch, "created", b"")?.ok
     batch.writes = []
     batch.conditions = [row.clone()]
     batch.conditions[0].document = false
-    assert !write_batch(mut s, std.json.encode(batch), "wrong type", b"")?.ok
+    assert !write_batch(mut s, batch, "wrong type", b"")?.ok
     batch.conditions[0].document = true
     for bad in ["[]", "{"] {
         batch.conditions[0].value = .Some(bad.clone())
-        assert write_batch(mut s, std.json.encode(batch), "invalid", b"")?.body == "Invalid condition"
+        assert write_batch(mut s, batch, "invalid", b"")?.body == "Invalid condition"
     }
     for changed in [r#"{"a":2,"b":3}"#, r#"{"a":2,"b":3,"b":1}"#] {
         batch.conditions[0].value = .Some(changed.clone())
-        assert !write_batch(mut s, std.json.encode(batch), "different", b"")?.ok
+        assert !write_batch(mut s, batch, "different", b"")?.ok
     }
     batch.conditions[0].value = .Some(r#"{"a":2,"b":1,"b":3}"#)
-    assert write_batch(mut s, std.json.encode(batch), "reordered", b"")?.ok
+    assert write_batch(mut s, batch, "reordered", b"")?.ok
 }
 
 test "verification: document conditions accept key permutations and reject changed values" (seed: u64) {

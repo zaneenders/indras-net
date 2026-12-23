@@ -1,0 +1,44 @@
+namespace indra
+
+// Record the leader's clock separately from the worker's command. Retrying
+// with a later arrival time must still match an earlier committed receipt.
+@derive(std.Json)
+priv enum LeaseRecord {
+    Request { at: u64, args: Vec<str> },
+    Expire { at: u64, id: str, attempt: u64, revision: u64 },
+}
+
+priv fn leader_millis() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0 { 0 } else { (ns / 1000000).to_u64() }
+}
+
+priv fn log_command(args: Vec<str>) -> str needs { std.sys.Clock } {
+    if args[0] == "jobs" && args.len() >= 2 {
+        let op = args[1]
+        if op == "claim" || op == "renew" || op == "checkpoint" || op == "finish" || op == "expire" {
+            return std.json.encode(LeaseRecord.Request { at: leader_millis(), args: args.clone() })
+        }
+    }
+    std.json.encode(args)
+}
+
+// Only the leader chooses which attempts to expire. Submit a bounded batch
+// before the next heartbeat and let normal replication retry a lost quorum.
+priv fn propose_expirations(mut n: Node) needs { std.sys.Clock } {
+    if n.raft.leader != n.raft.id || n.applied != raft_last(n.raft) || n.state.leases == 0 ||
+        raft_term_at(n.raft, n.applied) != n.raft.term { return }
+    let now = leader_millis()
+    let due: Vec<JobCandidate> = []
+    for id in n.state.jobs.index.running.items_view() {
+        let .Some(job) = n.state.jobs.get_view(id) else { continue }
+        if job.expiresAt <= now { due.push(JobCandidate { id: id.clone(), due: job.expiresAt }) }
+    }
+    due.sort()
+    for i in 0..std.num.min(due.len(), 16) {
+        let id = due[i].id
+        let .Some(job) = n.state.jobs.get_view(id) else { continue }
+        let expiry = LeaseRecord.Expire { at: now, id: id.clone(), attempt: job.attempts, revision: job.revision }
+        if raft_submit(mut n.raft, std.json.encode(expiry)) == 0 { break }
+    }
+}

@@ -1,7 +1,7 @@
 namespace indra
 
 test "checkpoint recovery and installation preserve the generation of an unchanged range" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let a = fixture_node(c)
@@ -40,7 +40,7 @@ test "checkpoint recovery and installation preserve the generation of an unchang
 }
 
 test "contradictory snapshot generations cannot replace committed data" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)
@@ -73,7 +73,7 @@ test "contradictory snapshot generations cannot replace committed data" {
 }
 
 test "a pinned checkpoint remains until the last peer finishes or the daemon restarts" {
-    provide { std.sys.Host } {
+    provide { MemoryReplica, std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?
         defer tmp.close()?
         let c = demo_config(tmp.path(), "leader", "")?

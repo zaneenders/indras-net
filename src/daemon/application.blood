@@ -70,7 +70,7 @@ priv fn application_worker(listener: std.os.Fd, id: ApplicationIdentity, stop: s
 }
 
 priv fn run_service(mut n: Node, path: str)
-    needs { SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { ReplicaStore, SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     if path.is_empty() { event_loop(mut n)?; return }
     validate_application_path(path, n.config)?
