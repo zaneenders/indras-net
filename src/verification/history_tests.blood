@@ -90,3 +90,75 @@ test "linearizable: overlapping writes, quorum reads, failover and an isolated s
     calls.push(verify.Call.completed<Operation>(2, 11, 12, 0, .Get { value: current }))
     spec.linearizable(calls, options)
 }
+
+// Keep separate invocation and completion times. Delay replication
+// responses independently of client completions and read barriers.
+fn concurrent_history(mut t: std.Tape) -> bool fails { std.json.Bad } {
+    let net = network()
+    raft_elect(mut net.nodes[0])
+    round_trip(mut net, 0, 1)?
+    round_trip(mut net, 0, 1)?
+    let calls: Vec<verify.Call<Operation>> = []
+    let invoked: Vec<u64> = []
+    let indices: Vec<u64> = []
+    let clock = 0u64
+    let completed = 0u64
+    for i in 0..5 {
+        clock = clock + 1
+        invoked.push(clock)
+        let index = put_value(mut net, 0, i + 1)
+        if index == 0 { return false }
+        indices.push(index)
+        send_packet(mut net, 0, 1 + t.pick(2))
+        let count = t.pick(5)
+        for _ in 0..count {
+            if net.pending.is_empty() { break }
+            deliver(mut net, t.pick(net.pending.len()))?
+        }
+        while completed < indices.len() && indices[completed] <= net.nodes[0].commit {
+            clock = clock + 1
+            calls.push(verify.Call.completed<Operation>(completed.to_u16(), invoked[completed], clock, 0,
+                .Put { value: completed + 1 }))
+            completed = completed + 1
+        }
+        if t.pick(2) == 0 || i == 4 {
+            clock = clock + 1
+            net.nodes[0].responsive = []
+            round_trip(mut net, 0, 1 + t.pick(2))?
+            if !raft_responsive(net.nodes[0], net.nodes[0].voters) { return false }
+            let value = observed_value(net.nodes[0])?
+            calls.push(verify.Call.completed<Operation>(8, clock, clock + 1, 0, .Get { value }))
+            clock = clock + 1
+        }
+    }
+    while !net.pending.is_empty() { deliver(mut net, t.pick(net.pending.len()))? }
+    if net.nodes[0].commit != indices[4] { return false }
+    while completed < indices.len() {
+        clock = clock + 1
+        calls.push(verify.Call.completed<Operation>(completed.to_u16(), invoked[completed], clock, 0,
+            .Put { value: completed + 1 }))
+        completed = completed + 1
+    }
+    // Lose the old leader. Only a follower that received the final
+    // committed entry can win. Commit the new term before serving a read.
+    net.isolated = 0
+    let candidate = if raft_last(net.nodes[1]) >= raft_last(net.nodes[2]) { 1u64 } else { 2u64 }
+    let voter = 3 - candidate
+    raft_elect(mut net.nodes[candidate])
+    round_trip(mut net, candidate, voter)?
+    for _ in 0..3 { round_trip(mut net, candidate, voter)? }
+    let leader = net.nodes[candidate]
+    if leader.leader != leader.id || raft_term_at(leader, leader.commit) != leader.term { return false }
+    calls.push(verify.Call.completed<Operation>(8, clock + 1, clock + 2, 0, .Get { value: observed_value(leader)? }))
+    let spec = verify.spec<Register, u64, Operation>(Register {})
+    let proof = spec.try_linearizable(calls, .{
+        name: "concurrent", max_configs: 100000, shrink_replays: 128, replay: "",
+    })
+    proof is .Proved { .. }
+}
+
+test "verification: concurrent histories linearize through reordered acknowledgements and failover" (seed: u64) {
+    verify.property(name: "histories", seed: seed, trials: 32u64, shrink_replays: 128u64) { mut t =>
+        concurrent_history(mut t) ?? false
+    }
+}

@@ -1,0 +1,63 @@
+namespace indra
+
+// A is the only common voter. An independent oracle needs B or C
+// plus D or E, regardless of order or duplicated acknowledgements.
+fn two_majorities(mask: u64) -> bool {
+    (mask & 3) != 0 && (mask & 12) != 0
+}
+
+test "exhaustive: all joint quorum subsets after restart for votes and commits" {
+    let old: Vec<str> = ["a", "b", "c"]
+    let peers: Vec<str> = ["b", "c", "d", "e"]
+    let a = raft_new("a", old)
+    let b = raft_new("b", old)
+    let d = raft_new("d", old)
+    let e = raft_new("e", old)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert raft_change(mut a, ["a", "d", "e"]) == 2
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    raft_exchange(mut a, mut e)?
+    assert a.old == old && a.commit == 2 && a.config_index == 3
+    let disk = raft_save(a)
+    let coverage = verify.ReachTracker.new()
+    coverage.expect(.Always, "joint election")
+    coverage.expect(.Always, "joint commit")
+    for mask in 0..16 {
+        for start in 0..4 {
+            let candidate = raft_load(disk)?
+            raft_elect(mut candidate)
+            let leader = raft_load(disk)?
+            raft_elect(mut leader)
+            for id in peers {
+                let vote = RaftReply { id: id.clone(), term: leader.term, election: true, success: true, through: 0 }
+                raft_reply(mut leader, id, std.json.encode(vote))?
+            }
+            assert leader.leader == "a" && leader.commit == 2
+            let through = raft_last(leader)
+            let seen = 0u64
+            for step in 0..4 {
+                let i = (start + step) % 4
+                let bit = 1u64 << i
+                if (mask & bit) == 0 { continue }
+                seen = seen | bit
+                let peer = peers[i]
+                let vote = RaftReply { id: peer.clone(), term: candidate.term, election: true, success: true, through: 0 }
+                let ack = RaftReply { id: peer.clone(), term: leader.term, election: false, success: true, through }
+                for _ in 0..2 {
+                    raft_reply(mut candidate, peer, std.json.encode(vote))?
+                    raft_reply(mut leader, peer, std.json.encode(ack))?
+                    assert coverage.always("joint election", (candidate.leader == "a") == two_majorities(seen))
+                    assert coverage.always("joint commit", (leader.commit >= through) == two_majorities(seen))
+                }
+            }
+            assert candidate.candidate == !two_majorities(mask)
+            assert leader.commit == (if two_majorities(mask) { through } else { 2u64 })
+            let restored = raft_load(raft_save(leader))?
+            assert restored.commit == leader.commit && restored.old == leader.old
+        }
+    }
+    coverage.assert_all()
+}

@@ -73,3 +73,80 @@ test "crash: checkpoint publication switches generations before reclaiming the o
         assert !recover(mut n)?.ok
     }
 }
+
+test "checkpoint: admission snapshot supersedes a learner's pending local checkpoint" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let source = demo_config(tmp.path(), "source", "")?
+        let target = demo_config(tmp.path(), "target", source.peer)?
+        let a = fixture_node(source)
+        let b = fixture_node(target)
+        raft_elect(mut a.raft)
+        let _ = raft_submit(mut a.raft, std.json.encode(order_request("prior", "books")))
+        for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut a.raft, "") }
+        let voters: Vec<str> = [source.peer.clone(), target.peer.clone()]
+        assert raft_change(mut a.raft, voters) == CHECKPOINT_INTERVAL + 1
+        while b.raft.commit < CHECKPOINT_INTERVAL {
+            let before = b.raft.commit
+            raft_exchange(mut a.raft, mut b.raft)?
+            if b.raft.commit <= before { assert false; return }
+        }
+        persist(mut b)?
+        let _ = replay(mut b)?
+        let .Some(snap) = capture(b) else { assert false; return }
+        let prepared = prepare(target, snap)?
+        assert prepared.base.index == CHECKPOINT_INTERVAL
+        for _ in 0..3 { raft_exchange(mut a.raft, mut b.raft)? }
+        assert a.raft.commit == CHECKPOINT_INTERVAL + 3 && a.raft.voters == voters
+        persist(mut a)?
+        let _ = replay(mut a)?
+        checkpoint(mut a)?
+        let chunk = snapshot_chunk(a, target.peer)
+        let result = receive_snapshot(mut b, chunk)?
+        assert std.json.decode<SnapshotAck>(result.body)?.installed
+        assert b.raft.base.index == CHECKPOINT_INTERVAL + 3
+        publish(mut b, move prepared)?
+        assert !std.sys.Fs.exists(staged(target))?
+        assert recover(mut b)?.ok
+        assert b.raft.base.index == CHECKPOINT_INTERVAL + 3 && b.raft.voters == voters
+        assert b.state.jobs.contains("prior")
+        assert receive_snapshot(mut b, chunk)?.ok
+        assert b.raft.commit == a.raft.commit && b.state.jobs.len() == 1
+    }
+}
+
+test "crash: WAL rotation ignores an unpublished generation and rejects missing committed segments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let cfg = demo_config(tmp.path(), "rotate", "")?
+        let n = fixture_node(cfg)
+        raft_elect(mut n.raft)
+        let value = std.text.repeat("a", WAL_BYTES / 2)
+        let first: Vec<str> = ["store", "put", "key", value.clone(), "--request-id", "first"]
+        let second: Vec<str> = ["store", "put", "key", value.clone(), "--request-id", "second"]
+        assert raft_submit(mut n.raft, std.json.encode(first)) == 2
+        persist(mut n)?
+        let path = std.path.join(cfg.directory, "raft.json")
+        let previous = std.sys.Fs.read_text(path)?
+        assert raft_submit(mut n.raft, std.json.encode(second)) == 3
+        persist(mut n)?
+        assert n.journal.segments == 2
+        let published = std.sys.Fs.read_text(path)?
+        durable(path, previous)?
+        let restored = fixture_node(cfg)
+        assert recover(mut restored)?.ok
+        assert restored.raft.commit == 2 && !restored.state.receipts.contains("second")
+        durable(path, published)?
+        assert recover(mut restored)?.ok
+        assert restored.raft.commit == 3 && restored.state.receipts.contains("second")
+        assert restored.journal.size == n.journal.size
+        std.sys.Fs.remove(segment_path(cfg, 0, 1))?
+        let missing = try { recover(mut restored)? } catch {
+            std.sys.IoError { .. } => failure("missing segment"),
+            _ => ?
+        }
+        assert !missing.ok && missing.body == "missing segment"
+    }
+}

@@ -109,6 +109,10 @@ fn disrupted(mut t: std.Tape, mut rt: verify.ReachTracker) -> str fails { std.js
         if !problem.is_empty() { return problem }
     }
 
+    let live = net.clone()
+    let error = heal_running(mut live, mut t, mut rt)?
+    if !error.is_empty() { return error }
+
     // Stop injecting faults. Restart to clear volatile leadership, then
     // schedule the most up-to-date contender alone for a full election.
     net.isolated = 3
@@ -145,7 +149,7 @@ fn disrupted(mut t: std.Tape, mut rt: verify.ReachTracker) -> str fails { std.js
 }
 
 fn campaign_body(mut t: std.Tape, mut rt: verify.ReachTracker) -> verify.Check {
-    for site in ["restart", "drop", "duplicate", "reorder", "partition drop"] {
+    for site in ["restart", "drop", "duplicate", "reorder", "partition drop", "late delivery", "live convergence"] {
         rt.expect(.Reachable, site)
     }
     let problem = disrupted(mut t, mut rt) ?? "invalid serialized protocol message"
@@ -158,4 +162,49 @@ test "verification: packet schedules converge after partitions and restarts" (se
         seed, trials: 32, max_steps: 96, shrink_replays: 128, name: "network",
     }, campaign_body)
     proof.assert_ok()
+}
+
+// Heal the links without changing any durable or volatile node state.
+// After draining old traffic, give each contender a full turn before
+// the next timeout. No candidate is chosen by inspecting its log.
+fn heal_running(mut net: Network, mut t: std.Tape, mut rt: verify.ReachTracker) -> str fails { std.json.Bad } {
+    net.isolated = 3
+    while !net.pending.is_empty() {
+        rt.reachable("late delivery")
+        deliver(mut net, t.pick(net.pending.len()))?
+        let error = check_network(mut net)
+        if !error.is_empty() { return error }
+    }
+    let first = t.pick(3)
+    for turn in 0..12 {
+        let i = (first + turn) % 3
+        if net.nodes[i].leader != net.nodes[i].id { raft_elect(mut net.nodes[i]) }
+        for j in 0..3 {
+            if i == j { continue }
+            round_trip(mut net, i, j)?
+            let error = check_network(mut net)
+            if !error.is_empty() { return error }
+        }
+        if net.nodes[i].leader != net.nodes[i].id { continue }
+        let marker = raft_submit(mut net.nodes[i], "live-$turn")
+        if marker == 0 { return "live leader refused marker" }
+        for _ in 0..16 {
+            for j in 0..3 {
+                if i == j { continue }
+                round_trip(mut net, i, j)?
+                let error = check_network(mut net)
+                if !error.is_empty() { return error }
+            }
+            if net.nodes[i].leader != net.nodes[i].id { break }
+            let converged = true
+            for node in net.nodes {
+                if node.commit != marker || node.log != net.committed { converged = false }
+            }
+            if converged {
+                rt.reachable("live convergence")
+                return ""
+            }
+        }
+    }
+    "no live convergence after fair turns"
 }
