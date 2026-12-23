@@ -146,21 +146,51 @@ priv fn restore_projection(mut store: ReplicaDb, mut n: Node) needs { std.sys.Fs
     activate_projection(mut store, mut n, move head)?
 }
 
+priv fn index_target(key: [u8], value: [u8]) -> str fails { kv.Error } {
+    let .Ok(id) = try std.text.from_utf8_slice(key[1..key.len]) else { fail .Corrupt }
+    if key[0] == 'T' {
+        if id.is_empty() || id.len() > 256 || value.len != 0 { fail .Corrupt }
+        return "J$id"
+    }
+    if !file_id(id) { fail .Corrupt }
+    let job = disk_decode<str>(value)?
+    if job.len() > 256 { fail .Corrupt }
+    if job.is_empty() { return "" }
+    "${job_receipt_prefix(job)}$id"
+}
+
+// Check the terminal records and prune links in bounded pages without loading
+// archived reply bodies. A missing target requires replay from the journal.
+priv fn valid_projection_index(mut db: kv.KvDb, lower: str, upper: str, expected: u64)
+    -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let start = lower.clone()
+    let remaining = expected
+    loop {
+        let targets: Vec<str> = []
+        let next = ""
+        let valid = true
+        let page = db.scan_each_while(.Some(start), .Some(upper)) { key, value =>
+            let .Ok(target) = try index_target(key, value) else { valid = false; return false }
+            if !target.is_empty() { targets.push(move target) }
+            if targets.len() < 1024 { return true }
+            let .Ok(last) = try std.text.from_utf8_slice(key) else { valid = false; return false }
+            next = "$last\0"
+            false
+        }?
+        if !valid || page.rows > remaining { return false }
+        remaining -= page.rows
+        for target in targets { if !db.contains(target)? { return false } }
+        if next.is_empty() { return remaining == 0 }
+        start = move next
+    }
+}
+
 priv fn resume_projection(mut store: ReplicaDb, mut n: Node) -> bool needs { std.sys.Fs } fails { kv.Error } {
     let .Some(bytes) = store.db.get("H")? else { return false }
     let head = disk_decode<ProjectionHead>(bytes)?
     if !projection_matches(head, n) { return false }
-    // A missing archive index entry would turn a retry into a new write.
-    // Validate the keys without fetching reply bodies, then rebuild on loss.
-    let valid = true
-    let index = store.db.scan_prefix_each_while("F") { key, value =>
-        if key.len != 65 || value.len != 0 { valid = false; return false }
-        for i in 1..key.len {
-            if !std.enc.is_lower_hex_byte(key[i]) { valid = false; return false }
-        }
-        true
-    }?
-    if !valid || index.rows != head.archived { return false }
+    if !valid_projection_index(mut store.db, "T", "U", head.terminal)? ||
+        !valid_projection_index(mut store.db, "F", "G", head.archived)? { return false }
     activate_projection(mut store, mut n, move head)?
     true
 }

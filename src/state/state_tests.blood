@@ -28,6 +28,20 @@ test "documents reject invalid input and round trip structured values" {
     assert !apply(mut s, []).ok
 }
 
+test "a trailing --json only formats complete store puts" {
+    let s = new_state()
+    assert !apply(mut s, ["store", "put", "key", "--request-id", "missing", "--json"]).ok
+    assert !apply(mut s, ["store", "put", "key", "--session", "writer", "--sequence", "1", "--json"]).ok
+    assert !apply(mut s, ["store", "delete", "--session", "writer", "--sequence", "1", "--json"]).ok
+    assert !apply(mut s, ["store", "get", "key"]).ok
+
+    let put = apply(mut s, ["store", "put", "key", "{}", "--request-id", "doc", "--json"])
+    assert put.ok && apply(mut s, ["store", "get", "key", "--json"]).body == "{}"
+    assert apply(mut s, ["store", "put", "key", "{}", "--json", "--request-id", "doc"]).body == put.body
+    assert apply(mut s, ["store", "put", "--request-id", "{}", "--session", "writer", "--sequence", "1", "--json"]).ok
+    assert apply(mut s, ["store", "delete", "--request-id", "--request-id", "--json"]).body.contains("removed=true")
+}
+
 fn sample_job() -> str {
     r#"{"id":"j","queue":"pack","name":"box","version":1,"input":"abc","maximumAttempts":3,"initialRetryDelay":100,"maximumRetryDelay":1000,"notBefore":0,"attemptPolicy":{"WhileProgressing":{"startWithin":60000,"stallAfter":[{"stage":0,"milliseconds":60000}]}}}"#
 }

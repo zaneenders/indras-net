@@ -7,6 +7,43 @@ priv fn disk_submit(mut n: Node, args: Vec<str>) -> Reply
     replay(mut n)?
 }
 
+@tag("regression")
+test "kv: a keyless delete with trailing --json is rejected consistently" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let c = discovery_fixture("7001", false)
+        create_replica(c)?
+        provide { DiskReplica("${c.directory}/state.kv") } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            let s = new_state()
+            // Account for the leader's no-op so both receipts use the same index.
+            s.revision = n.raft.commit
+            let keys: Vec<str> = ["--json", "--request-id"]
+            for key in keys {
+                let put: Vec<str> = ["store", "put", key.clone(), "keep-$key", "--request-id", "seed-$key"]
+                let memory = apply(mut s, put)
+                let disk = disk_submit(mut n, put)?
+                assert memory.ok && disk.ok && memory.body == disk.body
+                let get: Vec<str> = ["store", "get", key.clone()]
+                assert apply(mut s, get).body == "keep-$key" && ReplicaStore.query(n, get).body == "keep-$key"
+            }
+
+            let malformed: Vec<str> = ["store", "delete", "--request-id", "bad", "--json"]
+            let memory = apply(mut s, malformed)
+            let disk = disk_submit(mut n, malformed)?
+            for key in keys {
+                let get: Vec<str> = ["store", "get", key.clone()]
+                let resident = apply(mut s, get)
+                let projected = ReplicaStore.query(n, get)
+                assert resident.ok == projected.ok && resident.body == projected.body
+                assert resident.ok && resident.body == "keep-$key"
+            }
+            assert !memory.ok && !disk.ok && memory.body == disk.body
+        }
+    }
+}
+
 priv fn repeat_finish(id: str, attempt: u64, now: u64, expected: str, request: str) -> Vec<str> fails { std.json.Bad } {
     let batch = StoreBatch.new()
     batch.require("orders/$id", .Some(StoredValue.text(expected)))

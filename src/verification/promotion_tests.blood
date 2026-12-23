@@ -149,9 +149,8 @@ test "promotion: checkpoint proofs belong only to surviving voters" {
 }
 
 // C may miss its promotion. A and B commit it and subsequently replace B with D.
-priv fn replacement_survivors(before: u64, delivery: u64, after: u64) -> (Raft, Raft, u64) fails { std.json.Bad } {
+priv fn replace_after_promotion(before: u64, delivery: u64) -> (Raft, Raft, Raft) fails { std.json.Bad } {
     let initial: Vec<str> = ["a", "b"]
-    let target: Vec<str> = ["a", "c", "d"]
     let a = raft_new("a", initial)
     let b = raft_new("b", initial)
     let c = raft_new("c", initial)
@@ -169,12 +168,14 @@ priv fn replacement_survivors(before: u64, delivery: u64, after: u64) -> (Raft, 
     assert a.commit == raft_last(a)
     assert (c.learners == ["c"]) == (delivery == 0)
     assert (c.old == initial) == (delivery == 1)
-    assert raft_change(mut a, target, .None) > 0
-    raft_exchange(mut a, mut b)?
-    raft_exchange(mut a, mut d)?
-    raft_exchange(mut a, mut b)?
-    for _ in 0..4 { raft_exchange(mut a, mut d)? }
-    assert d.voters == target && d.old.is_empty() && d.commit == raft_last(a)
+    replace_b(mut a, mut b, mut d)?
+    (move a, move c, move d)
+}
+
+priv fn replacement_survivors(before: u64, delivery: u64, after: u64) -> (Raft, Raft, u64) fails { std.json.Bad } {
+    let (a, c, d) = replace_after_promotion(before, delivery)?
+    for _ in 0..2 { raft_exchange(mut a, mut d)? }
+    assert d.voters == ["a", "c", "d"] && d.old.is_empty() && d.commit == raft_last(a)
     assert d.retired == ["b"]
     let prior = raft_submit(mut a, "before-failover")
     assert prior > 0
@@ -184,13 +185,66 @@ priv fn replacement_survivors(before: u64, delivery: u64, after: u64) -> (Raft, 
     (move c, move d, prior)
 }
 
-priv fn replacement_failover(before: u64, delivery: u64, after: u64, restart: u64, dropped: u64)
-    -> bool fails { std.json.Bad } {
-    let (c, d, prior) = replacement_survivors(before, delivery, after)?
-    if restart & 1 != 0 { c = raft_load(raft_save(c))? }
-    if restart & 2 != 0 { d = raft_load(raft_save(d))? }
+// Stop as soon as D's acknowledgement commits the final configuration on A.
+priv fn replace_b(mut a: Raft, mut b: Raft, mut d: Raft) fails { std.json.Bad } {
+    let target: Vec<str> = ["a", "c", "d"]
+    assert raft_change(mut a, target, .None) > 0
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    raft_exchange(mut a, mut b)?
+    for _ in 0..2 { raft_exchange(mut a, mut d)? }
+    assert a.commit == d.config_index && a.retired == ["b"]
+    assert d.voters == target && d.old.is_empty() && raft_last(d) == a.commit
+    assert d.commit + 1 == d.config_index
+}
+
+priv fn replacement_can_commit(mut c: Raft, mut d: Raft) -> bool fails { std.json.Bad } {
+    // A has failed and B is retired. C missed the entire replacement.
+    assert c.voters == ["a", "b", "c"] && raft_last(c) < d.config_index
     let committed = d.log.clone()
-    // A fails and B is retired. Only D has the latest committed write.
+    if !elect_replacement(mut c, mut d, 0)? { return false }
+    for _ in 0..3 { raft_exchange(mut d, mut c)? }
+    let marker = raft_submit(mut d, "survived")
+    assert marker > 0
+    for _ in 0..2 { raft_exchange(mut d, mut c)? }
+    assert c.commit == marker && d.commit == marker && c.log == d.log
+    assert d.log.slice(0, committed.len()) == committed
+    c.voters == ["a", "c", "d"] && c.retired == ["b"] && d.retired == ["b"]
+}
+
+@tag("regression")
+test "promotion: a founding voter can elect a replacement it missed" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    let d = raft_new("d", initial)
+    raft_elect(mut a)
+    for _ in 0..2 { raft_exchange(mut a, mut b)? }
+    raft_exchange(mut a, mut c)?
+    assert c.commit == a.commit && c.commit > 0
+    replace_b(mut a, mut b, mut d)?
+    raft_exchange(mut a, mut d)?
+    assert d.commit == d.config_index && d.retired == ["b"]
+    assert replacement_can_commit(mut c, mut d)?
+}
+
+@tag("regression")
+test "promotion: a replacement can win after missing the final commit notification" {
+    let (a, c, d) = replace_after_promotion(0, 3)?
+    assert c.commit == c.config_index && c.old.is_empty() && raft_voter(c, c.id)
+    assert checkpoint_promotions(c).get("c")? == checkpoint_promotions(d).get("c")?
+
+    // Deliver just the commit notification to a copy of D as a control.
+    let notified = d.clone()
+    raft_exchange(mut a, mut notified)?
+    assert notified.log == d.log && notified.commit == d.config_index
+    let voter = c.clone()
+    assert replacement_can_commit(mut voter, mut notified)?
+    assert replacement_can_commit(mut c, mut d)?
+}
+
+priv fn elect_replacement(mut c: Raft, mut d: Raft, dropped: u64) -> bool fails { std.json.Bad } {
     for turn in 0..40 {
         survivor_probe(mut d, c)?
         if d.candidate && turn < dropped {
@@ -201,11 +255,21 @@ priv fn replacement_failover(before: u64, delivery: u64, after: u64, restart: u6
             continue
         }
         if d.candidate { raft_exchange(mut d, mut c)? }
-        if d.leader == "d" { break }
+        if d.leader == d.id { return true }
         survivor_probe(mut c, d)?
         if c.candidate { raft_exchange(mut c, mut d)? }
     }
-    if d.leader != "d" { return false }
+    false
+}
+
+priv fn replacement_failover(before: u64, delivery: u64, after: u64, restart: u64, dropped: u64)
+    -> bool fails { std.json.Bad } {
+    let (c, d, prior) = replacement_survivors(before, delivery, after)?
+    if restart & 1 != 0 { c = raft_load(raft_save(c))? }
+    if restart & 2 != 0 { d = raft_load(raft_save(d))? }
+    let committed = d.log.clone()
+    // A fails and B is retired. Only D has the latest committed write.
+    if !elect_replacement(mut c, mut d, dropped)? { return false }
     let marker = raft_submit(mut d, "survived")
     if marker == 0 { return false }
     for _ in 0..4 { raft_exchange(mut d, mut c)? }

@@ -1,5 +1,90 @@
 namespace indra
 
+@tag("regression")
+test "pruning: losing a terminal record must not free a pruned job ID" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "missing-job", "")?
+        let path = "${c.directory}/state.kv"
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            for args in job_history_commands(1, "succeeded") { assert disk_submit(mut n, args)?.ok }
+            assert disk_submit(mut n, ["jobs", "prune", "old", "1", "--request-id", "prune"])?.ok
+            let job = std.json.decode<Job>(ReplicaStore.query(n, ["jobs", "show", "old"]).body)?
+            assert job.pruned && job.state == "succeeded"
+        }
+        {
+            let db = replica_database(path, false)?
+            defer kv.KvDb.close_quiet(move db)
+            assert db.contains("Jold")?
+            db.delete("Jold")?
+            assert !db.contains("Jold")? && db.contains("Told")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            // A fresh request bypasses the original order receipt and its store condition.
+            let submission = std.json.encode(order_batch("old", "new-input").jobs[0])
+            let again = disk_submit(mut n, ["jobs", "enqueue", submission, "--request-id", "again"])?
+            assert again.body == "Job ID already exists" && !again.ok
+            let job = std.json.decode<Job>(ReplicaStore.query(n, ["jobs", "show", "old"]).body)?
+            assert job.pruned && job.state == "succeeded"
+        }
+    }
+}
+
+@tag("regression")
+test "pruning: losing a job receipt index entry must not expose archived input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "missing-receipt-index", "")?
+        let path = "${c.directory}/state.kv"
+        let commands = job_history_commands(1, "succeeded")
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            for args in commands { assert disk_submit(mut n, args)?.ok }
+            for i in 1..=RECEIPT_LIMIT {
+                assert raft_submit(mut n.raft, std.json.encode(turnover_command(i))) > 0
+            }
+            persist(mut n)?
+            assert replay(mut n)?.ok && !n.state.receipts.contains("claim")
+            let .Some(saved) = ReplicaStore.archived("claim")? else { assert false; return }
+            assert saved.reply.body.contains("private-input")
+        }
+        {
+            let db = replica_database(path, false)?
+            defer kv.KvDb.close_quiet(move db)
+            let key = file_digest("claim")
+            let index = "${job_receipt_prefix("old")}$key"
+            assert db.contains(index)?
+            db.delete(index)?
+            assert !db.contains(index)? && db.contains("E$key")? && db.contains("F$key")?
+        }
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, ["jobs", "prune", "old", "1", "--request-id", "prune"])?.ok
+            // The terminal receipt still has its index entry and should be redacted.
+            let .Some(terminal) = ReplicaStore.archived("terminal")? else { assert false; return }
+            assert terminal.reply.body == "pruned"
+            let claim = commands[1]
+            let retry = disk_submit(mut n, claim)?
+            assert !retry.body.contains("private-input")
+            assert retry.ok && retry.body == "pruned"
+            let .Some(saved) = ReplicaStore.archived("claim")? else { assert false; return }
+            assert saved.reply.body == "pruned"
+        }
+    }
+}
+
 priv fn check_prune_retries(mut n: Node, commands: Vec<Vec<str>>, originals: Vec<Reply>, pruned: bool)
     needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     let before = ReplicaStore.query(n, ["jobs", "show", "old"])

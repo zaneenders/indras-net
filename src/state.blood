@@ -153,9 +153,12 @@ pub fn apply(mut s: State, args: Vec<str>) -> Reply {
 
 priv fn request_suffix(args: Vec<str>) -> (u64, bool) {
     let n = args.len()
-    let end = if n >= 5 && args[n - 1] == "--json" &&
-        (args[n - 3] == "--request-id" || args[n - 3] == "--sequence") { n - 1 } else { n }
-    (end, end >= 6 && args[end - 4] == "--session" && args[end - 2] == "--sequence")
+    // Only move --json past the request suffix when the put already has a key and value.
+    if n >= 7 && args[0] == "store" && args[1] == "put" && args[n - 1] == "--json" {
+        if n == 7 && args[4] == "--request-id" { return (n - 1, false) }
+        if n == 9 && args[4] == "--session" && args[6] == "--sequence" { return (n - 1, true) }
+    }
+    (n, n >= 6 && args[n - 4] == "--session" && args[n - 2] == "--sequence")
 }
 
 // The same command stream must produce the same receipts on replay, including

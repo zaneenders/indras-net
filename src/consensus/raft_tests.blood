@@ -140,6 +140,44 @@ test "Raft rejects pre-votes and direct elections involving an unadmitted identi
     assert raft_save(voter) == before && voter.candidate && !voter.contact
 }
 
+test "promotion: a pending final entry needs a committed joint target and a shared founding quorum" {
+    let initial: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    let d = raft_new("d", initial)
+    raft_elect(mut a)
+    for _ in 0..2 { raft_exchange(mut a, mut b)? }
+    raft_exchange(mut a, mut c)?
+    assert raft_change(mut a, ["a", "c", "d"], .None) > 0
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    assert d.old == initial && d.commit < d.config_index && campaign_membership(d).is_none()
+
+    let before_joint = d.commit
+    raft_exchange(mut a, mut d)?
+    d = raft_load(raft_save(d))?
+    assert d.commit + 1 == d.config_index && can_campaign(c, probe(d), false)
+    let .Some(proof) = campaign_membership(d) else { assert false; return }
+    assert proof.index == d.commit && proof.term == raft_term_at(d, d.commit)
+    let early = d.clone()
+    early.commit = before_joint
+    assert campaign_membership(early).is_none()
+    let wrong = d.clone()
+    wrong.log[wrong.config_index - 1].voters.push("other")
+    raft_config(mut wrong)
+    assert campaign_membership(wrong).is_none()
+
+    let unrelated = raft_new("c", ["a", "other", "c"])
+    assert !can_campaign(unrelated, probe(d), false)
+    let before = raft_save(unrelated)
+    raft_elect(mut d)
+    let reply = raft_receive(mut unrelated, raft_request(d, "c"))?
+    assert !std.json.decode<RaftReply>(reply)?.success && raft_save(unrelated) == before && !unrelated.contact
+}
+
 test "Raft joint configuration requires both majorities until stable" {
     let initial: Vec<str> = ["a", "b", "c"]
     let a = raft_new("a", initial)

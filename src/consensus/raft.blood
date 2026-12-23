@@ -166,14 +166,20 @@ pub fn raft_load(data: str) -> Raft fails { std.json.Bad } {
     r
 }
 
+// Length of the log prefix ending at the last configuration in the first n entries.
+priv fn config_prefix(r: Raft, n: u64) -> u64 {
+    let end = n
+    while end > 0 && r.log[end - 1].voters.is_empty() { end -= 1 }
+    end
+}
+
 fn raft_commit(mut r: Raft, index: u64) {
     if index == r.commit { return }
     r.dirty = true
     for i in (r.commit - r.base.index)..(index - r.base.index) {
         let entry = r.log[i]
         if entry.voters.is_empty() || !entry.old.is_empty() { continue }
-        let j = i
-        while j > 0 && r.log[j - 1].voters.is_empty() { j = j - 1 }
+        let j = config_prefix(r, i)
         if j == 0 { continue }
         for voter in r.log[j - 1].old {
             if !entry.voters.contains(voter) && !r.retired.contains(voter) {
@@ -189,19 +195,16 @@ fn raft_config(mut r: Raft) {
     r.waiting = 0
     r.best_learner_lag = std.u64.MAX
     r.best_learner_snapshot = (0, 0)
-    let n = r.log.len()
-    while n > 0 {
+    let n = config_prefix(r, r.log.len())
+    if n > 0 {
         let entry = r.log[n - 1]
-        if !entry.voters.is_empty() {
-            r.config_index = n + r.base.index
-            r.voters = entry.voters.clone()
-            r.old = entry.old.clone()
-            for peer in entry.target {
-                if !r.voters.contains(peer) { r.learners.push(peer.clone()) }
-            }
-            return
+        r.config_index = n + r.base.index
+        r.voters = entry.voters.clone()
+        r.old = entry.old.clone()
+        for peer in entry.target {
+            if !r.voters.contains(peer) { r.learners.push(peer.clone()) }
         }
-        n = n - 1
+        return
     }
     r.config_index = r.base.index
     r.voters = r.base.voters.clone()
@@ -212,12 +215,29 @@ fn raft_voter(r: Raft, peer: str) -> bool {
     r.voters.contains(peer) || r.old.contains(peer)
 }
 
-// A later replacement may be the only surviving peer with the committed
-// configuration. A founding voter list or a pending admission is insufficient.
+// A founding voter has no joint entry of its own. Bind its election proof to
+// the shared initial configuration without adding it to stored checkpoints.
+priv fn campaign_proofs(r: Raft) -> Map<str, str> {
+    let proofs = checkpoint_promotions(r)
+    let founding = file_digest(std.json.encode(r.initial))
+    for id in r.initial {
+        if r.voters.contains(id) { proofs.insert(id.clone(), founding.clone()) }
+    }
+    proofs
+}
+
 fn campaign_membership(r: Raft) -> Option<Base> {
-    if r.config_index == 0 || r.config_index > r.commit || !r.old.is_empty() || !r.learners.is_empty() ||
-        !r.voters.contains(r.id) { return .None }
-    let promotions = checkpoint_promotions(r)
+    if r.config_index == 0 || !r.old.is_empty() || !r.learners.is_empty() ||
+        !r.voters.contains(r.id) || r.initial.contains(r.id) { return .None }
+    // The final entry takes effect on append. If its commit notification
+    // was lost, the committed joint entry must already name this target.
+    if r.config_index > r.commit {
+        let n = config_prefix(r, r.config_index - r.base.index - 1)
+        if n == 0 || r.base.index + n > r.commit { return .None }
+        let joint = r.log[n - 1]
+        if joint.old.is_empty() || joint.voters != r.voters { return .None }
+    }
+    let promotions = campaign_proofs(r)
     if !promotions.contains(r.id) { return .None }
     .Some(Base {
         index: r.commit, term: raft_term_at(r, r.commit), voters: r.voters.clone(), retired: r.retired.clone(), promotions,
@@ -231,13 +251,13 @@ fn raft_vote_allowed(r: Raft, candidate: str, last: u64, last_term: u64, members
     let tip = raft_last(r)
     if base.index <= tip || base.index > last || base.term < raft_term_at(r, tip) ||
         (base.index == last && base.term != last_term) || !raft_valid_base(base, r.initial, last_term) ||
-        !base.promotions.contains(candidate) { return false }
+        r.initial.contains(candidate) || !base.promotions.contains(candidate) { return false }
     let .Some(digest) = base.promotions.get_view(r.id) else { return false }
     if r.learners.contains(r.id) {
         let joint = pending_promotion(r)
         return base.index > joint.index && file_digest(std.json.encode(joint)) == digest
     }
-    raft_voter(r, r.id) && (checkpoint_promotions(r).get_cloned(r.id) ?? "") == digest
+    raft_voter(r, r.id) && (campaign_proofs(r).get_cloned(r.id) ?? "") == digest
 }
 
 pub fn raft_peers(r: Raft) -> Vec<str> {

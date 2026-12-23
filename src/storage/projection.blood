@@ -113,13 +113,12 @@ priv fn project_receipt(mut batch: kv.WriteBatch, s: State, slot: u64) fails { k
 
 priv fn job_receipt_prefix(job: str) -> str { "G${job.len()}:$job/" }
 
-// F enumerates a pinned checkpoint. G locates only the replies for a prune.
+// F enumerates a pinned checkpoint and records which G entries a prune needs.
 priv fn project_archived(mut batch: kv.WriteBatch, key: str, receipt: Receipt) {
     batch.put("E$key", std.json.encode(receipt))
-    batch.put("F$key", b"")
-    if !receipt.job.is_empty() && receipt.reply.body != "pruned" {
-        batch.put("${job_receipt_prefix(receipt.job)}$key", b"")
-    }
+    let job = if receipt.reply.body == "pruned" { "" } else { receipt.job.clone() }
+    batch.put("F$key", std.json.encode(job))
+    if !job.is_empty() { batch.put("${job_receipt_prefix(job)}$key", b"") }
 }
 
 priv fn project_prune(mut db: kv.KvDb, mut batch: kv.WriteBatch, s: State, job: str)
@@ -138,7 +137,7 @@ priv fn project_prune(mut db: kv.KvDb, mut batch: kv.WriteBatch, s: State, job: 
         let saved = disk_decode<Receipt>(bytes)?
         if saved.job != job || !saved.reply.ok || !saved.valid_archive() { fail .Corrupt }
         saved.reply = success("pruned")
-        batch.put("E$key", std.json.encode(saved))
+        project_archived(mut batch, key, saved)
         batch.delete(entry.key)
     }
 }
