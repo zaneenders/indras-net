@@ -3,7 +3,7 @@ namespace indra
 fn fixture_node(c: Config) -> Node {
     Node {
         timings: new_timings(), journal: new_journal(), config: c.clone(), config_path: "", discovery: discovery_new(c),
-        raft: raft_new(c.peer, [c.genesis.clone()]), state: new_state(),
+        raft: replica_raft(c), state: new_state(),
         applied: 0, started: 0, election: 0, heartbeat: 0,
     }
 }
@@ -44,14 +44,14 @@ test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas
         assert b.raft.commit == 258
         let other = demo_config(tmp.path(), "target", config.peer)?
         let c = fixture_node(other)
-        let chunk = snapshot_chunk(b, other.peer)
+        let chunk = snapshot_chunk(b, replica_id(other))
         let ack = receive_snapshot(mut c, chunk)?
         assert std.json.decode<SnapshotAck>(ack.body)?.installed
         assert c.raft.commit == 256 && c.state.leases == 1
         assert recover(mut c)?.ok
         assert c.raft.commit == 256 && c.state.leases == 1
-        assert raft_change(mut b.raft, [config.peer.clone(), other.peer.clone()]) > 0
-        b.raft.prefix.insert(other.peer.clone(), 256)
+        assert raft_change(mut b.raft, [replica_id(config), replica_id(other)]) > 0
+        b.raft.prefix.insert(replica_id(other), 256)
         for _ in 0..3 { raft_exchange(mut b.raft, mut c.raft)? }
         assert b.raft.commit == 261
         persist(mut c)?
@@ -94,7 +94,7 @@ test "snapshot chunks survive duplicates, corruption and restart without publish
         for _ in 2..256 { let _ = raft_submit(mut a.raft, "") }
         let _ = replay(mut a)?
         checkpoint(mut a)?
-        let first = snapshot_chunk(a, target.peer)
+        let first = snapshot_chunk(a, replica_id(target))
         let ack = receive_snapshot(mut b, first)?
         let progress = std.json.decode<SnapshotAck>(ack.body)?
         assert progress.next == FILE_CHUNK && !progress.installed
@@ -102,8 +102,8 @@ test "snapshot chunks survive duplicates, corruption and restart without publish
         assert b.raft.commit == 0 && b.raft.contact
         persist(mut b)?
         assert recover(mut b)?.ok && b.raft.commit == 0
-        a.journal.offsets.insert(target.peer.clone(), progress.next)
-        let last = snapshot_chunk(a, target.peer)
+        a.journal.offsets.insert(replica_id(target), progress.next)
+        let last = snapshot_chunk(a, replica_id(target))
         let reset = receive_snapshot(mut b, last)?
         assert std.json.decode<SnapshotAck>(reset.body)?.next == 0
         let corrupt = first.clone()
@@ -137,7 +137,7 @@ test "background checkpoint retains concurrent writes and membership entries acr
         let _ = replay(mut n)?
         let .Some(snap) = capture(n) else { assert false; return }
         let _ = raft_submit(mut n.raft, std.json.encode(order_request("late", "camera")))
-        let _ = raft_change(mut n.raft, [c.peer.clone(), "127.0.0.1:30001"])
+        let _ = raft_change(mut n.raft, [replica_id(c), "127.0.0.1:30001"])
         persist(mut n)?
         let _ = replay(mut n)?
         let prepared = prepare(c, snap)?

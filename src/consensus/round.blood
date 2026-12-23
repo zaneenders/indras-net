@@ -5,7 +5,7 @@ struct Outbound { peer: str, args: Vec<str> }
 fn dispatch_round(scope_id: str, messages: Vec<Outbound>) -> Vec<Reply>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
     std.tasks.par_map(messages.view_of(), |msg: Outbound| -> Reply {
-        exchange(scope_id, msg.peer, msg.args, 250000000) ?? failure("unreachable")
+        exchange(scope_id, replica_endpoint(msg.peer), msg.args, 250000000) ?? failure("unreachable")
     })
 }
 
@@ -22,7 +22,7 @@ fn replicate(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, s
         }
         let message = raft_request(n.raft, peer)
         if !message.is_empty() {
-            messages.push(Outbound { peer: peer.clone(), args: ["raft", n.config.store.clone(), message] })
+            messages.push(Outbound { peer: peer.clone(), args: ["raft", peer.clone(), message] })
         }
     }
     if !messages.is_empty() {
@@ -46,7 +46,7 @@ fn probe(r: Raft) -> Probe {
 }
 
 fn can_campaign(r: Raft, p: Probe, recent: bool) -> bool {
-    if recent || r.leader == r.id || p.id == r.id || r.retired.contains(p.id) ||
+    if !raft_vote_allowed(r, p.id) || recent || r.leader == r.id ||
         p.term < r.term || p.last_term > p.term { return false }
     let last = raft_term_at(r, raft_last(r))
     p.last_term > last || (p.last_term == last && p.last >= raft_last(r))
@@ -60,7 +60,7 @@ fn pre_vote(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
         let data = std.json.encode(probe(n.raft))
         for peer in raft_peers(n.raft) {
             if raft_voter(n.raft, peer) {
-                messages.push(Outbound { peer: peer.clone(), args: ["pre-vote", data.clone()] })
+                messages.push(Outbound { peer: peer.clone(), args: ["pre-vote", peer.clone(), data.clone()] })
             }
         }
         let answers = dispatch_round(binding(n.config), messages)
@@ -68,7 +68,7 @@ fn pre_vote(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
         for i in 0..answers.len() {
             if !answers[i].ok { continue }
             let .Ok(reply) = try std.json.decode<RaftReply>(answers[i].body) else { continue }
-            if reply.id != messages[i].peer { continue }
+            if !reply.election || reply.id != messages[i].peer { continue }
             term = std.num.max(term, reply.term)
             if reply.success { n.raft.votes.push(reply.id.clone()) }
         }

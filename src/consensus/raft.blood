@@ -181,6 +181,10 @@ fn raft_voter(r: Raft, peer: str) -> bool {
     r.voters.contains(peer) || r.old.contains(peer)
 }
 
+fn raft_vote_allowed(r: Raft, candidate: str) -> bool {
+    candidate != r.id && raft_voter(r, r.id) && raft_voter(r, candidate) && !r.retired.contains(candidate)
+}
+
 pub fn raft_peers(r: Raft) -> Vec<str> {
     let peers: Vec<str> = []
     for peer in r.voters {
@@ -343,6 +347,8 @@ pub fn raft_request(r: Raft, peer: str) -> str {
 }
 
 fn raft_grant_vote(mut r: Raft, req: RaftRequest) -> bool {
+    if !raft_vote_allowed(r, req.id) { return false }
+    if req.term > r.term { raft_follow(mut r, req.term) }
     if !r.vote.is_empty() && r.vote != req.id { return false }
     let last = raft_term_at(r, raft_last(r))
     if req.prev_term < last || (req.prev_term == last && req.prev < raft_last(r)) {
@@ -404,13 +410,14 @@ pub fn raft_receive(mut r: Raft, data: str) -> str fails { std.json.Bad } {
         if !raft_valid_entry(entry, low, req.term) { fail raft_bad() }
         low = entry.term
     }
-    let retired = r.retired.contains(req.id)
-    if !retired && req.term > r.term { raft_follow(mut r, req.term) }
-    let result: (bool, u64) = if req.term < r.term || retired {
+    let result: (bool, u64) = if req.term < r.term {
         (false, 0)
     } else if req.election {
         (raft_grant_vote(mut r, req), 0)
+    } else if r.retired.contains(req.id) {
+        (false, 0)
     } else {
+        if req.term > r.term { raft_follow(mut r, req.term) }
         raft_append(mut r, req)
     }
     std.json.encode(RaftReply {
@@ -422,11 +429,12 @@ pub fn raft_receive(mut r: Raft, data: str) -> str fails { std.json.Bad } {
 pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
     let reply = std.json.decode<RaftReply>(data)?
     if reply.id != peer || peer == r.id { fail raft_bad() }
+    if !raft_voter(r, peer) && (reply.election || !r.learners.contains(peer)) { return }
     if reply.term > r.term {
         raft_follow(mut r, reply.term)
         return
     }
-    if reply.term < r.term || (!raft_voter(r, peer) && !r.learners.contains(peer)) { return }
+    if reply.term < r.term { return }
     if reply.election {
         if r.candidate && reply.success && !r.votes.contains(peer) {
             r.votes.push(peer.clone())

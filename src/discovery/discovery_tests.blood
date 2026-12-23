@@ -3,6 +3,7 @@ namespace indra
 fn discovery_fixture(port: str, client: bool) -> Config {
     Config {
         cluster: file_digest("fixture"),
+        replica: if port == "7001" { file_digest("fixture") } else { file_digest(port) },
         peer: "127.0.0.1:$port", listen: "127.0.0.1:$port", genesis: "127.0.0.1:7001",
         store: "example", name: "node-$port", directory: "/test", client,
         blob: "/blobs", shared: "/files",

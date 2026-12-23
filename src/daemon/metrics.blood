@@ -37,7 +37,7 @@ fn metrics(n: Node) -> Metrics {
     let lag = Map.new<str, u64>()
     if n.raft.id == n.raft.leader {
         for id in raft_peers(n.raft) {
-            lag.insert(id.clone(), raft_last(n.raft) - (n.raft.matched.lookup(id) ?? 0))
+            lag.insert(replica_endpoint(id), raft_last(n.raft) - (n.raft.matched.lookup(id) ?? 0))
         }
     }
     Metrics {

@@ -107,7 +107,7 @@ fn await_change(scope_id: str, peer: str, raw: str) -> Reply needs { std.sys.Clo
         let .Ok(node) = try std.json.decode<Status>(reply.body) else { break }
         if node.term != change.term { break }
         if node.stable && node.config_index >= change.index {
-            if node.voters != change.target { return failure("membership change aborted") }
+            if node.voter_ids != change.target { return failure("membership change aborted") }
             return success(std.json.encode(node.voters))
         }
     }

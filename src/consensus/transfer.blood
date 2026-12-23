@@ -13,8 +13,8 @@ fn transfer(mut n: Node, target: str) -> Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno } {
     if !ready_to_transfer(n.raft, target) { return failure("expected a caught-up voter in a stable configuration") }
-    let result = exchange(binding(n.config), target, [
-        "timeout-now", n.raft.id.clone(), "${n.raft.term}", "${n.raft.commit}",
+    let result = exchange(binding(n.config), replica_endpoint(target), [
+        "timeout-now", target.clone(), n.raft.id.clone(), "${n.raft.term}", "${n.raft.commit}",
     ], 500000000) ?? failure("handoff unconfirmed, check store status")
     if !result.ok { return result }
     let term = std.num.parse_u64(result.body) ?? 0
@@ -22,13 +22,13 @@ fn transfer(mut n: Node, target: str) -> Reply
     raft_follow(mut n.raft, term)
     persist(mut n)?
     reset_election(mut n)?
-    success("election started on $target")
+    success("election started on ${replica_endpoint(target)}")
 }
 
 fn timeout_now(mut n: Node, args: Vec<str>) -> Reply
     needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
-    if n.config.client || args.len() != 4 || n.raft.leader.is_empty() || n.raft.leader == n.raft.id ||
-        n.raft.leader != args[1] || args[2] != "${n.raft.term}" || args[3] != "${raft_last(n.raft)}" ||
+    if n.config.client || args.len() != 5 || args[1] != n.raft.id || n.raft.leader.is_empty() || n.raft.leader == n.raft.id ||
+        n.raft.leader != args[2] || args[3] != "${n.raft.term}" || args[4] != "${raft_last(n.raft)}" ||
         !n.raft.voters.contains(n.raft.id) || !n.raft.old.is_empty() || !n.raft.learners.is_empty() {
         return failure("stale or invalid handoff")
     }

@@ -34,7 +34,7 @@ fn monitor(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Ne
     if args.contains("--json") { return success(std.json.encode(view)) }
     let lines: Vec<str> = ["NAME\tENDPOINT\tROLE\tTERM\tCOMMIT\tSERVICES"]
     for node in view.nodes {
-        let role = if node.peer == node.leader { "leader" } else if node.voters.contains(node.peer) {
+        let role = if node.peer == node.leader { "leader" } else if node.voter_ids.contains(node.replica_id) {
             "voter"
         } else { "peer" }
         let services = std.text.join(node.services, ",")

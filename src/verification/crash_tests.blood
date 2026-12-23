@@ -85,7 +85,7 @@ test "checkpoint: admission snapshot supersedes a learner's pending local checkp
         raft_elect(mut a.raft)
         let _ = raft_submit(mut a.raft, std.json.encode(order_request("prior", "books")))
         for _ in 2..CHECKPOINT_INTERVAL { let _ = raft_submit(mut a.raft, "") }
-        let voters: Vec<str> = [source.peer.clone(), target.peer.clone()]
+        let voters: Vec<str> = [replica_id(source), replica_id(target)]
         assert raft_change(mut a.raft, voters) == CHECKPOINT_INTERVAL + 1
         while b.raft.commit < CHECKPOINT_INTERVAL {
             let before = b.raft.commit
@@ -102,7 +102,7 @@ test "checkpoint: admission snapshot supersedes a learner's pending local checkp
         persist(mut a)?
         let _ = replay(mut a)?
         checkpoint(mut a)?
-        let chunk = snapshot_chunk(a, target.peer)
+        let chunk = snapshot_chunk(a, replica_id(target))
         let result = receive_snapshot(mut b, chunk)?
         assert std.json.decode<SnapshotAck>(result.body)?.installed
         assert b.raft.base.index == CHECKPOINT_INTERVAL + 3

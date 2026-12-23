@@ -8,6 +8,7 @@ fn demo_config(root: str, name: str, bootstrap: str) -> Config
     let peer = "127.0.0.1:${std.sys.Net.local_port(socket)?}"
     let c = Config {
         cluster: file_digest(root),
+        replica: if bootstrap.is_empty() { file_digest(root) } else { file_digest("$root/$name") },
         store: root.clone(), name: name.clone(), listen: peer.clone(), peer: peer.clone(),
         genesis: if bootstrap.is_empty() { peer } else { bootstrap.clone() },
         directory: "$root/$name", blob: "$root/$name-blobs", shared: "$root/$name-shared", client: false,

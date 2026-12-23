@@ -3,7 +3,7 @@ namespace indra
 fn tick(mut n: Node)
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
-    discover(mut n.discovery, n.config, n.raft.voters)
+    discover(mut n.discovery, n.config, voter_endpoints(n.raft.voters))
     if n.config.client { return }
     let now = std.sys.Clock.now()
     if now >= n.election && n.raft.leader != n.raft.id {
@@ -201,7 +201,7 @@ fn serve(c: Config, config_path: str) -> Reply
     if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
     let n = Node {
         timings: new_timings(), journal: new_journal(),
-        config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: raft_new(c.peer, [c.genesis.clone()]), state: new_state(),
+        config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
         applied: 0, started: std.sys.Clock.now(), election: 0, heartbeat: 0,
     }
     restore_members(mut n)?

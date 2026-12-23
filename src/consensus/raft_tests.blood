@@ -79,6 +79,33 @@ test "Raft grants a single vote per term across restart and rejects old logs" {
     assert a.term == 2
 }
 
+test "Raft rejects pre-votes and direct elections involving an unadmitted identity" {
+    let ids: Vec<str> = ["a", "b@old", "c"]
+    let voter = raft_new("c", ids)
+    let fresh = raft_new("b@new", ["c"])
+    raft_elect(mut fresh)
+    assert !fresh.candidate && fresh.term == 0
+    assert !can_campaign(fresh, probe(voter), false)
+    raft_elect(mut voter)
+    let request = raft_request(voter, "b@old")
+    let answer = raft_receive(mut fresh, request)?
+    assert !std.json.decode<RaftReply>(answer)?.success && fresh.vote.is_empty() && !fresh.contact
+    assert (try raft_reply(mut voter, "b@old", answer)).is_err()
+    let stray = RaftReply { id: fresh.id.clone(), term: voter.term + 1, election: true, success: true, through: 0 }
+    raft_reply(mut voter, fresh.id, std.json.encode(stray))?
+    assert voter.candidate && voter.votes.is_empty()
+
+    // The candidate's own configuration cannot make it eligible here.
+    let other = raft_new("b@new", ["a", "b@new", "c"])
+    raft_elect(mut other)
+    raft_elect(mut other)
+    assert !can_campaign(voter, probe(other), false)
+    let before = raft_save(voter)
+    let refused = raft_receive(mut voter, raft_request(other, "c"))?
+    assert !std.json.decode<RaftReply>(refused)?.success
+    assert raft_save(voter) == before && voter.candidate && !voter.contact
+}
+
 test "Raft joint configuration requires both majorities until stable" {
     let initial: Vec<str> = ["a", "b", "c"]
     let a = raft_new("a", initial)
@@ -276,11 +303,19 @@ test "Raft restored joint elections need a quorum in both configurations" {
     assert raft_change(mut a, ["a", "d"]) == 2
     raft_exchange(mut a, mut b)?
     raft_exchange(mut a, mut d)?
+    assert d.learners.contains("d") && !can_campaign(d, probe(a), false)
+    let delayed = raft_request(a, "d")
     a = raft_load(raft_save(a))?
     assert !a.old.is_empty()
     raft_elect(mut a)
     raft_exchange(mut a, mut b)?
     assert a.candidate && a.leader.is_empty()
+    raft_exchange(mut a, mut d)?
+    assert a.candidate && a.leader.is_empty() && d.vote.is_empty()
+    // The delayed joint entry must reach D before it can vote.
+    let _ = raft_receive(mut d, delayed)?
+    d = raft_load(raft_save(d))?
+    assert d.old == initial && can_campaign(d, probe(a), false)
     raft_exchange(mut a, mut d)?
     assert a.leader == "a"
     for _ in 0..3 {

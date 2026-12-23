@@ -25,7 +25,7 @@ test "recover a durable command and its receipt after a restart" {
         std.sys.Fs.make_dir_all(config.directory)?
         let n = Node {
             timings: new_timings(), journal: new_journal(),
-            config: config.clone(), config_path: tmp.join("single.json")?, discovery: discovery_new(config), raft: raft_new(config.peer, [config.peer.clone()]),
+            config: config.clone(), config_path: tmp.join("single.json")?, discovery: discovery_new(config), raft: replica_raft(config),
             state: new_state(), applied: 0, started: 0, election: 0, heartbeat: 0,
         }
         tick(mut n)?
@@ -69,7 +69,7 @@ test "metrics keep the newest 256 writes and expose per-voter lag" {
     for i in 1..=300 { record_write(mut n.timings, i * 1000, i % 10 != 0) }
     raft_elect(mut n.raft)
     let peer = "127.0.0.1:7002"
-    let _ = raft_change(mut n.raft, [c.peer.clone(), peer.clone()])
+    let _ = raft_change(mut n.raft, [replica_id(c), peer.clone()])
     let m = metrics(n)
     assert m.write_count == 300 && m.write_errors == 30
     assert m.write_p50_us == 172 && m.write_p95_us == 288 && m.write_p99_us == 298
@@ -87,4 +87,60 @@ test "handoff to a lagging, non-voting or stale target is refused" {
     assert !ready_to_transfer(a, "a") && !ready_to_transfer(a, "c") && !ready_to_transfer(a, "d")
     let _ = raft_submit(mut a, "pending")
     assert !ready_to_transfer(a, "b")
+}
+
+test "reusing a voter endpoint requires a distinct journal and admission through the old quorum" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let founder = demo_config(tmp.path(), "a", "")?
+        let old = demo_config(tmp.path(), "b", founder.peer)?
+        let fresh = old.clone()
+        fresh.replica = file_digest("replacement")
+        let b = fixture_node(fresh)
+        assert !recover(mut b)?.ok
+        b.config.directory = tmp.join("replacement")?
+        create_replica(b.config)?
+        assert recover(mut b)?.ok && b.raft.id != replica_id(old)
+
+        let ids: Vec<str> = [replica_id(founder), replica_id(old), "c"]
+        let a = raft_new(replica_id(founder), ids)
+        let c = raft_new("c", ids)
+        let original = raft_new(replica_id(old), ids)
+        raft_elect(mut a)
+        raft_exchange(mut a, mut original)?
+        raft_exchange(mut a, mut c)?
+        let write = std.json.encode(order_request("1", "books"))
+        let index = raft_submit(mut a, write)
+        raft_exchange(mut a, mut original)?
+        raft_exchange(mut a, mut original)?
+        assert a.commit == index && original.commit == index && raft_last(c) < index
+
+        raft_elect(mut c)
+        assert !handle(mut b, ["raft", replica_id(old), raft_request(c, replica_id(old))])?.ok
+        assert !handle(mut b, ["pre-vote", replica_id(old), std.json.encode(probe(c))])?.ok
+        assert !handle(mut b, ["raft", replica_id(old), raft_request(a, replica_id(old))])?.ok
+        assert b.raft.term == 0 && b.raft.log.is_empty() && c.leader.is_empty()
+
+        // A returns with the acknowledged write and wins a later term with C.
+        a = raft_load(raft_save(a))?
+        raft_follow(mut a, c.term)
+        raft_elect(mut a)
+        for _ in 0..4 { raft_exchange(mut a, mut c)? }
+        assert c.commit >= index && c.log[index - 1].payload == write
+        let target: Vec<str> = [a.id.clone(), c.id.clone(), b.raft.id.clone()]
+        assert raft_change(mut a, target) > 0
+        raft_exchange(mut a, mut b.raft)?
+        assert a.learners.contains(b.raft.id) && !raft_voter(b.raft, b.raft.id)
+        raft_exchange(mut a, mut c)?
+        assert a.old == ids
+        for _ in 0..3 {
+            raft_exchange(mut a, mut b.raft)?
+            raft_exchange(mut a, mut c)?
+        }
+        persist(mut b)?
+        assert recover(mut b)?.ok && b.state.jobs.contains("1")
+        assert b.raft.voters == target && b.raft.retired.contains(replica_id(old))
+        assert can_campaign(b.raft, probe(a), false)
+    }
 }
