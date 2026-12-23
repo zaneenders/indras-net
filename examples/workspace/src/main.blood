@@ -165,5 +165,5 @@ pub fn main()
     }
     let chunks = if args.len() == 2 { 4096u64 } else { 1u64 }
     provide { indra.LocalSockets, std.tasks.PoolTasks } { exercise(args[0], chunks)? }
-    std.sys.Stdio.eprintln("verified object recovery, checkpoint recovery, archive restore, saved steps, atomic repeat edits, pruning, timeline leases, concurrent edits and ${chunks * MEDIA_CHUNK + 1} media bytes")
+    std.sys.Stdio.eprintln("verified object recovery, checkpoint recovery, archive restore, saved steps, atomic repeat edits, pruning, timeline leases, concurrent snapshots and edits, and ${chunks * MEDIA_CHUNK + 1} media bytes")
 }

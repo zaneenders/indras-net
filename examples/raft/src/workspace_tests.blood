@@ -1,0 +1,117 @@
+namespace replicated
+
+priv struct Replica {
+    node: raft.Node,
+    path: str,
+    state: indra.State,
+    applied: u64,
+    receipts: Map<u64, indra.Reply>,
+    reads: Map<u64, str>,
+}
+
+priv fn replica(move node: raft.Node, path: str) -> Replica {
+    Replica { node, path: path.clone(), state: indra.new_state(), applied: 0, receipts: Map.new(), reads: Map.new() }
+}
+
+// Persist first, restore the application image before replay, then release
+// reads against the applied prefix. Only deliver messages to connected peers.
+priv fn deliver(mut sender: Replica, mut peer: Replica) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let output = sender.node.flush(sender.path)?
+    if output.snapshot is .Some(image) {
+        sender.state = std.json.decode(image.data)?
+        sender.applied = image.index
+    }
+    assert output.first == sender.applied + 1
+    for entry in output.entries {
+        sender.applied += 1
+        if entry.op is .Command(body) {
+            let command = std.json.decode<Vec<str>>(body)?
+            sender.receipts.insert(sender.applied, indra.apply(mut sender.state, command))
+        }
+    }
+    for read in output.reads {
+        assert sender.applied >= read.index
+        let rows = indra.apply(mut sender.state, ["store", "values", r#"["task","timeline/task"]"#])
+        assert rows.ok
+        sender.reads.insert(read.context, move rows.body)
+    }
+    for message in output.messages {
+        if message.to == peer.node.id() { peer.node.step(message) }
+    }
+}
+
+priv fn drive(mut a: Replica, mut b: Replica, rounds: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    for _ in 0..rounds {
+        deliver(mut a, mut b)?
+        deliver(mut b, mut a)?
+    }
+}
+
+priv fn elect(mut a: Replica, mut b: Replica) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    for _ in 0..20 {
+        a.node.tick()
+        drive(mut a, mut b, 5)?
+        if a.node.role() == .Leader { break }
+    }
+    assert a.node.role() == .Leader && a.applied == a.node.last_index()
+}
+
+priv fn edit(expected: Option<indra.StoredValue>, value: str, id: str) -> str {
+    let batch = indra.StoreBatch.new()
+    batch.require("task", expected)
+    batch.put("task", indra.StoredValue.text(value))
+    batch.put("timeline/task", indra.StoredValue.text(value))
+    let command: Vec<str> = ["store", "batch", std.json.encode(batch), "--request-id", id.clone()]
+    std.json.encode(command)
+}
+
+test "workspace raft: read a conditional edit after failover, retry, snapshot transfer and restart" {
+    provide { std.sys.MemFs } {
+        let cluster = raft.Cluster { id: 7, servers: [1, 2, 3], voters: [1, 2, 3] }
+        let a = replica(raft.Node.new(1, cluster, 11)?, "a")
+        let b = replica(raft.Node.new(2, cluster, 12)?, "b")
+        let c = replica(raft.Node.new(3, cluster, 13)?, "c")
+        elect(mut a, mut b)?
+        let initial = edit(.None, "draft", "create")
+        let first = a.node.propose(initial)?
+        drive(mut a, mut b, 5)?
+        let receipt = a.receipts.get(first.index)?.clone()
+        assert receipt.ok
+
+        // A loses its quorum. B and C recover the acknowledged edit.
+        elect(mut b, mut c)?
+        let updated = b.node.propose(edit(.Some(indra.StoredValue.text("draft")), "published", "edit"))?
+        drive(mut b, mut c, 5)?
+        assert b.receipts.get(updated.index)?.ok
+        a.node.read_index(1)?
+        deliver(mut a, mut c)?
+        assert a.reads.is_empty()
+        deliver(mut c, mut a)?
+        assert a.node.role() == .Follower
+        deliver(mut a, mut c)?
+        assert a.reads.is_empty()
+
+        let retry = b.node.propose(initial)?
+        drive(mut b, mut c, 5)?
+        assert b.receipts.get(retry.index)?.ok && b.receipts.get(retry.index)?.body == receipt.body
+        assert b.node.compact(std.json.encode(b.state))
+        let last = b.node.last_index()
+        b.node.read_index(2)?
+        b.node.read_index(3)?
+        drive(mut b, mut c, 5)?
+        assert b.node.last_index() == last && b.reads.len() == 2
+        let rows = std.json.decode<Vec<indra.StateEntry>>(b.reads.get(2)?)?
+        assert rows.len() == 2 && rows[0].value.body == "published" && rows[1].value == rows[0].value
+        assert b.reads.get(2)? == b.reads.get(3)?
+
+        for _ in 0..2 { b.node.tick() }
+        drive(mut b, mut a, 5)?
+        assert a.applied == last && a.node.saved_state().snapshot.index == last
+        let restored = replica(raft.Node.open("a", 14)?, "a")
+        deliver(mut restored, mut b)?
+        let replayed = indra.apply(mut restored.state, std.json.decode<Vec<str>>(initial)?)
+        assert replayed.ok && replayed.body == receipt.body
+        let saved = indra.apply(mut restored.state, ["store", "get", "task"])
+        assert saved.ok && saved.body == "published" && restored.applied == last
+    }
+}

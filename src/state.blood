@@ -91,7 +91,7 @@ priv fn read_state(s: State, args: Vec<str>, scope_id: str, image: [u8]) -> Repl
         let .Some(copies) = s.catalog.get_cloned(args[2]) else { return failure("Unknown blob") }
         return success("$copies")
     }
-    if args[0] == "store" && args[1] == "values" { return state_values(s, args, image) }
+    if args[0] == "store" && (args[1] == "values" || args[1] == "snapshot") { return state_values(s, args, image) }
     if args[0] == "store" && args[1] == "scan" { return state_scan(s, args, scope_id, image) }
     if args[0] != "store" || args[1] != "get" ||
         (args.len() != 3 && !(args.len() == 4 && args[3] == "--json")) {

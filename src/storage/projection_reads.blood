@@ -67,18 +67,19 @@ priv fn projection_query(mut store: ReplicaDb, n: Node, args: Vec<str>) -> Reply
     let scope = binding(n.config)
     if args.len() >= 2 && args[0] == "store" {
         if args[1] == "scan" { return projection_scan(store.db, n.state.data_generation, args, scope)? }
-        if args[1] == "values" {
+        if args[1] == "values" || args[1] == "snapshot" {
             let keys = try { requested_keys(args)? } catch { e => return failure(e.reason) }
             let rows = StateRows { entries: [], bytes: 0 }
-            for key in keys {
+            for i in 0..keys.len() {
+                let key = keys[i]
                 if key.len() >= kv.MAX_KEY_LEN { continue }
                 let .Some(bytes) = store.db.get("D$key")? else { continue }
                 let value = disk_decode<StoredValue>(bytes)?
                 if (try StateRows.add(mut rows, key, move value)).is_err() {
-                    return failure("batchTooLarge")
+                    return finish_values(move rows, args[1], n.state.data_generation, i, keys.len())
                 }
             }
-            return success(std.json.encode(rows.entries))
+            return finish_values(move rows, args[1], n.state.data_generation, keys.len(), keys.len())
         }
         if args[1] == "get" && args.len() >= 3 {
             let s = new_state()

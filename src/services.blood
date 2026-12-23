@@ -2,6 +2,9 @@ namespace indra
 
 pub shareable service Store {
     fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError }
+    // Up to SNAPSHOT_KEY_LIMIT keys at one generation. Budget returned key
+    // and body bytes. Retry the whole request on SnapshotChanged.
+    fn snapshot(keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue> fails { StateError }
     fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError }
     fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError }
 }
@@ -104,6 +107,9 @@ pub shareable service Blobs {
 pub layer Remote(client: Client): Store, Jobs, Blobs, Discovery, Cluster
     needs { SocketDial, std.sys.Net, std.sys.Clock } {
     fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } { client.values(keys)? }
+    fn snapshot(keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue> fails { StateError } {
+        client.snapshot(keys, max_bytes)?
+    }
     fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
         client.scan(lower, upper, after, limit)?
     }

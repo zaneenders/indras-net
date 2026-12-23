@@ -35,6 +35,48 @@ priv fn read_values(keys: Vec<str>, request: (Vec<str>) -> Reply) -> Map<str, St
     result
 }
 
+pub const SNAPSHOT_KEY_LIMIT: u64 = 1024
+
+priv fn read_snapshot(keys: Vec<str>, max_bytes: u64, request: (Vec<str>) -> Reply)
+    -> Map<str, StoredValue> fails { StateError } {
+    if keys.len() > SNAPSHOT_KEY_LIMIT { fail .InvalidLimit }
+    let unique: Vec<str> = []
+    let seen = Set.new<str>()
+    for key in keys {
+        if key.len() >= kv.MAX_KEY_LEN { fail .InvalidKeys }
+        if seen.insert(key.clone()) { unique.push(key.clone()) }
+    }
+    let result = Map.new<str, StoredValue>()
+    let generation: Option<u64> = .None
+    let start = 0u64
+    let remaining = max_bytes
+    while start < unique.len() {
+        let end = std.num.min(start + STATE_READ_LIMIT, unique.len())
+        let body = state_result(request(["store", "snapshot", std.json.encode(unique.slice(start, end))]))?
+        let .Ok(page) = try std.json.decode<SnapshotPart>(body) else { fail .InvalidResponse }
+        if page.consumed == 0 || page.consumed > end - start || page.entries.len() > page.consumed {
+            fail .InvalidResponse
+        }
+        if generation is .Some(prior) {
+            if page.generation != prior { fail .SnapshotChanged }
+        }
+        generation = .Some(page.generation)
+        let next = start + page.consumed
+        let index = start
+        for row in move page.entries {
+            while index < next && unique[index] != row.key { index += 1 }
+            if index == next { fail .InvalidResponse }
+            let bytes = row.key.len() + row.value.body.len()
+            if bytes > remaining { fail .BatchTooLarge }
+            remaining -= bytes
+            result.insert(move row.key, move row.value)
+            index += 1
+        }
+        start = next
+    }
+    result
+}
+
 priv fn scan_values(scope_id: str, lower: str, upper: str, after: Option<StateCursor>, limit: u64,
     request: (Vec<str>) -> Reply) -> StatePage fails { StateError } {
     if lower > upper { fail .InvalidRange }
@@ -87,6 +129,11 @@ pub fn Client.values(client: Client, keys: Vec<str>) -> Map<str, StoredValue>
 pub fn Client.value(client: Client, key: str) -> Option<StoredValue>
     needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
     provide { Remote(client) } { Store.value(key)? }
+}
+
+pub fn Client.snapshot(client: Client, keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    read_snapshot(keys, max_bytes) { args => client.request(args) }?
 }
 
 pub fn Client.scan(client: Client, lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage

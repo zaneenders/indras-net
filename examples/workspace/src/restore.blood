@@ -100,4 +100,12 @@ priv fn finish_restore(items: Vec<indra.StateEntry>, digest: str)
         cursor = move page.nextCursor
     }
     if count != items.len() { fail Check { reason: "incomplete export" } }
+    let keys = [item.key.clone() for item in items]
+    let snapshot = indra.Store.snapshot(keys, 4 * 1024 * 1024)?
+    if snapshot.len() != items.len() { fail Check { reason: "incomplete restored snapshot" } }
+    for item in items {
+        if snapshot.get_cloned(item.key) != .Some(item.value.clone()) {
+            fail Check { reason: "restored snapshot row mismatch" }
+        }
+    }
 }

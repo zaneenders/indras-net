@@ -62,3 +62,63 @@ test "verification: failed reads leave the heartbeat quorum independent of read 
         provide { LeaseTestEnv, MemoryReplica } { read_window(size, replies, ticks, reads) ?? false }
     }
 }
+
+test "reads: batch separate sockets behind one fresh quorum and reject the next isolated group" {
+    provide { MemoryReplica, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+        std.sim.SimDisk, std.sys.SimFs, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let config = discovery_fixture("7001", false)
+        create_replica(config)?
+        let n = fixture_node(config)
+        let swim = open_swim(config)?
+        defer close_swim(move swim)
+        let queue = std.sync.Channel.new<FileWork>(1)
+        defer std.sync.Channel.close_drain(move queue) { move work =>
+            match move work { .Request { fd, .. } => std.sys.Net.close_quiet(move fd) }
+        }
+        let addr = std.sys.SocketAddr.localhost(7001)
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let out = ReplyQueue { frames: Vec.new_linear<Outgoing>(), buffered: 0, limit: 2 * FRAME_LIMIT }
+        defer close_replies(move out)
+        raft_elect(mut n.raft)
+        let write: Vec<str> = ["store", "put", "record", "value", "--request-id", "initial"]
+        assert raft_submit(mut n.raft, std.json.encode(write)) == 2
+        persist(mut n)?
+        for isolated in [false, true] {
+            if isolated {
+                let peer = replica_id(discovery_fixture("7002", false))
+                n.raft.voters.push(peer.clone())
+                raft_note_response(mut n.raft, peer)
+                assert raft_responsive(n.raft, n.raft.voters)
+            }
+            let commands: Vec<Vec<str>> = []
+            let clients = Vec.new_linear<std.os.Fd>()
+            defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+            let reads = Vec.new_linear<ReadRequest>()
+            defer close_reads(move reads)
+            let record = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move record)
+            let missing = std.sys.Net.connect(addr, .None)?
+            defer std.sys.Net.close_quiet(move missing)
+            for key in ["record", "missing"] {
+                let fd = std.sys.Net.accept_nonblocking(listener)?
+                let request = Request { scope_id: binding(config), args: ["store", "get", key.clone()] }
+                process(mut n, move fd, std.json.encode(request), queue, mut reads, mut commands, mut clients, mut out, mut swim)?
+            }
+            assert reads.len() == 2 && commands.is_empty() && clients.is_empty_linear()
+            assert std.sys.Net.readable(record)? == 0 && std.sys.Net.readable(missing)? == 0
+            let rounds = n.timings.read_rounds
+            serve_reads(mut n, mut reads, mut out)?
+            assert n.timings.read_rounds == rounds + 1 && n.timings.read_count == 2 * (rounds + 1)
+            assert n.applied == 2 && raft_last(n.raft) == 2
+            let deadline = std.sys.Clock.now() + 1_000_000
+            let a = std.json.decode<Reply>(read_frame(record, deadline)?)?
+            let b = std.json.decode<Reply>(read_frame(missing, deadline)?)?
+            if isolated {
+                assert !a.ok && !b.ok && a.body == "could not confirm read quorum" && b.body == a.body
+            } else {
+                assert a.ok && a.body == "value" && !b.ok && b.body == "Key not found"
+            }
+        }
+    }
+}

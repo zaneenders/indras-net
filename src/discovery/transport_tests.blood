@@ -14,7 +14,9 @@ priv fn serve_swim_frame(mut n: Node, listener: std.os.Fd, mut io: SwimSockets, 
     let data = try { read_frame(fd, std.sys.Clock.now() + SWIM_TIMEOUT)? } catch {
         e => { std.sys.Net.close_quiet(move fd); fail e }
     }
-    process(mut n, move fd, data, queue, mut commands, mut clients, mut out, mut io)?
+    let reads = Vec.new_linear<ReadRequest>()
+    defer close_reads(move reads)
+    process(mut n, move fd, data, queue, mut reads, mut commands, mut clients, mut out, mut io)?
     if !clients.is_empty_linear() || !commands.is_empty() { fail wire_error(.Invalid) }
 }
 

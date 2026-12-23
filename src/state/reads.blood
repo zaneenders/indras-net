@@ -10,6 +10,20 @@ pub struct StateCursor { pub queryDigest: str, pub generation: u64, pub after: s
 pub struct StatePage { pub entries: Vec<StateEntry>, pub nextCursor: Option<StateCursor> }
 
 priv struct StateRows { entries: Vec<StateEntry>, bytes: u64 }
+
+// consumed counts requested keys, including missing rows. A full page
+// resumes at the first key that did not fit, even for sparse lookups.
+@derive(std.Json)
+priv struct SnapshotPart { generation: u64, consumed: u64, entries: Vec<StateEntry> }
+
+priv fn finish_values(move rows: StateRows, op: str, generation: u64, consumed: u64, requested: u64) -> Reply {
+    if op == "snapshot" {
+        return success(std.json.encode(SnapshotPart { generation, consumed, entries: move rows.entries }))
+    }
+    if consumed < requested { return failure("batchTooLarge") }
+    success(std.json.encode(rows.entries))
+}
+
 @derive(Copy)
 priv struct StatePageFull {}
 
@@ -54,14 +68,15 @@ priv fn requested_keys(args: Vec<str>) -> Vec<str> fails { ReadFailure } {
 priv fn state_values(s: State, args: Vec<str>, image: [u8]) -> Reply {
     let keys = try { requested_keys(args)? } catch { e => return failure(e.reason) }
     let rows = StateRows { entries: [], bytes: 0 }
-    for key in keys {
+    for i in 0..keys.len() {
+        let key = keys[i]
         let .Some(value) = s.data.read(key) else { continue }
         try { rows.append(key, value, STATE_READ_LIMIT, image)? } catch {
-            StatePageFull {} => return failure("batchTooLarge"),
+            StatePageFull {} => return finish_values(move rows, args[1], s.data_generation, i, keys.len()),
             ValueUnavailable {} => return failure(VALUE_UNAVAILABLE),
         }
     }
-    success(std.json.encode(rows.entries))
+    finish_values(move rows, args[1], s.data_generation, keys.len(), keys.len())
 }
 
 priv fn scan_digest(scope_id: str, lower: str, upper: str) -> str {

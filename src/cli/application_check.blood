@@ -62,6 +62,16 @@ priv fn check_records(client: Client) -> Reply
     if second.entries.len() != 1 || second.entries[0].key != "workspace/item" || second.nextCursor.is_some() {
         return failure("invalid continuation")
     }
+    let keys: Vec<str> = ["workspace/item"]
+    for i in 1..=CHECKPOINT_INTERVAL { keys.push("notes/$i") }
+    keys.push("workspace/index")
+    let image = client.snapshot(keys, 2 * FILE_CHUNK)?
+    if image.len() != CHECKPOINT_INTERVAL + 1 || image.contains("notes/2") ||
+        image.get_cloned("notes/1") != .Some(StoredValue.text(checkpoint_record())) ||
+        image.get_cloned("workspace/item") != rows.get_cloned("workspace/item") ||
+        image.get_cloned("workspace/index") != rows.get_cloned("workspace/index") {
+        return failure("incomplete workspace snapshot across checkpoint and log")
+    }
     success("records verified")
 }
 

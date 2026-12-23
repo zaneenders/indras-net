@@ -22,6 +22,11 @@ priv fn competing_edits()
 
 priv fn media_cycle(lane: u64) -> bool
     needs { indra.Store } fails { indra.StateError } {
+    let keys: Vec<str> = ["media/metadata"]
+    if lane == 2 {
+        for i in 1..indra.STATE_READ_LIMIT { keys.push("media/related/$i") }
+    }
+    keys.push("media/details")
     for i in 1..=32 {
         if lane == 0 {
             let batch = indra.StoreBatch.new()
@@ -31,7 +36,14 @@ priv fn media_cycle(lane: u64) -> bool
             }
             let _ = indra.Store.commit(batch, .Session { name: "media", sequence: i })?
         } else {
-            let pair = indra.Store.values(["media/metadata", "media/details"])?
+            let pair = if lane == 1 {
+                indra.Store.values(keys)?
+            } else {
+                try { indra.Store.snapshot(keys, 1024)? } catch {
+                    indra.StateError.SnapshotChanged => continue,
+                    _ => ?,
+                }
+            }
             if pair.get_cloned("media/metadata") != pair.get_cloned("media/details") { return false }
         }
     }
@@ -42,10 +54,32 @@ priv fn check_consistency()
     needs { indra.Store, std.tasks.Tasks } fails { Check, indra.StateError } {
     competing_edits()?
     check_timeline()?
-    let lanes = std.tasks.run_workers(2) { i => try media_cycle(i) }
+    check_snapshot()?
+    let lanes = std.tasks.run_workers(3) { i => try media_cycle(i) }
     for result in lanes {
         if !(result is .Ok(true)) { fail Check { reason: "inconsistent media read" } }
     }
     let before = indra.Store.value("media/details")?
     if before != .Some(indra.StoredValue.text("32")) { fail Check { reason: "media write missing" } }
+}
+
+// A timeline can need more than one page of keys, and the document and
+// media details can each fit separately while exceeding a page together.
+priv fn check_snapshot() needs { indra.Store } fails { Check, indra.StateError } {
+    let body = indra.StoredValue.text(std.text.repeat("a", 600000))
+    let batch = indra.StoreBatch.new()
+    batch.put("record", body.clone())
+    batch.put("details", body.clone())
+    batch.put("subject", indra.StoredValue.text("outdoors"))
+    let _ = indra.Store.commit(batch, .Id("snapshot-record"))?
+    let keys: Vec<str> = ["record", "missing", "details", "record"]
+    if !((try indra.Store.values(keys)) is .Err(.BatchTooLarge)) { fail Check { reason: "expected byte limit" } }
+    for i in 0..100 { keys.push("missing/$i") }
+    keys.push("subject")
+    let rows = indra.Store.snapshot(keys, 2_000_000)?
+    if rows.len() != 3 || rows.get_cloned("record") != .Some(body.clone()) ||
+        rows.get_cloned("details") != .Some(body.clone()) ||
+        rows.get_cloned("subject") != .Some(indra.StoredValue.text("outdoors")) {
+        fail Check { reason: "incomplete multi-page snapshot" }
+    }
 }

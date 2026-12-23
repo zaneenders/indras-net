@@ -178,6 +178,9 @@ pub layer Embedded(config: EmbeddedConfig): Store, Jobs, Blobs, Discovery, Clust
     defer close_local(move db)
 
     fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } { local_values(db, keys)? }
+    fn snapshot(keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue> fails { StateError } {
+        read_snapshot(keys, max_bytes) { args => local_request(db, args) }?
+    }
     fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
         local_scan(db, lower, upper, after, limit)?
     }

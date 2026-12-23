@@ -17,6 +17,10 @@ blood test -k 'objects:'
 blood show indra.Remote indra.Memory indra.Embedded indra.EmbeddedConfig
 # Exercise Memory and Embedded with workspace operations and recovery tests.
 blood test -k 'services:'
+# Read up to 1,024 keys at one generation with an explicit key and value byte budget.
+blood show indra.Store.snapshot indra.Client.snapshot indra.StateError
+# Check for mixed revisions, byte limits and lost quorums during grouped reads.
+blood test -k 'snapshot reads:' -k 'reads: batch'
 # Run optimized tests and the worker schedules that require VM fibers.
 blood test --release --skip-tag deterministic && blood test --engine vm --tag deterministic
 # Run all seeded tests, including VM worker schedules, across 64 seeds.
@@ -81,4 +85,14 @@ mkdir -p -m 700 "$HOME/.local/state/indra-blood/run"
 ./indra store drop-node 127.0.0.1:7332 --request-id remove-beta
 # Compact and verify the local KV database with its daemon stopped.
 ./indra storage compact
+```
+
+## Blood Raft integration
+
+```sh
+# From the Indra root, stage both working trees in an isolated workspace.
+work=$(mktemp -d) && cp -R examples/raft/. "$work/" && mkdir "$work/indra" "$work/raft"
+cp -R package.blood src "$work/indra/" && cp -R ../blood-raft/package.blood ../blood-raft/src "$work/raft/"
+# Exercise Indra edits, reads, failover and snapshot recovery on blood-raft.
+(cd "$work" && blood pkg lock && blood check && blood lint src && blood test -k 'workspace raft:')
 ```

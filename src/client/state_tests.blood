@@ -84,3 +84,56 @@ test "application failures distinguish retryable transport, bounds, conflict and
     assert (try state_result(failure("invalidKeys"))) is .Err(.InvalidKeys)
     assert (try state_result(failure("queue full"))) is .Err(.Rejected("queue full"))
 }
+
+test "snapshot reads: changing a row between pages rejects the entire result" {
+    let state = new_state()
+    let keys: Vec<str> = ["record"]
+    for i in 1..STATE_READ_LIMIT { keys.push("missing/$i") }
+    keys.push("details")
+    assert apply(mut state, ["store", "put", "record", "before", "--request-id", "first"]).ok
+    let calls = 0u64
+    let result = try read_snapshot(keys, 1024) { args =>
+        calls += 1
+        if calls == 2 {
+            let edit = StoreBatch.new()
+            edit.put("record", StoredValue.text("after"))
+            edit.put("details", StoredValue.text("after"))
+            assert apply(mut state, batch_command(edit, .Id("second"))).ok
+        }
+        read_state(state, args, "workspace", b"")
+    }
+    assert calls == 2 && result is .Err(.SnapshotChanged)
+    let rows = read_snapshot(keys, 1024) { args => read_state(state, args, "workspace", b"") }?
+    assert rows.len() == 2 && rows.get_cloned("record") == rows.get_cloned("details")
+}
+
+test "snapshot reads: validate progress, requested prefix and unique order" {
+    let a = StateEntry { key: "a", value: StoredValue.text("1") }
+    let b = StateEntry { key: "b", value: StoredValue.text("2") }
+    for page in [
+        SnapshotPart { generation: 1, consumed: 0, entries: [] },
+        SnapshotPart { generation: 1, consumed: 3, entries: [] },
+        SnapshotPart { generation: 1, consumed: 1, entries: [b.clone()] },
+        SnapshotPart { generation: 1, consumed: 2, entries: [a.clone(), a.clone()] },
+        SnapshotPart { generation: 1, consumed: 2, entries: [b.clone(), a.clone()] },
+    ] {
+        let result = try read_snapshot(["a", "b"], 4) { _ => success(std.json.encode(page)) }
+        assert result is .Err(.InvalidResponse)
+    }
+}
+
+test "snapshot reads: bound keys and count only returned key and value bytes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Memory() } {
+        let _ = Store.put("é", StoredValue.text("abc"), .Id("put"))?
+        let keys: Vec<str> = ["é", "absent", "é"]
+        assert Store.snapshot(keys, 5)?.len() == 1
+        assert (try Store.snapshot(keys, 4)) is .Err(.BatchTooLarge)
+        assert Store.snapshot(["absent"], 0)?.is_empty()
+        assert Store.snapshot([], 0)?.is_empty()
+        assert (try Store.snapshot([std.text.repeat("a", kv.MAX_KEY_LEN)], 5)) is .Err(.InvalidKeys)
+        while keys.len() < SNAPSHOT_KEY_LIMIT { keys.push("é") }
+        assert Store.snapshot(keys, 5)?.len() == 1
+        keys.push("one too many")
+        assert (try Store.snapshot(keys, 5)) is .Err(.InvalidLimit)
+    }
+}

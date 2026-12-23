@@ -138,6 +138,31 @@ priv fn restore_heartbeats(mut r: Raft, term: u64, earlier: Vec<str>) {
     for peer in earlier { raft_note_response(mut r, peer) }
 }
 
+// All requests in the group must have arrived before this exchange starts.
+// Keep the election timer's contact window independent of read traffic.
+priv fn confirm_reads(mut n: Node, count: u64) -> bool
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    if n.raft.leader != n.raft.id { return false }
+    let term = n.raft.term
+    let config = n.raft.config_index
+    let earlier = std.mem.replace(mut n.raft.responsive, [])
+    defer restore_heartbeats(mut n.raft, term, earlier)
+    n.timings.read_rounds += 1
+    n.timings.read_count += count
+    replicate(mut n)?
+    let _ = replay(mut n)?
+    n.raft.leader == n.raft.id && term == n.raft.term && n.applied == n.raft.commit &&
+        raft_term_at(n.raft, n.raft.commit) == term && n.raft.old.is_empty() &&
+        config == n.raft.config_index && config <= n.raft.commit &&
+        n.raft.voters.contains(n.raft.id) && raft_responsive(n.raft, n.raft.voters)
+}
+
+priv fn answer_read(n: Node, args: Vec<str>, confirmed: bool) -> Reply needs { ReplicaStore, std.sys.Clock } {
+    if !confirmed { return failure("could not confirm read quorum") }
+    if args == ["jobs", "time"] { return success("${leader_millis()}") }
+    ReplicaStore.query(n, args)
+}
+
 fn transact(mut n: Node, args: Vec<str>) -> Reply
     needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if n.raft.leader.is_empty() { return failure("leader unknown, retry after election") }
@@ -145,21 +170,8 @@ fn transact(mut n: Node, args: Vec<str>) -> Reply
     let change = args[0] == "store" && args.len() >= 2 && (args[1] == "add-node" || args[1] == "drop-node")
     let write = is_write(args)
     if !change && !write {
-        // Count only fresh replies for this read, but keep both sets of
-        // acknowledgements for the leader's current heartbeat window.
-        let term = n.raft.term
-        let earlier = std.mem.replace(mut n.raft.responsive, [])
-        defer restore_heartbeats(mut n.raft, term, earlier)
-        replicate(mut n)?
-        let _ = replay(mut n)?
-        if n.raft.leader != n.raft.id || term != n.raft.term ||
-            raft_term_at(n.raft, n.raft.commit) != term ||
-            !n.raft.old.is_empty() || n.raft.config_index > n.raft.commit ||
-            !raft_responsive(n.raft, n.raft.voters) {
-            return failure("could not confirm read quorum")
-        }
-        if args == ["jobs", "time"] { return success("${leader_millis()}") }
-        return ReplicaStore.query(n, args)
+        let confirmed = confirm_reads(mut n, 1)?
+        return answer_read(n, args, confirmed)
     }
     if write {
         if oversized_write(args) { return failure("command exceeds 4 MiB") }

@@ -44,7 +44,7 @@ priv fn accepts_application(args: Vec<str>) -> bool {
     let op = args[1]
     if args[0] == "files" { return op == "owned" }
     if args[0] == "store" {
-        return op == "get" || op == "values" || op == "scan" || op == "batch" || op == "put" || op == "delete"
+        return op == "get" || op == "values" || op == "snapshot" || op == "scan" || op == "batch" || op == "put" || op == "delete"
     }
     args[0] == "jobs" && (op == "time" || op == "page" || op == "show" || op == "next" || op == "enqueue" ||
         op == "claim" || op == "checkpoint" || op == "renew" || op == "finish" || op == "expire" || op == "prune" || op == "cancel")

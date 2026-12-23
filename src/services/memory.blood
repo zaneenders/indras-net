@@ -47,6 +47,9 @@ pub layer Memory(): Store, Jobs, Blobs, Discovery, Cluster
     fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } {
         provide { MemoryDisk(disk), std.sys.SimFs } { local_values(db, keys)? }
     }
+    fn snapshot(keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue> fails { StateError } {
+        read_snapshot(keys, max_bytes) { args => memory_request(disk, db, args) }?
+    }
     fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
         provide { MemoryDisk(disk), std.sys.SimFs } { local_scan(db, lower, upper, after, limit)? }
     }

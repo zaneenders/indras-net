@@ -142,6 +142,8 @@ test "transport: a stalled reply cannot block a healthy reader or extend its own
             match move work { .Request { fd, .. } => std.sys.Net.close_quiet(move fd) }
         }
         let commands: Vec<Vec<str>> = []
+        let reads = Vec.new_linear<ReadRequest>()
+        defer close_reads(move reads)
         let clients = Vec.new_linear<std.os.Fd>()
         defer Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
         let addr = std.sys.SocketAddr.localhost(7001)
@@ -164,7 +166,7 @@ test "transport: a stalled reply cannot block a healthy reader or extend its own
             std.sim.NetCtrl.set_faults(faults)
             std.sim.TapeCtrl.load([1u64])
             let req = std.json.encode(Request { scope_id: binding(n.config), args: [op.clone()] })
-            process(mut n, move server, req, queue, mut commands, mut clients, mut out, mut swim)?
+            process(mut n, move server, req, queue, mut reads, mut commands, mut clients, mut out, mut swim)?
         }
         assert clients.is_empty_linear() && commands.is_empty() && std.sim.ClockCtrl.sleeps() == 0
         assert out.frames.len() == 2
