@@ -20,7 +20,9 @@ priv fn publish_media(client: Client, direct: Client, nodes: Vec<Status>, path: 
     reserve.require("media/current", .None)
     reserve.put("media/upload", intent.clone())
     let _ = client.commit(reserve, .Id("reserve-media"))?
-    client.owned_put(copies[0], path, { _ => true })?
+    client.owned_put_from(copies[0], |at: u64, limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
+        .Ok(bytes.slice(at, at + limit))
+    }, { _ => true })?
     let interrupted = try client.owned_put(copies[1], path, { _ => false })
     if !(interrupted is .Err(.Cancelled)) || client.owned_present(copies[1])? || client.value("media/current")?.is_some() {
         return failure("incomplete upload was published")

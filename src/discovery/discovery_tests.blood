@@ -12,7 +12,7 @@ fn discovery_fixture(port: str, client: bool) -> Config {
     }
 }
 
-fn share_gossip(mut to: Discovery, mut from: Discovery, now: u64) -> bool {
+fn share_gossip(mut to: DiscoveryState, mut from: DiscoveryState, now: u64) -> bool {
     let peer = to.members[0].peer
     let gossip = swim_gossip(mut from, peer, peer)
     if !valid_swim_gossip(to, gossip) { return false }
@@ -20,7 +20,7 @@ fn share_gossip(mut to: Discovery, mut from: Discovery, now: u64) -> bool {
     true
 }
 
-fn miss_probe(mut d: Discovery, i: u64, now: u64) {
+fn miss_probe(mut d: DiscoveryState, i: u64, now: u64) {
     d.priority = i
     d.next_probe = now
     let calls = swim_step(mut d, [], now)

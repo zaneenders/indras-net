@@ -35,13 +35,13 @@ struct SwimAck {
 
 struct SwimCall { ping: SwimPing, deadline: u64 }
 
-fn swim_slow(mut d: Discovery) {
+fn swim_slow(mut d: DiscoveryState) {
     d.stats.health = std.num.min(SWIM_MAX_HEALTH, d.stats.health + 1)
 }
 
-fn swim_timeout(d: Discovery) -> u64 { d.timeout_ns * (1 + d.stats.health) }
+fn swim_timeout(d: DiscoveryState) -> u64 { d.timeout_ns * (1 + d.stats.health) }
 
-fn swim_suspect(mut d: Discovery, i: u64, observer: str, now: u64) {
+fn swim_suspect(mut d: DiscoveryState, i: u64, observer: str, now: u64) {
     let scale = 1u64
     let size = d.members.len()
     while size >= 10 {
@@ -56,7 +56,7 @@ fn swim_suspect(mut d: Discovery, i: u64, observer: str, now: u64) {
     d.priority = i
 }
 
-fn swim_confirm(mut d: Discovery, i: u64, observer: str) {
+fn swim_confirm(mut d: DiscoveryState, i: u64, observer: str) {
     let local = d.members[0].peer
     let added = false
     let _ = d.suspicions.modify(i) { mut s =>
@@ -73,7 +73,7 @@ fn swim_confirm(mut d: Discovery, i: u64, observer: str) {
     if added && observer == local { announce(mut d, i) }
 }
 
-fn swim_expire(mut d: Discovery, now: u64) {
+fn swim_expire(mut d: DiscoveryState, now: u64) {
     if d.suspicions.is_empty() { return }
     let expired: Vec<u64> = []
     d.suspicions.for_each { i, s => if now >= s.deadline { expired.push(i) } }
@@ -84,7 +84,7 @@ fn swim_expire(mut d: Discovery, now: u64) {
     }
 }
 
-fn swim_missed(mut d: Discovery, round: SwimRound, now: u64) {
+fn swim_missed(mut d: DiscoveryState, round: SwimRound, now: u64) {
     let i = round.target
     let m = d.members[i]
     if m.incarnation != round.incarnation || m.state == "retired" || m.state == "unreachable" { return }
@@ -100,7 +100,7 @@ fn swim_missed(mut d: Discovery, round: SwimRound, now: u64) {
     }
 }
 
-fn swim_next(mut d: Discovery) -> u64 {
+fn swim_next(mut d: DiscoveryState) -> u64 {
     let priority = std.mem.replace(mut d.priority, 0)
     if priority != 0 && d.members[priority].state != "retired" {
         for j in 0..d.order.len() {
@@ -122,7 +122,7 @@ fn swim_next(mut d: Discovery) -> u64 {
     d.order.try_pop() ?? 0
 }
 
-fn swim_helpers(mut d: Discovery, target: u64) -> Vec<str> {
+fn swim_helpers(mut d: DiscoveryState, target: u64) -> Vec<str> {
     let peers: Vec<str> = []
     let eligible = 0u64
     for i in 1..d.members.len() {
@@ -139,7 +139,7 @@ fn swim_helpers(mut d: Discovery, target: u64) -> Vec<str> {
     peers
 }
 
-fn swim_ping(mut d: Discovery, sequence: u64, peer: str, target: str) -> SwimPing {
+fn swim_ping(mut d: DiscoveryState, sequence: u64, peer: str, target: str) -> SwimPing {
     SwimPing {
         sequence, to: peer.clone(), target: target.clone(), gossip: swim_gossip(mut d, peer, target),
     }
@@ -147,7 +147,7 @@ fn swim_ping(mut d: Discovery, sequence: u64, peer: str, target: str) -> SwimPin
 
 // One outstanding round per observer. Keep the direct socket open while
 // the helpers race, so a slightly late direct ACK can still win.
-fn swim_step(mut d: Discovery, voters: Vec<str>, now: u64) -> Vec<SwimCall> {
+fn swim_step(mut d: DiscoveryState, voters: Vec<str>, now: u64) -> Vec<SwimCall> {
     swim_expire(mut d, now)
     let calls: Vec<SwimCall> = []
     if d.active is .Some(active) {

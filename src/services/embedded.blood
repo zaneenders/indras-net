@@ -1,0 +1,196 @@
+namespace indra
+
+// The peer identifies this one voter and its owned files. No listener is opened.
+pub struct EmbeddedConfig {
+    pub store: str,
+    pub name: str,
+    pub peer: str,
+    pub directory: str,
+}
+
+pub enum EmbeddedError {
+    InvalidConfig, WrongStore, InvalidReplica { reason: str },
+    Io { kind: std.sys.IoKind, path: str }, Random,
+}
+
+priv linear struct LocalNode {
+    lock: std.os.Fd,
+    owned: OwnedStorage,
+    uploads: OwnedTransfers,
+    node: Node,
+    failed: bool,
+}
+
+priv fn local_config(options: EmbeddedConfig, cluster: str) -> Config {
+    Config {
+        store: options.store.clone(), name: options.name.clone(), peer: options.peer.clone(),
+        cluster: cluster.clone(), replica: cluster.clone(), genesis: options.peer.clone(),
+        listen: options.peer.clone(), client: false, seeds: [], shared: "",
+        directory: std.path.join(options.directory, "replica"), blob: std.path.join(options.directory, "blobs"),
+        probe_interval_ms: SWIM_PERIOD / 1000000, request_timeout_ms: SWIM_TIMEOUT / 1000000,
+    }
+}
+
+priv fn open_local(options: EmbeddedConfig) -> Mutex<LocalNode>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let root = options.directory
+    if !root.starts_with("/") || root == "/" || std.path.normalize(root) != root ||
+        options.store.is_empty() || options.name.is_empty() || options.name.len() > SWIM_NAME_BYTES ||
+        !valid_contact(options.peer) { fail .InvalidConfig }
+    try {
+        ensure_storage_root(root)?
+        private_owned_path(root, .Dir)?
+        let path = std.path.join(root, "node.json")
+        let directory = std.path.join(root, "replica")
+        private_directory(directory)?
+        let lock = std.sys.Fs.open(std.path.join(directory, "lock"), .ReadWriteCreateNoFollow)?
+        errdefer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let config = if std.sys.Fs.exists(path)? {
+            let saved = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
+            if saved.store != options.store { fail EmbeddedError.WrongStore }
+            if saved != local_config(options, saved.cluster) || !valid_config(saved, path) {
+                fail EmbeddedError.InvalidConfig
+            }
+            saved
+        } else {
+            let c = local_config(options, file_digest(std.sys.Random.bytes(32)?))
+            if !valid_config(c, path) { fail EmbeddedError.InvalidConfig }
+            create_replica(c)?
+            durable(path, std.json.encode(c))?
+            c
+        }
+        let owned = open_owned_storage(config)?
+        errdefer close_owned_storage(move owned)
+        let n = new_node(config, path, std.sys.Clock.now())
+        provide { MemoryReplica } {
+            let recovered = recover(mut n)?
+            if !recovered.ok { fail EmbeddedError.InvalidReplica(recovered.body.clone()) }
+            if n.raft.voters != [n.raft.id.clone()] || !n.raft.old.is_empty() || !n.raft.learners.is_empty() ||
+                n.raft.commit != raft_last(n.raft) || n.state.pending_change.is_some() {
+                fail EmbeddedError.InvalidReplica("expected a single stable voter")
+            }
+            raft_elect(mut n.raft)
+            if n.raft.leader != n.raft.id { fail EmbeddedError.InvalidReplica("could not elect local voter") }
+            persist(mut n)?
+            let _ = replay(mut n)?
+        }
+        n.timings.recovery = std.sys.Clock.now() - n.started
+        Mutex.new(LocalNode {
+            lock: move lock, owned: move owned, uploads: new_owned_transfers(), node: move n, failed: false,
+        })
+    } catch {
+        std.sys.IoError { kind, path } => fail .Io { kind, path },
+        std.os.Errno { .. } => fail .Random,
+        std.Malformed { .. } | std.json.Bad { .. } => fail .InvalidReplica("invalid replica data"),
+        _ => ?
+    }
+}
+
+priv fn close_local(move db: Mutex<LocalNode>) needs { std.sys.Fs } {
+    let LocalNode { lock, owned, .. } = Mutex.into_inner(move db)
+    close_owned_storage(move owned)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+// A single voter commits synchronously. Drive timers on access and checkpoint
+// under the same lock so the layer needs neither a network nor a task pool.
+priv fn local_command(mut n: Node, args: Vec<str>) -> Reply
+    needs { ReplicaStore, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.json.Bad } {
+    if args[0] == "worker-presence" { return observe_worker(mut n.timings, args, std.sys.Clock.now()) }
+    if args == ["jobs", "time"] { return success("${leader_millis()}") }
+    let write = is_write(args)
+    if write && oversized_write(args) { return failure("command exceeds 4 MiB") }
+    propose_expirations(mut n)
+    let start = std.sys.Clock.now()
+    if write && raft_submit(mut n.raft, log_command(args)) == 0 { return failure("proposal refused") }
+    persist(mut n)?
+    let result = replay(mut n)?
+    if write { record_write(mut n.timings, std.sys.Clock.now() - start, result.ok) }
+    let prior = n.raft.base.index
+    let checkpoint_start = std.sys.Clock.now()
+    checkpoint(mut n)?
+    if n.raft.base.index != prior { n.timings.checkpoint = std.sys.Clock.now() - checkpoint_start }
+    if write { move result } else { ReplicaStore.query(n, args) }
+}
+
+priv fn local_request(db: Mutex<LocalNode>, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    db.with { mut local =>
+        if local.failed { return failure(LOCAL_UNAVAILABLE) }
+        provide { MemoryReplica } {
+            let reply: Option<Reply> = try local_command(mut local.node, args)
+            let .Some(result) = reply else {
+                // A failed sync can leave a committed entry with no receipt in memory.
+                // Only recovery may decide which prefix is safe to serve next.
+                local.failed = true
+                return failure(LOCAL_UNAVAILABLE)
+            }
+            result
+        }
+    }
+}
+
+priv fn local_file(db: Mutex<LocalNode>, host: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Clock } {
+    db.with { mut local =>
+        if local.failed { return failure(LOCAL_UNAVAILABLE) }
+        if local.node.config.peer != host { return failure("unknown cluster member") }
+        file_server(local.node.config.blob, "", host, mut local.uploads, args)
+    }
+}
+
+priv fn local_values(db: Mutex<LocalNode>, keys: Vec<str>) -> Map<str, StoredValue>
+    needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    read_values(keys) { args => local_request(db, args) }?
+}
+
+priv fn local_scan(db: Mutex<LocalNode>, lower: str, upper: str, after: Option<StateCursor>, limit: u64)
+    -> StatePage needs { std.sys.Fs, std.sys.Clock } fails { StateError } {
+    let scope_id = db.with { local => binding(local.node.config) }
+    scan_values(scope_id, lower, upper, after, limit) { args => local_request(db, args) }?
+}
+
+priv const LOCAL_UNAVAILABLE: str = "local replica storage unavailable, reopen to recover"
+
+priv fn local_peers(db: Mutex<LocalNode>) -> Vec<str> fails { StateError } {
+    db.with_try { mut local =>
+        if local.failed { fail StateError.Unavailable }
+        [local.node.config.peer.clone()]
+    }
+}
+
+priv fn local_members(db: Mutex<LocalNode>) -> Vec<Member> fails { StateError } {
+    db.with_try { mut local =>
+        if local.failed { fail StateError.Unavailable }
+        local.node.discovery.members.clone()
+    }
+}
+
+priv fn local_status(db: Mutex<LocalNode>, host: str) -> Status needs { std.sys.Clock } fails { StateError } {
+    db.with_try { mut local =>
+        if local.failed || local.node.config.peer != host { fail StateError.Unavailable }
+        node_status(local.node, .None)
+    }
+}
+
+pub layer Embedded(config: EmbeddedConfig): Store, Jobs, Blobs, Discovery, Cluster
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let db: Mutex<LocalNode> = open_local(config)?
+    defer close_local(move db)
+
+    fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } { local_values(db, keys)? }
+    fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
+        local_scan(db, lower, upper, after, limit)?
+    }
+    fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError } {
+        state_result(local_request(db, batch_command(batch, id)))?
+    }
+    fn job_request(args: Vec<str>) -> Reply { local_request(db, args) }
+    fn storage_peers() -> Vec<str> fails { StateError } { local_peers(db)? }
+    fn catalog_request(args: Vec<str>) -> Reply { local_request(db, args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply { local_file(db, host, args) }
+    fn peers() -> Vec<str> fails { StateError } { local_peers(db)? }
+    fn members() -> Vec<Member> fails { StateError } { local_members(db)? }
+    fn status() -> Status fails { StateError } { local_status(db, config.peer)? }
+    fn status_at(host: str) -> Status fails { StateError } { local_status(db, host)? }
+    fn roster() -> Vec<str> fails { StateError } { local_peers(db)? }
+}

@@ -160,6 +160,13 @@ priv fn publish(mut n: Node, move prepared: Prepared) needs { ReplicaStore, std.
     if std.num.max(released, bytes) >= 16 * 1024 * 1024 { let _ = std.mem.trim_heap() }
 }
 
+priv fn checkpoint(mut n: Node) needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(snap) = capture(n) else { return }
+    ReplicaStore.pin(snap.base.index)?
+    let prepared = prepare(n.config, move snap)?
+    publish(mut n, move prepared)?
+}
+
 priv fn checkpoint_worker(c: Config, input: std.sync.Channel<Snapshot>, output: std.sync.Channel<Result<Prepared, std.sys.IoError>>)
     needs { ReplicaStore } {
     loop {

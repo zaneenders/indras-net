@@ -1,0 +1,67 @@
+namespace indra
+
+// Keep the virtual disk private to the layer. Indra sees the same filesystem
+// across requests, while the application retains its own Fs and simulation.
+priv layer MemoryDisk(disk: Mutex<std.sim.SimFs>): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        disk.with_try { mut fs => std.sim.sim_fs_run(mut fs, op)? }
+    }
+    fn crash(seed: u64) { disk.with { mut fs => std.sim.sim_fs_crash(mut fs, seed) } }
+    fn crash_from(mut t: std.Tape) { disk.with { mut fs => std.sim.sim_fs_crash_from(mut fs, mut t) } }
+    fn faults(f: std.sim.SimFsFaults) { disk.with { mut fs => fs.faults = f } }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        disk.with { mut fs => fs.faults = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space) }
+    }
+}
+
+priv const MEMORY_PEER: str = "127.0.0.1:1"
+
+priv fn memory_disk() -> Mutex<std.sim.SimFs> {
+    Mutex.new(std.sim.sim_fs(std.sim.SimFsFaults {
+        eio_at: 0, space: 0, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0,
+        short_write_at: 0, drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+    }))
+}
+
+priv fn open_memory(disk: Mutex<std.sim.SimFs>) -> Mutex<LocalNode>
+    needs { std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let config = EmbeddedConfig { store: "memory", name: "memory", peer: MEMORY_PEER, directory: "/indra" }
+    provide { MemoryDisk(disk), std.sys.SimFs } { open_local(config)? }
+}
+
+priv fn close_memory(disk: Mutex<std.sim.SimFs>, move db: Mutex<LocalNode>) {
+    provide { MemoryDisk(disk), std.sys.SimFs } { close_local(move db) }
+}
+
+priv fn memory_request(disk: Mutex<std.sim.SimFs>, db: Mutex<LocalNode>, args: Vec<str>) -> Reply
+    needs { std.sys.Clock } {
+    provide { MemoryDisk(disk), std.sys.SimFs } { local_request(db, args) }
+}
+
+pub layer Memory(): Store, Jobs, Blobs, Discovery, Cluster
+    needs { std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let disk: Mutex<std.sim.SimFs> = memory_disk()
+    let db: Mutex<LocalNode> = open_memory(disk)?
+    defer close_memory(disk, move db)
+
+    fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } {
+        provide { MemoryDisk(disk), std.sys.SimFs } { local_values(db, keys)? }
+    }
+    fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
+        provide { MemoryDisk(disk), std.sys.SimFs } { local_scan(db, lower, upper, after, limit)? }
+    }
+    fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError } {
+        state_result(memory_request(disk, db, batch_command(batch, id)))?
+    }
+    fn job_request(args: Vec<str>) -> Reply { memory_request(disk, db, args) }
+    fn storage_peers() -> Vec<str> fails { StateError } { local_peers(db)? }
+    fn catalog_request(args: Vec<str>) -> Reply { memory_request(disk, db, args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        provide { MemoryDisk(disk), std.sys.SimFs } { local_file(db, host, args) }
+    }
+    fn peers() -> Vec<str> fails { StateError } { local_peers(db)? }
+    fn members() -> Vec<Member> fails { StateError } { local_members(db)? }
+    fn status() -> Status fails { StateError } { local_status(db, MEMORY_PEER)? }
+    fn status_at(host: str) -> Status fails { StateError } { local_status(db, host)? }
+    fn roster() -> Vec<str> fails { StateError } { local_peers(db)? }
+}

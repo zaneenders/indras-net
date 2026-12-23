@@ -1,7 +1,6 @@
 namespace indra
 
 pub struct Worker {
-    pub client: Client,
     pub definition: JobDefinition,
     pub name: str,
     pub max_concurrent: u64,
@@ -30,7 +29,7 @@ priv struct ProgressSample { stage: u8, completed: u64 }
 priv struct LocalLease { until: u64, progress: Option<ProgressSample> }
 
 pub struct JobContext {
-    pub client: Client, pub definition: JobDefinition, pub worker: str,
+    pub definition: JobDefinition, pub worker: str,
     pub id: str, pub attempt: u64, pub input: str,
     pub resume: Option<JobStep>,
     priv policy: JobAttemptPolicy,
@@ -61,24 +60,11 @@ pub fn JobContext.report(context: JobContext, stage: u8, completed: u64) -> bool
     }
 }
 
-priv shareable service WorkerStore {
-    fn request(args: Vec<str>) -> Reply
-}
-
-priv layer WorkerRemote(client: Client): WorkerStore needs { SocketDial, std.sys.Net, std.sys.Clock } {
-    fn request(args: Vec<str>) -> Reply {
-        if args[0] == "worker-presence" && client.socket.is_none() {
-            return exchange(client.scope_id, client.peer, args, PRESENCE_TIMEOUT) ?? failure("worker observation unavailable")
-        }
-        client.request(args)
-    }
-}
-
-priv fn worker_request(args: Vec<str>, until: u64) -> Reply needs { WorkerStore, std.sys.Clock } fails { JobError } {
+priv fn worker_request(args: Vec<str>, until: u64) -> Reply needs { Jobs, std.sys.Clock } fails { JobError } {
     for i in 0..3 {
         if std.tasks.scope_cancelled() { fail .Cancelled }
         if std.sys.Clock.now() >= until { fail .LeaseLost }
-        let reply = WorkerStore.request(args)
+        let reply = Jobs.job_request(args)
         if reply.ok { return move reply }
         if reply.body == "Stale attempt" || reply.body == "Stale lease" || reply.body == "Job unavailable" ||
             reply.body == "No active lease" || reply.body == "Invalid job command or stale lease" {
@@ -96,7 +82,7 @@ priv fn worker_request(args: Vec<str>, until: u64) -> Reply needs { WorkerStore,
 @derive(Copy)
 priv struct JobTime { start: u64, ms: u64 }
 
-priv fn job_time(until: u64) -> JobTime needs { WorkerStore, std.sys.Clock } fails { JobError } {
+priv fn job_time(until: u64) -> JobTime needs { Jobs, std.sys.Clock } fails { JobError } {
     let start = std.sys.Clock.now()
     let reply = worker_request(["jobs", "time"], until)?
     let .Some(ms) = job_number(reply.body) else { fail .InvalidResponse }
@@ -106,7 +92,7 @@ priv fn job_time(until: u64) -> JobTime needs { WorkerStore, std.sys.Clock } fai
 // A pruned receipt still confirms this exact mutation, but cannot grant
 // a live lease or supply the input needed to start a handler.
 priv fn job_mutation(move args: Vec<str>, until: u64) -> Option<Job>
-    needs { WorkerStore, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { Jobs, std.sys.Clock, std.sys.Random } fails { JobError } {
     let .Ok(id) = try std.Uuid.v4() else { fail .Unavailable }
     args.push("--request-id")
     args.push(id.text())
@@ -118,18 +104,16 @@ priv fn job_mutation(move args: Vec<str>, until: u64) -> Option<Job>
 // A retry receives the last committed step in JobContext.resume. References
 // to durable artifacts belong here, never the media bytes themselves.
 pub fn JobContext.save_step(context: JobContext, step: JobStep)
-    needs { SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { Jobs, std.sys.Clock, std.sys.Random } fails { JobError } {
     if !context.active() { fail .LeaseLost }
     if step.number == 0 || step.output.len() > JOB_RESULT_BYTES { fail .Rejected("Invalid job checkpoint") }
     let until = context.lease.with { value => value.until }
-    provide { WorkerRemote(context.client) } {
-        let now = job_time(until)?
-        let .Some(job) = job_mutation([
-            "jobs", "checkpoint", context.id.clone(), "${context.attempt}", "${now.ms}", "${step.number}", step.output.clone(),
-        ], until)? else { fail .LeaseLost }
-        if job.submission.id != context.id || job.state != "running" || job.attempts != context.attempt ||
-            job.checkpoint != .Some(step.clone()) { fail .InvalidResponse }
-    }
+    let now = job_time(until)?
+    let .Some(job) = job_mutation([
+        "jobs", "checkpoint", context.id.clone(), "${context.attempt}", "${now.ms}", "${step.number}", step.output.clone(),
+    ], until)? else { fail .LeaseLost }
+    if job.submission.id != context.id || job.state != "running" || job.attempts != context.attempt ||
+        job.checkpoint != .Some(step.clone()) { fail .InvalidResponse }
     if !context.active() { fail .LeaseLost }
 }
 
@@ -138,7 +122,7 @@ priv fn local_deadline(time: JobTime, expiry: u64) -> u64 {
 }
 
 priv fn supervise(context: JobContext, done: std.sync.WaitFlag, wake: std.sync.Channel<bool>, claim: Job, started: u64)
-    needs { WorkerStore, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { Jobs, std.sys.Clock, std.sys.Random } fails { JobError } {
     let window = context.policy.initial_ms()
     let local_limit = started.saturating_add(window.saturating_mul(1_000_000))
     let revision = claim.revision
@@ -211,7 +195,7 @@ priv fn perform_job(context: JobContext, done: std.sync.WaitFlag) -> Option<JobO
 }
 
 priv fn invoke_handler(context: JobContext, claim: Job, started: u64) -> JobOutcome
-    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { JobHandler, Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let done = std.sync.WaitFlag.new()
     let wake = std.sync.Channel.new<bool>(1)
     defer std.sync.Channel.release(move wake)
@@ -263,7 +247,7 @@ priv fn bounded_outcome(move outcome: JobOutcome) -> JobOutcome {
 }
 
 priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
-    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { JobHandler, Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let time = job_time(std.u64.MAX)?
     let id = offer.id
     if offer.expired {
@@ -285,7 +269,7 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
     }
     if std.sys.Clock.now() >= until { fail .LeaseLost }
     let context = JobContext {
-        client: worker.client.clone(), worker: worker.name.clone(), definition: worker.definition.clone(),
+        worker: worker.name.clone(), definition: worker.definition.clone(),
         id: id.clone(), attempt: claim.attempts, input: claim.submission.input.clone(),
         resume: claim.checkpoint.clone(), policy: claim.submission.attemptPolicy.clone(), lease: Mutex.new(LocalLease { until, progress: .None }),
     }
@@ -307,10 +291,10 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
 }
 
 priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
-    needs { JobHandler, WorkerStore, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { JobHandler, Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let key = worker.definition
     let registration: Vec<str> = ["worker-presence", std.json.encode(key), worker.name.clone(), "${worker.max_concurrent}"]
-    let _ = WorkerStore.request(registration)
+    let _ = Jobs.job_request(registration)
     let time = job_time(std.u64.MAX)?
     let next = worker_request([
         "jobs", "next", key.queue.clone(), key.name.clone(), "${key.version}", "${time.ms}", "${worker.max_concurrent}",
@@ -324,7 +308,7 @@ priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
     scope {
         let observer = fork {
             while !done.wait_cancel(.Some(WORKER_WINDOW / 3)) && !std.tasks.scope_cancelled() {
-                let _ = WorkerStore.request(registration)
+                let _ = Jobs.job_request(registration)
             }
         }
         defer std.tasks.Task.join_ok(move observer)
@@ -334,11 +318,11 @@ priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
 }
 
 pub fn Worker.poll(worker: Worker) -> Vec<Result<JobActivity, JobError>>
-    needs { SocketDial, JobHandler, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { Jobs, JobHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let key = worker.definition
     if worker.name.is_empty() || worker.name.len() > 128 || key.name.is_empty() || key.name.len() > 128 ||
         key.queue.is_empty() || key.queue.len() > 128 || worker.max_concurrent == 0 || worker.max_concurrent > LEASE_LIMIT {
         fail .InvalidWorker
     }
-    provide { WorkerRemote(worker.client) } { poll_slots(worker)? }
+    poll_slots(worker)?
 }

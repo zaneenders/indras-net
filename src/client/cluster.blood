@@ -1,7 +1,7 @@
 namespace indra
 
 @derive(std.Json)
-pub struct Cluster { pub nodes: Vec<Status>, pub unreachable: Vec<str> }
+pub struct ClusterView { pub nodes: Vec<Status>, pub unreachable: Vec<str> }
 
 priv fn status_rpc(scope_id: str, peer: str) -> Reply needs { std.sys.Net, std.sys.Clock } {
     exchange(scope_id, peer, ["status"], 500_000_000) ?? failure("RPC failed for $peer")
@@ -42,15 +42,20 @@ pub fn Client.status(client: Client) -> Status
     node
 }
 
-// Preserve roster order even when probes finish in a different order.
-pub fn Client.cluster(client: Client) -> Cluster
+pub fn Client.cluster(client: Client) -> ClusterView
     needs { SocketDial, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { StateError } {
-    let peers = client.peers()?
-    let result = Cluster { nodes: [], unreachable: [] }
+    provide { Remote(client) } { Cluster.view()? }
+}
+
+// Preserve roster order even when probes finish in a different order.
+pub fn Cluster.view() -> ClusterView
+    needs { Cluster, std.tasks.Tasks } fails { StateError } {
+    let peers = Cluster.roster()?
+    let result = ClusterView { nodes: [], unreachable: [] }
     let start = 0u64
     while start < peers.len() {
         let count = std.num.min(peers.len() - start, 4)
-        let statuses = std.tasks.run_workers(count) { i => try client.at(peers[start + i]).status() }
+        let statuses = std.tasks.run_workers(count) { i => try Cluster.status_at(peers[start + i]) }
         for status in statuses {
             match status {
                 .Ok(node) => result.nodes.push(node.clone()),

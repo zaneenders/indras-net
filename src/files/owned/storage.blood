@@ -23,12 +23,12 @@ priv fn private_directory(path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(std.path.parent(path) ?? "."))?
 }
 
-priv fn ensure_blob_root(blob: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if std.sys.Fs.exists(blob)? && std.sys.Fs.stat(blob)?.kind != .Dir {
-        fail std.sys.IoError { kind: .Denied, path: blob.clone() }
+priv fn ensure_storage_root(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(root)? && std.sys.Fs.stat(root)?.kind != .Dir {
+        fail std.sys.IoError { kind: .Denied, path: root.clone() }
     }
     let pending: Vec<str> = []
-    let dir = std.sys.Fs.resolve(blob)?
+    let dir = std.sys.Fs.resolve(root)?
     while !std.sys.Fs.exists(dir)? {
         pending.push(dir.clone())
         let .Ok(parent) = try std.path.parent(dir) else { fail std.sys.IoError { kind: .Invalid, path: dir } }
@@ -39,8 +39,8 @@ priv fn ensure_blob_root(blob: str) needs { std.sys.Fs } fails { std.sys.IoError
         let .Ok(next) = try pending.pop() else { break }
         private_directory(next)?
     }
-    let info = std.sys.Fs.stat(blob)?
-    if info.kind != .Dir || info.mode & 18 != 0 { fail std.sys.IoError { kind: .Denied, path: blob.clone() } }
+    let info = std.sys.Fs.stat(root)?
+    if info.kind != .Dir || info.mode & 18 != 0 { fail std.sys.IoError { kind: .Denied, path: root.clone() } }
 }
 
 priv fn owned_identity(root: str) -> OwnedIdentity needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -71,7 +71,7 @@ priv fn clear_owned_stages(work: str, key: str) needs { std.sys.Fs } fails { std
 priv fn open_owned_storage(c: Config) -> OwnedStorage
     needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
     if c.blob.is_empty() { return .Disabled }
-    ensure_blob_root(c.blob)?
+    ensure_storage_root(c.blob)?
     let root = owned_root(c.blob)
     private_directory(root)?
     let lock_path = std.path.join(root, "lock")

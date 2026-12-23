@@ -1,11 +1,7 @@
 namespace indra
 
 fn fixture_node(c: Config) -> Node {
-    Node {
-        timings: new_timings(), journal: new_journal(), config: c.clone(), config_path: "", discovery: discovery_new(c),
-        raft: replica_raft(c), state: new_state(),
-        applied: 0, started: 0, election: 0, heartbeat: 0,
-    }
+    new_node(c, "", 0)
 }
 
 test "checkpoint recovers state, receipts, offsets, leases and subsequent deltas" {
@@ -331,13 +327,6 @@ test "snapshot chunks survive duplicates, corruption and restart without publish
         assert recover(mut b)?.ok && b.raft.commit == 256
         assert read_live(b, ["store", "get", "data"]).body == value
     }
-}
-
-fn checkpoint(mut n: Node) needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(snap) = capture(n) else { return }
-    ReplicaStore.pin(snap.base.index)?
-    let prepared = prepare(n.config, move snap)?
-    publish(mut n, move prepared)?
 }
 
 test "background checkpoint retains concurrent writes and membership entries across restart" {

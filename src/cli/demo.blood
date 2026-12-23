@@ -39,7 +39,7 @@ fn launch(root: str, config: Config) -> std.sys.IoChild
 }
 
 fn demo_files(config: Config, root: str, b: str) -> Reply
-    needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    needs { SocketDial, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let a = config.peer
     let scope_id = binding(config)
     let path = "$root/sample"

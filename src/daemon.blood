@@ -277,11 +277,7 @@ fn serve(c: Config, config_path: str, application: str) -> Reply
     if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
     let owned = open_owned_storage(c)?
     defer close_owned_storage(move owned)
-    let n = Node {
-        timings: new_timings(), journal: new_journal(),
-        config: c.clone(), config_path: config_path.clone(), discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
-        applied: 0, started: std.sys.Clock.now(), election: 0, heartbeat: 0,
-    }
+    let n = new_node(c, config_path, std.sys.Clock.now())
     restore_members(mut n)
     if c.client {
         provide { MemoryReplica } { run_service(mut n, application)? }

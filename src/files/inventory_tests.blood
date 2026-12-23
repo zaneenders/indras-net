@@ -30,7 +30,7 @@ priv layer InventoryPeer(listener: std.os.Fd, node: Node, sha: str): std.sys.Net
 }
 
 priv fn only_copy_inventory(config: Config, node: str) -> BlobImpact
-    needs { ReplicaStore, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    needs { ReplicaStore, SocketDial, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env }
     fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let replica = fixture_node(config)
     let sha = file_digest("abc")
@@ -53,7 +53,7 @@ priv fn only_copy_inventory(config: Config, node: str) -> BlobImpact
 @tag("regression")
 @tag("review")
 test "blob inventory excludes the stopped node's only copy even with a zero-padded port" {
-    provide { MemoryReplica, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+    provide { MemoryReplica, LocalSockets, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
         std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         let config = discovery_fixture("7001", false)
         for node in [config.peer.clone(), "127.0.0.1:07001"] {
@@ -67,7 +67,7 @@ test "blob inventory excludes the stopped node's only copy even with a zero-padd
 @tag("regression")
 @tag("review")
 test "blob inventory excludes the stopped node's only copy through another interface" {
-    provide { MemoryReplica, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+    provide { MemoryReplica, LocalSockets, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
         std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
         let config = discovery_fixture("7001", false)
         config.listen = "0.0.0.0:7001"

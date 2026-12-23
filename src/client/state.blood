@@ -23,10 +23,9 @@ priv fn state_result(move response: Reply) -> str fails { StateError } {
     fail .Rejected(reason.clone())
 }
 
-pub fn Client.values(client: Client, keys: Vec<str>) -> Map<str, StoredValue>
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+priv fn read_values(keys: Vec<str>, request: (Vec<str>) -> Reply) -> Map<str, StoredValue> fails { StateError } {
     if keys.len() > STATE_READ_LIMIT { fail .InvalidLimit }
-    let body = state_result(client.request(["store", "values", std.json.encode(keys)]))?
+    let body = state_result(request(["store", "values", std.json.encode(keys)]))?
     let .Ok(entries) = try std.json.decode<Vec<StateEntry>>(body) else { fail .InvalidResponse }
     let result = Map.new<str, StoredValue>()
     for entry in move entries {
@@ -36,23 +35,17 @@ pub fn Client.values(client: Client, keys: Vec<str>) -> Map<str, StoredValue>
     result
 }
 
-pub fn Client.value(client: Client, key: str) -> Option<StoredValue>
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
-    let values = client.values([key.clone()])?
-    values.remove(key)
-}
-
-pub fn Client.scan(client: Client, lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+priv fn scan_values(scope_id: str, lower: str, upper: str, after: Option<StateCursor>, limit: u64,
+    request: (Vec<str>) -> Reply) -> StatePage fails { StateError } {
     if lower > upper { fail .InvalidRange }
     if limit == 0 || limit > STATE_READ_LIMIT { fail .InvalidLimit }
-    let digest = scan_digest(client.scope_id, lower, upper)
+    let digest = scan_digest(scope_id, lower, upper)
     let args: Vec<str> = ["store", "scan", lower.clone(), upper.clone(), "$limit"]
     if after is .Some(cursor) {
         if !cursor_matches(cursor, digest, lower, upper) { fail .InvalidCursor }
         args.push(std.json.encode(cursor))
     }
-    let body = state_result(client.request(args))?
+    let body = state_result(request(args))?
     let .Ok(page) = try std.json.decode<StatePage>(body) else { fail .InvalidResponse }
     validate_page(page, digest, lower, upper, after, limit)?
     page
@@ -80,9 +73,28 @@ priv fn append_request_id(id: RequestID, mut args: Vec<str>) {
     }
 }
 
-pub fn Client.commit(client: Client, batch: StoreBatch, id: RequestID) -> str
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+priv fn batch_command(batch: StoreBatch, id: RequestID) -> Vec<str> {
     let args: Vec<str> = ["store", "batch", std.json.encode(batch)]
     append_request_id(id, mut args)
-    state_result(client.request(args))?
+    args
+}
+
+pub fn Client.values(client: Client, keys: Vec<str>) -> Map<str, StoredValue>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    read_values(keys) { args => client.request(args) }?
+}
+
+pub fn Client.value(client: Client, key: str) -> Option<StoredValue>
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    provide { Remote(client) } { Store.value(key)? }
+}
+
+pub fn Client.scan(client: Client, lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    scan_values(client.scope_id, lower, upper, after, limit) { args => client.request(args) }?
+}
+
+pub fn Client.commit(client: Client, batch: StoreBatch, id: RequestID) -> str
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
+    state_result(client.request(batch_command(batch, id)))?
 }

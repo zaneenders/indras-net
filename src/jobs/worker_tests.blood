@@ -16,7 +16,7 @@ priv struct WorkerFixture {
 
 // Use the real state machine under a single writer, with a leader clock far
 // ahead of the worker and one injectable lost response after commit.
-priv layer MemoryJobs: WorkerStore, WorkerProbe needs { std.sys.Clock } {
+priv layer MemoryJobs: Jobs, WorkerProbe needs { std.sys.Clock } {
     let data: Mutex<WorkerFixture> = Mutex.new(WorkerFixture { state: new_state(), drop: "", calls: 0, observed: 0 })
 
     fn drop_reply(operation: str) { data.with { mut value => value.drop = operation.clone() } }
@@ -24,7 +24,7 @@ priv layer MemoryJobs: WorkerStore, WorkerProbe needs { std.sys.Clock } {
     fn observations() -> u64 { data.with { value => value.observed } }
     fn started() { data.with { mut value => value.calls += 1 } }
 
-    fn request(args: Vec<str>) -> Reply {
+    fn job_request(args: Vec<str>) -> Reply {
         if args[0] == "worker-presence" {
             data.with { mut value => value.observed += 1 }
             return failure("telemetry offline")
@@ -51,7 +51,7 @@ priv layer MemoryJobs: WorkerStore, WorkerProbe needs { std.sys.Clock } {
     }
 }
 
-priv layer VideoHandler: JobHandler needs { WorkerProbe, WorkerStore, std.sys.Clock } {
+priv layer VideoHandler: JobHandler needs { WorkerProbe, Jobs, std.sys.Clock } {
     fn run(context: JobContext) -> JobOutcome {
         WorkerProbe.started()
         if context.input == "fixed" {
@@ -81,8 +81,8 @@ priv layer VideoHandler: JobHandler needs { WorkerProbe, WorkerStore, std.sys.Cl
             }
         }
         if context.input == "cancel" {
-            let now = WorkerStore.request(["jobs", "time"])
-            let _ = WorkerStore.request(["jobs", "cancel", context.id.clone(), now.body.clone(), "--request-id", "cancel"])
+            let now = Jobs.job_request(["jobs", "time"])
+            let _ = Jobs.job_request(["jobs", "cancel", context.id.clone(), now.body.clone(), "--request-id", "cancel"])
         }
         if context.input == "huge" {
             let text = "x"
@@ -97,7 +97,6 @@ priv layer VideoHandler: JobHandler needs { WorkerProbe, WorkerStore, std.sys.Cl
 
 priv fn video_pool(slots: u64) -> Worker {
     Worker {
-        client: Client.direct("local", "127.0.0.1:1"),
         definition: JobDefinition { queue: "workspace.video", name: "transcode", version: 4 },
         name: "media", max_concurrent: slots,
     }
@@ -117,12 +116,12 @@ priv fn video_job(id: str, input: str, timeout: u64) -> Submission {
     }
 }
 
-priv fn submit_video(job: Submission) -> bool needs { WorkerStore } {
-    WorkerStore.request(["jobs", "enqueue", std.json.encode(job), "--request-id", "enqueue-${job.id}"]).ok
+priv fn submit_video(job: Submission) -> bool needs { Jobs } {
+    Jobs.job_request(["jobs", "enqueue", std.json.encode(job), "--request-id", "enqueue-${job.id}"]).ok
 }
 
-priv fn video_status(id: str) -> Job needs { WorkerStore } fails { JobError } {
-    decode_job(WorkerStore.request(["jobs", "show", id.clone()]))?
+priv fn video_status(id: str) -> Job needs { Jobs } fails { JobError } {
+    decode_job(Jobs.job_request(["jobs", "show", id.clone()]))?
 }
 
 @tag("deterministic")
@@ -196,7 +195,7 @@ test "worker: parallel slots respect queue limits and skip other definitions" {
         other.version = 3
         assert submit_video(other)
         for id in ["c", "e", "a", "b", "d"] { assert submit_video(video_job(id, "ok", 60_000)) }
-        assert WorkerStore.request(["jobs", "limit", "workspace.video", "2", "--request-id", "limit"]).ok
+        assert Jobs.job_request(["jobs", "limit", "workspace.video", "2", "--request-id", "limit"]).ok
         for count in [2u64, 2, 1, 0] {
             let result = poll_slots(pool)?
             assert result.len() == count
@@ -368,7 +367,7 @@ test "worker: snapshot recovery validates retained attempts, running leases and 
 }
 
 test "worker: malformed slot counts and invalid definitions do not contact the daemon" {
-    provide { std.sys.Host, LocalSockets, std.tasks.PoolTasks, Packing } {
+    provide { std.sys.Host, MemoryJobs, std.tasks.PoolTasks, Packing } {
         for slots in [0u64, LEASE_LIMIT + 1] {
             let invalid = video_pool(slots)
             assert (try invalid.poll()) is .Err(.InvalidWorker)
@@ -379,8 +378,8 @@ test "worker: malformed slot counts and invalid definitions do not contact the d
         valid.definition.name = "job"
         valid.name = ""
         assert (try valid.poll()) is .Err(.InvalidWorker)
-        assert (try valid.client.jobs_page("queue", "", 0)) is .Err(.InvalidLimit)
-        assert (try valid.client.jobs_page("queue", "", 101)) is .Err(.InvalidLimit)
+        assert (try Jobs.page("queue", "", 0)) is .Err(.InvalidLimit)
+        assert (try Jobs.page("queue", "", 101)) is .Err(.InvalidLimit)
     }
 }
 
@@ -393,7 +392,7 @@ test "worker: racing claims run one handler even after a lost reply" (seed: u64)
         let other = video_pool(1)
         other.name = "other"
         assert submit_video(video_job("race", "ok", 60_000))
-        let response = WorkerStore.request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "1"])
+        let response = Jobs.job_request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "1"])
         let offers = std.json.decode<Vec<JobOffer>>(response.body)?
         assert offers.len() == 1
         WorkerProbe.drop_reply("claim")
@@ -415,7 +414,7 @@ test "worker: competing polls fence the loser and never run the same offer twice
         let pool = video_pool(2)
         assert submit_video(video_job("retry", "retry", 60_000))
         assert submit_video(video_job("succeed", "ok", 60_000))
-        let response = WorkerStore.request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "2"])
+        let response = Jobs.job_request(["jobs", "next", "workspace.video", "transcode", "4", "1000000", "2"])
         let earlier = std.json.decode<Vec<JobOffer>>(response.body)?
         assert earlier.len() == 2
         let winner = poll_slots(pool)?
@@ -442,7 +441,7 @@ test "worker: a lost atomic finish reply preserves edits and one delayed success
         assert WorkerProbe.calls() == 1 && poll_slots(pool)?.is_empty()
         assert video_status("today")?.state == "succeeded"
         assert video_status("tomorrow")?.state == "queued"
-        assert WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+        assert Jobs.job_request(["store", "get", "tasks/next"]).body == "generated"
         std.sys.Clock.sleep(std.time.seconds(86_400))
         assert poll_slots(pool)?[0] is .Ok(.Finished { id: "tomorrow", .. })
         assert WorkerProbe.calls() == 2 && poll_slots(pool)?.is_empty()
@@ -486,20 +485,20 @@ test "worker: a lost atomic finish reply survives pruning before retry" (seed: u
         assert parent.pruned && parent.state == "succeeded" && parent.attempts == 1
         assert WorkerProbe.calls() == 1
         assert video_status("tomorrow")?.state == "queued"
-        assert WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+        assert Jobs.job_request(["store", "get", "tasks/next"]).body == "generated"
         assert result.len() == 1
         assert result[0] is .Ok(.Finished { id: "today", attempt: 1, outcome: .Succeeded("scheduled") })
     }
 }
 
 priv fn pruned_worker_retry(operation: str, input: str) -> bool
-    needs { JobHandler, WorkerStore, WorkerProbe, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    needs { JobHandler, Jobs, WorkerProbe, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let job = video_job("today", input, 60_000)
     job.maximumAttempts = 1
     job.notBefore = 0
     if !submit_video(job) { return false }
     if operation == "expire" {
-        if !WorkerStore.request(["jobs", "claim", "today", "0", "0", "gone", "--request-id", "claim"]).ok { return false }
+        if !Jobs.job_request(["jobs", "claim", "today", "0", "0", "gone", "--request-id", "claim"]).ok { return false }
     }
     WorkerProbe.drop_reply("prune-after-$operation")
     let result = poll_slots(video_pool(1))?
@@ -518,7 +517,7 @@ priv fn pruned_worker_retry(operation: str, input: str) -> bool
     if input == "retry" { return saved.state == "failed" && outcome is .Retryable("busy") }
     if input == "repeat" {
         return saved.state == "succeeded" && outcome is .Succeeded("scheduled") &&
-            video_status("tomorrow")?.state == "queued" && WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+            video_status("tomorrow")?.state == "queued" && Jobs.job_request(["store", "get", "tasks/next"]).body == "generated"
     }
     saved.state == "succeeded" && outcome is .Succeeded("transcoded today on attempt 1")
 }

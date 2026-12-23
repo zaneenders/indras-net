@@ -33,7 +33,7 @@ pub fn Client.request_at(client: Client, host: str, args: Vec<str>) -> Reply nee
 }
 
 priv fn transient_response(reason: str) -> bool {
-    reason.starts_with("RPC failed") || reason.starts_with("leader unknown") ||
+    reason == LOCAL_UNAVAILABLE || reason.starts_with("RPC failed") || reason.starts_with("leader unknown") ||
         reason.starts_with("redirect ") || reason.starts_with("no active Raft") ||
         reason.starts_with("proposal refused") || reason.contains("quorum") || reason.contains("unconfirmed")
 }

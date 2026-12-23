@@ -15,23 +15,23 @@ priv fn video_job(input: str) -> indra.Submission {
 }
 
 // Generate the file one chunk at a time, including a distinct final byte.
-priv fn upload_media(client: indra.Client, chunks: u64)
-    needs { indra.SocketDial, std.sys.Clock, std.sys.Net }
+priv fn upload_media(chunks: u64)
+    needs { indra.Store, indra.Cluster, indra.Blobs }
     fails { indra.StateError, indra.OwnedBlobError } {
     let chunk = Vec.filled(MEDIA_CHUNK, 0u8)
     let hash = std.crypto.Sha256.new()
     for _ in 0..chunks { hash.update(chunk) }
     hash.update(b"!")
     let size = chunks * MEDIA_CHUNK + 1
-    let host = client.status()?.bootstrap
-    let ref = client.at(host).owned_reference("version-1", std.enc.hex_32(hash.finish()), size)?
+    let host = indra.Cluster.status()?.bootstrap
+    let ref = indra.Blobs.owned_reference(host, "version-1", std.enc.hex_32(hash.finish()), size)?
     let encoded = std.json.encode(ref)
     let intent = indra.StoredValue.text(encoded)
     let reserve = indra.StoreBatch.new()
     reserve.require("media/pending", .None)
     reserve.put("media/pending", intent.clone())
-    let _ = client.commit(reserve, .Id("reserve-video"))?
-    client.owned_put_from(ref, |at: u64, limit: u64| -> Result<Vec<u8>, indra.OwnedBlobError> {
+    let _ = indra.Store.commit(reserve, .Id("reserve-video"))?
+    indra.Blobs.owned_put_from(ref, |at: u64, limit: u64| -> Result<Vec<u8>, indra.OwnedBlobError> {
         let data = Vec.filled(limit, 0u8)
         if at + limit == size { data[limit - 1] = '!' }
         .Ok(move data)
@@ -42,47 +42,65 @@ priv fn upload_media(client: indra.Client, chunks: u64)
     publish.delete("media/pending")
     publish.put("media/current", move intent)
     publish.enqueue(video_job(encoded))
-    let _ = client.commit(publish, .Id("publish-video"))?
+    let _ = indra.Store.commit(publish, .Id("publish-video"))?
 }
 
-priv layer Download(path: str): indra.JobHandler needs { indra.SocketDial, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random } {
+priv layer Download(path: str): indra.JobHandler needs { indra.Jobs, indra.Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn run(context: indra.JobContext) -> indra.JobOutcome {
         let .Ok(ref) = try std.json.decode<indra.OwnedBlobRef>(context.input) else { return .Permanent("invalid-reference") }
-        let received = try context.client.owned_get(ref, path) { at => context.report(1, at) }
-        if received.is_err() { return .Retryable("download") }
+        let received = try indra.Blobs.owned_get(ref, path) { at => context.report(1, at) }
+        if received is .Err(error) {
+            return .Retryable(match error {
+                .Cancelled => "download-cancelled",
+                .Local { kind, .. } => "download-local-$kind",
+                .Unavailable { .. } => "download-unavailable",
+                .IntegrityMismatch => "download-integrity",
+                _ => "download-reference",
+            })
+        }
         let step = indra.JobStep { number: 1, output: ref.sha256.clone() }
-        if (try context.save_step(step)).is_err() { return .Retryable("save-receipt") }
+        if (try context.save_step(step)) is .Err(error) { return .Retryable("save-receipt: ${std.text.show(error)}") }
         if !context.report(7, ref.byte_count) { return .Retryable("lease-lost") }
         .Succeeded(ref.sha256.clone())
     }
 }
 
-priv fn download_media(client: indra.Client, path: str)
-    needs { indra.SocketDial, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Random, std.tasks.Tasks }
+priv fn download_media(path: str)
+    needs { indra.Store, indra.Jobs, indra.Blobs, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Check, indra.StateError, indra.JobError, indra.OwnedBlobError, std.sys.IoError } {
-    let .Some(current) = client.value("media/current")? else { fail Check { reason: "lost media reference" } }
+    let .Some(current) = indra.Store.value("media/current")? else { fail Check { reason: "lost media reference" } }
     let .Ok(ref) = try std.json.decode<indra.OwnedBlobRef>(current.body) else { fail Check { reason: "invalid media" } }
     let worker = indra.Worker {
-        client: client.clone(), name: "media", max_concurrent: 1,
+        name: "media", max_concurrent: 1,
         definition: indra.JobDefinition { queue: "media", name: "video", version: 1 },
     }
     let results = provide { Download(path) } { worker.poll()? }
-    let .Some(job) = client.job_status(worker.definition, "media-1")? else { fail Check { reason: "lost media job" } }
-    if results.len() != 1 || results[0].is_err() || job.state != "succeeded" || job.stage != 7 || job.history.is_empty() ||
-        job.checkpoint != .Some(indra.JobStep { number: 1, output: ref.sha256.clone() }) ||
-        job.progress != ref.byte_count || job.history[0].result != ref.sha256 || std.sys.Fs.stat(path)?.len != ref.byte_count {
-        fail Check { reason: "incorrect media download or progress" }
+    let .Some(job) = indra.Jobs.status(worker.definition, "media-1")? else { fail Check { reason: "lost media job" } }
+    if results.len() != 1 { fail Check { reason: "expected one media job, got ${results.len()}" } }
+    if results[0] is .Err(error) {
+        fail Check { reason: "media worker ${std.text.show(error)} at stage ${job.stage}, ${job.progress} bytes" }
+    }
+    if job.history.is_empty() { fail Check { reason: "missing media attempt" } }
+    if job.state != "succeeded" { fail Check { reason: "media job ${job.state} with ${job.history[0].result}" } }
+    if job.stage != 7 || job.progress != ref.byte_count {
+        fail Check { reason: "media stage ${job.stage}, reported ${job.progress} of ${ref.byte_count} bytes" }
+    }
+    if job.checkpoint != .Some(indra.JobStep { number: 1, output: ref.sha256.clone() }) ||
+        job.history[0].result != ref.sha256 { fail Check { reason: "incorrect media receipt" } }
+    let size = std.sys.Fs.stat(path)?.len
+    if size != ref.byte_count {
+        fail Check { reason: "downloaded $size of ${ref.byte_count} bytes" }
     }
     let retire = indra.StoreBatch.new()
     retire.require("media/current", .Some(current.clone()))
     retire.require("media/retired", .None)
     retire.delete("media/current")
     retire.put("media/retired", current.clone())
-    let _ = client.commit(retire, .Id("retire-video"))?
-    client.owned_release(ref)?
-    if !((try client.owned_present(ref)) is .Err(.Released)) { fail Check { reason: "media release lost" } }
+    let _ = indra.Store.commit(retire, .Id("retire-video"))?
+    indra.Blobs.owned_release(ref)?
+    if !((try indra.Blobs.owned_present(ref)) is .Err(.Released)) { fail Check { reason: "media release lost" } }
     let clear = indra.StoreBatch.new()
     clear.require("media/retired", .Some(move current))
     clear.delete("media/retired")
-    let _ = client.commit(clear, .Id("clear-video"))?
+    let _ = indra.Store.commit(clear, .Id("clear-video"))?
 }

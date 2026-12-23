@@ -1,6 +1,6 @@
 namespace indra
 
-priv fn member_number(nodes: Vec<Discovery>, peer: str) -> u64 {
+priv fn member_number(nodes: Vec<DiscoveryState>, peer: str) -> u64 {
     for i in 0..nodes.len() {
         if nodes[i].members[0].peer == peer { return i }
     }
@@ -9,7 +9,7 @@ priv fn member_number(nodes: Vec<Discovery>, peer: str) -> u64 {
 
 // Deliver via the production state machines. Lose requests, acknowledgements
 // and helper responses independently of an isolated peer's broken links.
-priv fn deliver_swim(mut nodes: Vec<Discovery>, from: u64, call: SwimCall, isolated: u64, loss: u64, now: u64) -> bool {
+priv fn deliver_swim(mut nodes: Vec<DiscoveryState>, from: u64, call: SwimCall, isolated: u64, loss: u64, now: u64) -> bool {
     let peer = member_number(nodes, call.ping.to)
     let target = member_number(nodes, call.ping.target)
     if peer == nodes.len() || target == nodes.len() || peer == from || target == from { return false }
@@ -35,7 +35,7 @@ priv fn deliver_swim(mut nodes: Vec<Discovery>, from: u64, call: SwimCall, isola
 }
 
 priv fn swim_converges(mut t: std.Tape) -> bool {
-    let nodes: Vec<Discovery> = []
+    let nodes: Vec<DiscoveryState> = []
     for i in 0..4 { nodes.push(discovery_new(discovery_fixture("${7001 + i}", i > 1))) }
     for i in 0..nodes.len() {
         for j in 0..nodes.len() {

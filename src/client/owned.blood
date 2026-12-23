@@ -16,33 +16,14 @@ priv fn owned_response(reply: Reply) -> str fails { OwnedBlobError } {
     fail .Unavailable(reply.body.clone())
 }
 
-// Persist the returned reference with the upload intent before sending any data.
-pub fn Client.owned_reference(client: Client, allocation: str, sha256: str, byte_count: u64) -> OwnedBlobRef
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
-    if !valid_contact(client.peer) || allocation.is_empty() || allocation.len() > 128 ||
-        !file_id(sha256) || byte_count > FILE_LIMIT { fail .InvalidReference }
-    let storage_id = owned_response(client.request_at(client.peer, ["files", "owned", "identity"]))?
-    if !file_id(storage_id) { fail .InvalidResponse }
-    OwnedBlobRef {
-        host: client.peer.clone(), storage_id, allocation: allocation.clone(), sha256: sha256.clone(), byte_count,
-    }
-}
-
-pub fn Client.owned_release(client: Client, r: OwnedBlobRef)
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
-    if !valid_owned(r) { fail .InvalidReference }
-    let result = owned_response(client.request_at(r.host, ["files", "owned", "release", std.json.encode(r)]))?
-    if result != "released" { fail .InvalidResponse }
-}
-
-priv fn checked_owned(client: Client, r: OwnedBlobRef, encoded: str, reply: Reply) -> str
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+priv fn checked_owned(r: OwnedBlobRef, encoded: str, reply: Reply) -> str
+    needs { Blobs } fails { OwnedBlobError } {
     let result = owned_response(reply)?
     let checked = 0u64
     let ticket = ""
     errdefer {
         if !ticket.is_empty() {
-            let _ = client.request_at(r.host, ["files", "owned", "abort", encoded.clone(), ticket.clone()])
+            let _ = Blobs.blob_request(r.host, ["files", "owned", "abort", encoded.clone(), ticket.clone()])
         }
     }
     while result.starts_with("checking ") {
@@ -53,46 +34,35 @@ priv fn checked_owned(client: Client, r: OwnedBlobRef, encoded: str, reply: Repl
         checked += OWNED_CHECK_BYTES
         if fields[2] != "$checked" || checked >= r.byte_count { fail .InvalidResponse }
         ticket = fields[1].clone()
-        result = owned_response(client.request_at(r.host, ["files", "owned", "verify", encoded.clone(), ticket.clone()]))?
+        result = owned_response(Blobs.blob_request(r.host, ["files", "owned", "verify", encoded.clone(), ticket.clone()]))?
     }
     if checked > 0 && result != "present" { fail .InvalidResponse }
     result
 }
 
-// A released reference returns Released, since it can never be published again.
-pub fn Client.owned_present(client: Client, r: OwnedBlobRef) -> bool
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
-    if !valid_owned(r) { fail .InvalidReference }
-    let encoded = std.json.encode(r)
-    let reply = client.request_at(r.host, ["files", "owned", "info", encoded.clone()])
-    if !reply.ok && reply.body == OWNED_MISSING { return false }
-    if checked_owned(client, r, encoded, reply)? != "present" { fail .InvalidResponse }
-    true
-}
-
 // Read at most the requested count. Returning false from progress cancels before publication.
-pub fn Client.owned_put_from(client: Client, r: OwnedBlobRef,
+pub fn Blobs.owned_put_from(r: OwnedBlobRef,
     read: (u64, u64) -> Result<Vec<u8>, OwnedBlobError>, progress: (u64) -> bool)
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    needs { Blobs } fails { OwnedBlobError } {
     if !valid_owned(r) { fail .InvalidReference }
-    try { upload_owned(client, r, read, progress)? } catch {
+    try { upload_owned(r, read, progress)? } catch {
         OwnedBlobError.Unavailable { reason } => {
             // The final reply may have been lost or a concurrent writer already published.
-            if !client.owned_present(r)? { fail .Unavailable(reason.clone()) }
+            if !Blobs.owned_present(r)? { fail .Unavailable(reason.clone()) }
         },
         _ => ?
     }
 }
 
-priv fn upload_owned(client: Client, r: OwnedBlobRef,
+priv fn upload_owned(r: OwnedBlobRef,
     read: (u64, u64) -> Result<Vec<u8>, OwnedBlobError>, progress: (u64) -> bool)
-    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    needs { Blobs } fails { OwnedBlobError } {
     let encoded = std.json.encode(r)
-    let id = checked_owned(client, r, encoded, client.request_at(r.host, ["files", "owned", "begin", encoded.clone()]))?
+    let id = checked_owned(r, encoded, Blobs.blob_request(r.host, ["files", "owned", "begin", encoded.clone()]))?
     if id == "present" { return }
     if !file_id(id) { fail .InvalidResponse }
     errdefer {
-        let _ = client.request_at(r.host, ["files", "owned", "abort", encoded.clone(), id.clone()])
+        let _ = Blobs.blob_request(r.host, ["files", "owned", "abort", encoded.clone(), id.clone()])
     }
     let at = 0u64
     while at < r.byte_count {
@@ -103,27 +73,27 @@ priv fn upload_owned(client: Client, r: OwnedBlobRef,
             .Err(error) => fail error,
         }
         if bytes.is_empty() || bytes.len() > limit { fail .IntegrityMismatch }
-        let next = owned_response(client.request_at(r.host, [
+        let next = owned_response(Blobs.blob_request(r.host, [
             "files", "owned", "write", encoded.clone(), id.clone(), "$at", std.enc.base64_str(bytes, .Standard),
         ]))?
         at += bytes.len()
         if next != "$at" { fail .InvalidResponse }
         if !progress(at) { fail .Cancelled }
     }
-    let committed = client.request_at(r.host, ["files", "owned", "commit", encoded.clone(), id.clone()])
-    let saved = checked_owned(client, r, encoded, committed)?
+    let committed = Blobs.blob_request(r.host, ["files", "owned", "commit", encoded.clone(), id.clone()])
+    let saved = checked_owned(r, encoded, committed)?
     if saved != "present" { fail .InvalidResponse }
 }
 
-pub fn Client.owned_put(client: Client, r: OwnedBlobRef, path: str, progress: (u64) -> bool)
-    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+pub fn Blobs.owned_put(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
+    needs { Blobs, std.sys.Fs } fails { OwnedBlobError } {
     if !valid_owned(r) { fail .InvalidReference }
     try {
         let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
         defer std.sys.Fs.close_quiet(move fd)
         let info = std.sys.Fs.stat_fd(fd)?
         if info.kind != .File || info.len != r.byte_count { fail OwnedBlobError.IntegrityMismatch }
-        client.owned_put_from(r, |at: u64, limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
+        Blobs.owned_put_from(r, |at: u64, limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
             let chunk = std.bytes.Bytes.with_capacity(limit)
             let result = try std.sys.Fs.read_at(fd, at, limit, mut chunk)
             match result {
@@ -137,8 +107,8 @@ pub fn Client.owned_put(client: Client, r: OwnedBlobRef, path: str, progress: (u
     }
 }
 
-pub fn Client.owned_get(client: Client, r: OwnedBlobRef, path: str, progress: (u64) -> bool)
-    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
+    needs { Blobs, std.sys.Fs } fails { OwnedBlobError } {
     if !valid_owned(r) { fail .InvalidReference }
     let .Disk { root, name } = disk_endpoint(path) else { fail .InvalidReference }
     if name.is_empty() { fail .InvalidReference }
@@ -152,12 +122,12 @@ pub fn Client.owned_get(client: Client, r: OwnedBlobRef, path: str, progress: (u
         defer std.sys.Fs.close_quiet(move fd)
         // An empty download still needs proof that the allocation exists and is live.
         if r.byte_count == 0 {
-            let status = owned_response(client.request_at(r.host, ["files", "owned", "info", encoded.clone()]))?
+            let status = owned_response(Blobs.blob_request(r.host, ["files", "owned", "info", encoded.clone()]))?
             if status != "present" { fail OwnedBlobError.InvalidResponse }
         }
         let at = 0u64
         while at < r.byte_count {
-            let chunk = owned_response(client.request_at(r.host, ["files", "owned", "read", encoded.clone(), "$at"]))?
+            let chunk = owned_response(Blobs.blob_request(r.host, ["files", "owned", "read", encoded.clone(), "$at"]))?
             let .Some(data) = decode_chunk(chunk, at, r.byte_count)? else { fail OwnedBlobError.InvalidResponse }
             std.sys.Fs.write_all(fd, data)?
             at += data.len()
@@ -179,4 +149,35 @@ pub fn Client.owned_get(client: Client, r: OwnedBlobRef, path: str, progress: (u
         std.Malformed { .. } => fail .InvalidResponse,
         _ => ?
     }
+}
+
+pub fn Client.owned_reference(client: Client, allocation: str, sha256: str, byte_count: u64) -> OwnedBlobRef
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_reference(client.peer, allocation, sha256, byte_count)? }
+}
+
+pub fn Client.owned_release(client: Client, r: OwnedBlobRef)
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_release(r)? }
+}
+
+pub fn Client.owned_present(client: Client, r: OwnedBlobRef) -> bool
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_present(r)? }
+}
+
+pub fn Client.owned_put_from(client: Client, r: OwnedBlobRef,
+    read: (u64, u64) -> Result<Vec<u8>, OwnedBlobError>, progress: (u64) -> bool)
+    needs { SocketDial, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_put_from(r, read, progress)? }
+}
+
+pub fn Client.owned_put(client: Client, r: OwnedBlobRef, path: str, progress: (u64) -> bool)
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_put(r, path, progress)? }
+}
+
+pub fn Client.owned_get(client: Client, r: OwnedBlobRef, path: str, progress: (u64) -> bool)
+    needs { SocketDial, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { OwnedBlobError } {
+    provide { Remote(client) } { Blobs.owned_get(r, path, progress)? }
 }

@@ -1,6 +1,6 @@
 namespace workspace
 
-priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Clock, std.sys.Net, std.sys.Random } {
+priv layer RepeatWorker: indra.JobHandler needs { indra.Jobs, std.sys.Clock, std.sys.Random } {
     fn run(context: indra.JobContext) -> indra.JobOutcome {
         if !context.active() { return .Retryable("lost lease") }
         let .Some(step) = context.resume else {
@@ -26,8 +26,8 @@ priv layer RepeatWorker: indra.JobHandler needs { indra.SocketDial, std.sys.Cloc
 
 priv struct Check { reason: str }
 
-priv fn save(client: indra.Client) -> str
-    needs { indra.SocketDial, std.sys.Net, std.sys.Clock } fails { indra.StateError } {
+priv fn save() -> str
+    needs { indra.Store } fails { indra.StateError } {
     let batch = indra.StoreBatch.new()
     batch.require("repeat/rule", .None)
     batch.put("repeat/rule", indra.StoredValue.text("morning"))
@@ -37,47 +37,49 @@ priv fn save(client: indra.Client) -> str
         maximumAttempts: 3, initialRetryDelay: 0, maximumRetryDelay: 0, notBefore: 0,
         attemptPolicy: .FixedTimeout(15_000),
     })
-    client.commit(batch, .Id("schedule"))?
+    indra.Store.commit(batch, .Id("schedule"))?
 }
 
-priv fn repeat_worker(client: indra.Client, name: str) -> indra.Worker {
+priv fn repeat_worker(name: str) -> indra.Worker {
     indra.Worker {
-        client: client.clone(), name: name.clone(), max_concurrent: 1,
+        name: name.clone(), max_concurrent: 1,
         definition: indra.JobDefinition { queue: "repeat", name: "generate", version: 1 },
     }
 }
 
-priv fn interrupt_repeat(client: indra.Client)
-    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+priv fn interrupt_repeat()
+    needs { indra.Store, indra.Jobs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { indra.StateError, indra.JobError, Check } {
-    let worker = repeat_worker(client, "original")
+    let worker = repeat_worker("original")
     let results = provide { RepeatWorker } { worker.poll()? }
     if results.len() != 1 || !(results[0] is .Ok(.Finished { outcome: .Retryable("interrupted"), .. })) ||
-        client.value("tasks/today")?.is_some() {
+        indra.Store.value("tasks/today")?.is_some() {
         fail Check { reason: "expected an interrupted first attempt with no edit" }
     }
 }
 
-priv fn generate(client: indra.Client)
-    needs { indra.SocketDial, std.sys.Net, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+priv fn generate()
+    needs { indra.Store, indra.Jobs, indra.Cluster, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { indra.StateError, indra.JobError, Check } {
-    let before = client.scan("repeat/", "repeat/~", .None, 1)?
+    let before = indra.Store.scan("repeat/", "repeat/~", .None, 1)?
     if before.nextCursor.is_none() { fail Check { reason: "missing index" } }
-    let worker = repeat_worker(client, "replacement")
+    let worker = repeat_worker("replacement")
     let results = provide { RepeatWorker } { worker.poll()? }
     if results.len() != 1 || !(results[0] is .Ok(.Finished { outcome: .Succeeded(_), .. })) {
         fail Check { reason: "repeat job failed" }
     }
-    let page = try client.scan("repeat/", "repeat/~", before.nextCursor, 1)
+    let page = try indra.Store.scan("repeat/", "repeat/~", before.nextCursor, 1)
     if !(page is .Err(.SnapshotChanged)) { fail Check { reason: "stale cursor accepted" } }
-    if client.status()?.workers.len() != 1 { fail Check { reason: "missing worker registration" } }
-    let jobs = client.jobs_page("repeat", "", 10)?
+    if !indra.Cluster.status()?.workers.any({ seen => seen.name == worker.name && seen.definition == worker.definition }) {
+        fail Check { reason: "missing worker registration" }
+    }
+    let jobs = indra.Jobs.page("repeat", "", 10)?
     if jobs.entries.len() != 1 || jobs.entries[0].state != "succeeded" || jobs.entries[0].attempts != 2 ||
-        jobs.entries[0].lastAdvancedAt.is_some() || client.value("generated/today")? != .Some(indra.StoredValue.text("morning")) {
+        jobs.entries[0].lastAdvancedAt.is_some() || indra.Store.value("generated/today")? != .Some(indra.StoredValue.text("morning")) {
         fail Check { reason: "unexpected repeat job status" }
     }
-    client.prune_job("today", 2, .Id("prune-today"))?
-    let .Some(job) = client.job_status(worker.definition, "today")? else { fail Check { reason: "missing terminal ID" } }
+    indra.Jobs.prune("today", 2, .Id("prune-today"))?
+    let .Some(job) = indra.Jobs.status(worker.definition, "today")? else { fail Check { reason: "missing terminal ID" } }
     if !job.pruned || job.state != "succeeded" || job.checkpoint.is_some() || !job.history.is_empty() {
         fail Check { reason: "unexpected retained job history" }
     }
@@ -124,23 +126,27 @@ priv fn exercise(binary: str, chunks: u64)
         let original = start(binary, root)?
         defer original.abort()
         let client = connect(root)?
-        let saved = save(client)?
-        interrupt_repeat(client)?
-        upload_media(client, chunks)?
-        stage_checkpoint(client, items, digest)?
-        saved
+        provide { indra.Remote(client) } {
+            let saved = save()?
+            interrupt_repeat()?
+            upload_media(chunks)?
+            stage_checkpoint(items, digest)?
+            saved
+        }
     }
     let restarted = start(binary, root)?
     defer restarted.abort()
     let new_client = connect(root)?
-    if save(new_client)? != receipt { fail Check { reason: "lost receipt" } }
-    finish_restore(new_client, items, digest)?
-    generate(new_client)?
-    download_media(new_client, "$root/video")?
-    check_consistency(new_client)?
-    let rows = new_client.values(["tasks/today", "repeat/pending", "repeat/rule"])?
-    if rows.len() != 2 || rows.get_cloned("tasks/today") != .Some(indra.StoredValue.text("morning")) ||
-        rows.contains("repeat/pending") { fail Check { reason: "inconsistent task state" } }
+    provide { indra.Remote(new_client) } {
+        if save()? != receipt { fail Check { reason: "lost receipt" } }
+        finish_restore(items, digest)?
+        generate()?
+        download_media("$root/video")?
+        check_consistency()?
+        let rows = indra.Store.values(["tasks/today", "repeat/pending", "repeat/rule"])?
+        if rows.len() != 2 || rows.get_cloned("tasks/today") != .Some(indra.StoredValue.text("morning")) ||
+            rows.contains("repeat/pending") { fail Check { reason: "inconsistent task state" } }
+    }
 }
 
 pub fn main()

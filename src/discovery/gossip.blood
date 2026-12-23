@@ -34,7 +34,7 @@ fn valid_swim_member(m: Member) -> bool {
     true
 }
 
-fn valid_swim_gossip(d: Discovery, gossip: SwimGossip) -> bool {
+fn valid_swim_gossip(d: DiscoveryState, gossip: SwimGossip) -> bool {
     let sender = gossip.sender
     if sender.peer == d.members[0].peer || sender.state != "alive" || !valid_swim_member(sender) ||
         gossip.updates.len() > SWIM_UPDATES { return false }
@@ -53,7 +53,7 @@ fn valid_swim_gossip(d: Discovery, gossip: SwimGossip) -> bool {
     true
 }
 
-fn announce(mut d: Discovery, i: u64) {
+fn announce(mut d: DiscoveryState, i: u64) {
     // The sender always carries its own current record.
     if i == 0 || (d.members[i].incarnation == 0 && d.members[i].state != "retired") { return }
     for j in 0..d.rumors.len() {
@@ -71,7 +71,7 @@ fn announce(mut d: Discovery, i: u64) {
     d.rumors.insert(0, Rumor { index: i, left: transmissions }) ?? ()
 }
 
-fn gossip_add(d: Discovery, mut updates: Vec<SwimUpdate>, i: u64) -> bool {
+fn gossip_add(d: DiscoveryState, mut updates: Vec<SwimUpdate>, i: u64) -> bool {
     if i == 0 || i >= d.members.len() || updates.len() == SWIM_UPDATES { return false }
     let m = d.members[i]
     if m.incarnation == 0 && m.state != "retired" { return false }
@@ -85,7 +85,7 @@ fn gossip_add(d: Discovery, mut updates: Vec<SwimUpdate>, i: u64) -> bool {
     true
 }
 
-fn swim_gossip(mut d: Discovery, peer: str, target: str) -> SwimGossip {
+fn swim_gossip(mut d: DiscoveryState, peer: str, target: str) -> SwimGossip {
     let updates: Vec<SwimUpdate> = []
     // Show the recipient our view of itself first, so it can refute a
     // suspicion or reclaim its endpoint after restart. Include relay targets.
@@ -116,7 +116,7 @@ fn swim_gossip(mut d: Discovery, peer: str, target: str) -> SwimGossip {
 // An incarnation belongs to its owner. A partitioned observer can retire
 // a peer that is still reachable here. Reconsider its periodic announcement
 // only once our own suspicion expires. Accepted retirements are final.
-fn swim_learn(mut d: Discovery, m: Member, observer: str, now: u64) {
+fn swim_learn(mut d: DiscoveryState, m: Member, observer: str, now: u64) {
     let i = discovery_index(d, m.peer)
     if i == 0 {
         let me = d.members[0]
@@ -152,7 +152,7 @@ fn swim_learn(mut d: Discovery, m: Member, observer: str, now: u64) {
     announce(mut d, i)
 }
 
-fn swim_merge(mut d: Discovery, gossip: SwimGossip, now: u64) {
+fn swim_merge(mut d: DiscoveryState, gossip: SwimGossip, now: u64) {
     swim_learn(mut d, gossip.sender, "", now)
     for change in gossip.updates { swim_learn(mut d, change.member, change.observer, now) }
 }

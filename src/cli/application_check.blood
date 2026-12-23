@@ -9,15 +9,18 @@ priv fn checkpoint_record() -> str {
 priv fn seed_checkpoint(root: str) -> Reply
     needs { SocketDial, std.sys.Net, std.sys.Clock } fails { StateError } {
     let client = Client.local("$root/alpha.sock", root)?
-    for i in 1..=CHECKPOINT_INTERVAL {
-        let batch = StoreBatch.new()
-        let value = if i == 1 { checkpoint_record() } else { "note-$i" }
-        batch.put("notes/$i", StoredValue.text(value))
-        let _ = client.commit(batch, .Session { name: "bootstrap", sequence: i })?
-    }
-    for _ in 0..250 {
-        if client.status()?.metrics.snapshot_bytes > FILE_CHUNK { return success("checkpoint ready") }
-        std.sys.Clock.sleep(std.time.millis(20))
+    provide { Remote(client) } {
+        for i in 1..=CHECKPOINT_INTERVAL {
+            let value = if i == 1 { checkpoint_record() } else { "note-$i" }
+            let _ = Store.put("notes/$i", StoredValue.text(value), .Session { name: "bootstrap", sequence: i })?
+        }
+        for _ in 0..250 {
+            if Cluster.status()?.metrics.snapshot_bytes > FILE_CHUNK {
+                let _ = Store.delete("notes/2", .Session { name: "bootstrap", sequence: CHECKPOINT_INTERVAL + 1 })?
+                return success("checkpoint ready")
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
     }
     failure("bootstrap checkpoint timed out")
 }
@@ -65,9 +68,14 @@ priv fn check_records(client: Client) -> Reply
 priv fn demo_application(root: str, peer: str) -> Reply
     needs { SocketDial, std.tasks.Tasks, std.sys.Fs, std.sys.Net, std.sys.Clock } fails { StateError, OwnedBlobError, std.sys.IoError } {
     let client = Client.local("$root/beta.sock", root)?
-    let view = client.cluster()?
-    if view.nodes.len() != 3 || !view.unreachable.is_empty() || client.discovery()?[0].name != "beta" {
-        return failure("incomplete cluster observation")
+    let view = provide { Remote(client) } {
+        if Store.value("notes/2")?.is_some() { return failure("lost deletion after checkpoint") }
+        if Discovery.members()?[0].name != "beta" { return failure("missing local discovery member") }
+        let observed = Cluster.view()?
+        if observed.nodes.len() != 3 || !observed.unreachable.is_empty() {
+            return failure("incomplete cluster observation")
+        }
+        observed
     }
     for node in view.nodes {
         if node.metrics.snapshot_bytes <= FILE_CHUNK { return failure("missing checkpoint on ${node.name}") }
@@ -86,6 +94,14 @@ priv fn demo_application(root: str, peer: str) -> Reply
     }
     if client.request(["store", "transfer", peer.clone()]).body != "application operation denied" {
         return failure("application socket permitted an administrative request")
+    }
+    let digest = file_digest(std.sys.Fs.read("$root/sample")?)
+    let locations = provide { Remote(direct) } { try Blobs.replicas(digest) }
+    let .Ok(blob) = locations else { return failure("missing replicated blob") }
+    if blob.copies != 2 || blob.replicas.len() != 2 { return failure("wrong replica locations") }
+    let restricted = provide { Remote(client) } { try Blobs.replicas(digest) }
+    if !(restricted is .Err(.Rejected("application operation denied"))) {
+        return failure("application socket bypassed blob catalog restrictions")
     }
     let batch = workspace_save()
     let id = RequestID.Id("save-item")

@@ -70,7 +70,7 @@ fn swim_dial(mut io: SwimSockets, ping: SwimPing) -> SwimStream
     }
 }
 
-fn swim_request(mut d: Discovery, mut io: SwimSockets, mut out: ReplyQueue, move fd: std.os.Fd, args: Vec<str>)
+fn swim_request(mut d: DiscoveryState, mut io: SwimSockets, mut out: ReplyQueue, move fd: std.os.Fd, args: Vec<str>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if args.len() != 2 || args[1].len() > SWIM_FRAME_LIMIT {
         send_reply(mut out, move fd, failure("invalid SWIM frame"))
@@ -127,7 +127,7 @@ fn swim_io(mut stream: SwimStream, mut poller: std.sys.Poller, events: Vec<std.s
     .Some(move reply)
 }
 
-fn poll_swim(mut d: Discovery, mut io: SwimSockets, mut out: ReplyQueue, now: u64)
+fn poll_swim(mut d: DiscoveryState, mut io: SwimSockets, mut out: ReplyQueue, now: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if io.pending.is_empty_linear() { return }
     let events: Vec<std.sys.PollEvent> = []

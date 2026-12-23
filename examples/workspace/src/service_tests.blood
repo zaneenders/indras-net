@@ -1,0 +1,126 @@
+namespace workspace
+
+test "services: memory runs the workspace without networking or an application filesystem" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, indra.Memory() } {
+        let receipt = save()?
+        assert save()? == receipt
+        interrupt_repeat()?
+        generate()?
+        check_consistency()?
+    }
+}
+
+test "services: local membership, conditional writes and job retries share one scope" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, indra.Memory() } {
+        let node = indra.Cluster.status()?
+        let view = indra.Cluster.view()?
+        assert view.nodes.len() == 1 && view.unreachable.is_empty()
+        assert view.nodes[0].peer == node.peer && node.leader == node.peer && node.voters == [node.peer.clone()]
+        assert indra.Discovery.peers()? == node.voters
+        let members = indra.Discovery.members()?
+        assert members.len() == 1 && members[0].peer == node.peer && members[0].services.contains("blob")
+        assert (try indra.Cluster.status_at("127.0.0.1:9999")) is .Err(.Unavailable)
+
+        let receipt = indra.Store.put("draft", indra.StoredValue.text("a"), .Id("write"))?
+        assert indra.Store.put("draft", indra.StoredValue.text("a"), .Id("write"))? == receipt
+        assert (try indra.Store.delete("draft", .Id("write"))) is .Err(.RequestConflict)
+        let job = video_job("clip")
+        let definition = indra.JobDefinition { queue: "media", name: "video", version: 1 }
+        let batch = indra.StoreBatch.new()
+        batch.require("draft", .Some(indra.StoredValue.text("b")))
+        batch.delete("draft")
+        batch.enqueue(job.clone())
+        assert (try indra.Store.commit(batch, .Id("stale"))) is .Err(.ConditionFailed)
+        assert indra.Store.value("draft")? == .Some(indra.StoredValue.text("a"))
+        assert indra.Jobs.status(definition, job.id)?.is_none()
+        let _ = indra.Store.delete("draft", .Id("delete"))?
+        assert indra.Store.value("draft")?.is_none()
+
+        indra.Jobs.enqueue(job, .Id("enqueue"))?
+        indra.Jobs.enqueue(job, .Id("enqueue"))?
+        assert indra.Jobs.page("media", "", 10)?.entries.len() == 1
+        let at = indra.Jobs.time()?
+        indra.Jobs.cancel(job.id, at, .Id("cancel"))?
+        indra.Jobs.cancel(job.id, at, .Id("cancel"))?
+        indra.Jobs.prune(job.id, 0, .Id("prune"))?
+        let .Some(saved) = indra.Jobs.status(definition, job.id)? else { assert false; return }
+        assert saved.state == "cancelled" && saved.pruned && saved.submission.input.is_empty()
+    }
+}
+
+test "services: memory isolates consecutive scopes and keeps blob paths on the caller's filesystem" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let source = dir.join("source")?
+        let copy = dir.join("copy")?
+        std.sys.write_text(source, "abc")?
+        let original = provide { indra.Memory() } {
+            let _ = indra.Store.put("key", indra.StoredValue.text("first"), .Id("put"))?
+            let locations = indra.Blobs.put(source, 1, .Id("blob"), 0)?
+            assert locations.replicas == indra.Discovery.peers()? && locations.copies == 1 && locations.byteCount == 3
+            assert indra.Blobs.replicas(locations.sha256)?.replicas == locations.replicas
+            assert indra.Blobs.repair(locations.sha256, 0)?.replicas == locations.replicas
+            assert (try indra.Blobs.put(source, 2, .Id("unreachable"), 0)) is .Err(.Rejected(_))
+            assert (try indra.Blobs.get(locations.sha256, 4, copy, 0)).is_err()
+            assert !std.sys.Fs.exists(copy)?
+            let receipt = indra.Blobs.get(locations.sha256, 3, copy, 0)?
+            assert receipt.sha256 == locations.sha256 && std.sys.Fs.read_text(copy)? == "abc"
+            let ref = indra.Blobs.owned_reference(locations.replicas[0], "article", locations.sha256, 3)?
+            indra.Blobs.owned_put(ref, source, { _ => true })?
+            assert indra.Blobs.owned_present(ref)?
+            ref
+        }
+        provide { indra.Memory() } {
+            assert indra.Store.value("key")?.is_none()
+            assert (try indra.Blobs.replicas(original.sha256)) is .Err(.Rejected(_))
+            assert (try indra.Blobs.owned_present(original)) is .Err(.StorageChanged)
+        }
+    }
+}
+
+test "services: embedded resumes a saved step, checkpoint and owned file on reopen" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let config = indra.EmbeddedConfig {
+            store: "workspace", name: "local", peer: "127.0.0.1:7331", directory: dir.join("node")?,
+        }
+        let items = archive()
+        let digest = archive_digest(items)
+        let receipt = provide { indra.Embedded(config) } {
+            let saved = save()?
+            interrupt_repeat()?
+            upload_media(1)?
+            stage_checkpoint(items, digest)?
+            saved
+        }
+        provide { indra.Embedded(config) } {
+            assert save()? == receipt
+            assert indra.Cluster.status()?.workers.is_empty()
+            finish_restore(items, digest)?
+            generate()?
+            download_media(dir.join("output")?)?
+            check_consistency()?
+        }
+    }
+}
+
+priv layer ReadOnly: indra.Store needs { indra.Store } {
+    fn commit(_batch: indra.StoreBatch, _id: indra.RequestID) -> str fails { indra.StateError } {
+        fail .Rejected("read only")
+    }
+    ..
+}
+
+test "services: a caller can wrap Store without reimplementing the transport" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, indra.Memory() } {
+        let _ = indra.Store.put("draft", indra.StoredValue.text("original"), .Id("write"))?
+        provide { ReadOnly } {
+            assert indra.Store.value("draft")? == .Some(indra.StoredValue.text("original"))
+            assert (try indra.Store.put("draft", indra.StoredValue.text("changed"), .Id("edit"))) is .Err(.Rejected("read only"))
+            assert (try indra.Store.delete("draft", .Id("delete"))) is .Err(.Rejected("read only"))
+        }
+        assert indra.Store.value("draft")? == .Some(indra.StoredValue.text("original"))
+    }
+}

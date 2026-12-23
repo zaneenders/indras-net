@@ -1,0 +1,110 @@
+namespace indra
+
+pub enum BlobError {
+    InvalidResponse, Unavailable, Rejected { reason: str },
+    Local { kind: std.sys.IoKind, path: str },
+}
+
+priv fn blob_error(reason: str) -> BlobError {
+    if transient_response(reason) { return .Unavailable }
+    .Rejected(reason.clone())
+}
+
+priv fn storage_hosts() -> Vec<str> needs { Blobs } fails { BlobError } {
+    try { Blobs.storage_peers()? } catch {
+        StateError.Unavailable => fail .Unavailable,
+        StateError.Rejected { reason } => fail .Rejected(move reason),
+        _ => fail .InvalidResponse,
+    }
+}
+
+priv struct Placement { locations: BlobLocations, missing: Vec<str> }
+
+priv fn locate_blob(sha256: str) -> Placement needs { Blobs } fails { BlobError } {
+    if !file_id(sha256) { fail .Rejected("invalid SHA-256") }
+    let catalog = Blobs.catalog_request(["catalog", "get", sha256.clone()])
+    let copies = 0u64
+    if catalog.ok {
+        copies = std.num.parse_u64(catalog.body) ?? 0
+        if copies == 0 { fail .InvalidResponse }
+    } else if catalog.body != "Unknown blob" { fail blob_error(catalog.body) }
+    let found = BlobLocations { sha256: sha256.clone(), byteCount: 0, copies, replicas: [] }
+    let missing: Vec<str> = []
+    for peer in storage_hosts()? {
+        let result = Blobs.blob_request(peer, ["files", "blob", "info", sha256.clone()])
+        if !result.ok { missing.push(peer.clone()); continue }
+        let .Ok(info) = try std.json.decode<FileReceipt>(result.body) else { fail .InvalidResponse }
+        if info.sha256 != sha256 || info.byteCount > FILE_LIMIT ||
+            (!found.replicas.is_empty() && info.byteCount != found.byteCount) { fail .InvalidResponse }
+        found.replicas.push(peer.clone())
+        found.byteCount = info.byteCount
+    }
+    Placement { locations: move found, missing: move missing }
+}
+
+priv fn restore_copies(mut placement: Placement, source: FileEndpoint, info: FileReceipt, rate: u64)
+    needs { Blobs, std.sys.Fs, std.sys.Clock } fails { BlobError } {
+    for peer in placement.missing {
+        if placement.locations.replicas.len() >= placement.locations.copies { break }
+        let target = FileEndpoint.Node { peer: peer.clone(), name: info.sha256.clone() }
+        let result = try { copy_file_chunks(rate, "blob", source, target, info)? } catch {
+            std.sys.IoError { kind, path } => fail .Local { kind, path },
+            std.Malformed { .. } => fail .InvalidResponse,
+        }
+        if result.ok { placement.locations.replicas.push(peer.clone()) }
+    }
+    let count = placement.locations.replicas.len()
+    if count < placement.locations.copies { fail .Rejected("verified $count of ${placement.locations.copies} requested copies") }
+}
+
+pub fn Blobs.put(path: str, copies: u64, request_id: RequestID, bytes_per_second: u64) -> BlobLocations
+    needs { Blobs, std.sys.Fs, std.sys.Clock } fails { BlobError } {
+    if copies == 0 { fail .Rejected("specify positive --copies") }
+    let info = try { file_info(path, "")? } catch {
+        std.sys.IoError { kind, path: source } => fail .Local { kind, path: source },
+    }
+    let placement = locate_blob(info.sha256)?
+    if !placement.locations.replicas.is_empty() && info.byteCount != placement.locations.byteCount { fail .InvalidResponse }
+    placement.locations.byteCount = info.byteCount
+    placement.locations.copies = std.num.max(placement.locations.copies, copies)
+    restore_copies(mut placement, disk_endpoint(path), info, bytes_per_second)?
+    // Record the caller's target. The state machine takes the maximum, so a
+    // retry stays identical even if another writer increased the target.
+    let args: Vec<str> = ["catalog", "put", info.sha256.clone(), "$copies"]
+    append_request_id(request_id, mut args)
+    let saved = Blobs.catalog_request(args)
+    if !saved.ok { fail blob_error(saved.body) }
+    let desired = std.num.parse_u64(saved.body) ?? 0
+    if desired < copies { fail .InvalidResponse }
+    placement.locations.copies = std.num.max(desired, placement.locations.copies)
+    move placement.locations
+}
+
+pub fn Blobs.repair(sha256: str, bytes_per_second: u64) -> BlobLocations
+    needs { Blobs, std.sys.Fs, std.sys.Clock } fails { BlobError } {
+    let placement = locate_blob(sha256)?
+    if placement.locations.copies == 0 { fail .Rejected("blob absent from catalog") }
+    if placement.locations.replicas.is_empty() { fail .Rejected("no verified copy available") }
+    let source = FileEndpoint.Node { peer: placement.locations.replicas[0].clone(), name: sha256.clone() }
+    let info = FileReceipt { id: "", sha256: sha256.clone(), byteCount: placement.locations.byteCount }
+    restore_copies(mut placement, source, info, bytes_per_second)?
+    move placement.locations
+}
+
+pub fn Blobs.get(sha256: str, byte_count: u64, output: str, bytes_per_second: u64) -> FileReceipt
+    needs { Blobs, std.sys.Fs, std.sys.Clock } fails { BlobError } {
+    if !file_id(sha256) || byte_count > FILE_LIMIT { fail .Rejected("invalid file reference") }
+    let result = failure("no storage peers")
+    for peer in storage_hosts()? {
+        let source = FileEndpoint.Node { peer: peer.clone(), name: sha256.clone() }
+        result = try { get_file(bytes_per_second, "blob", source, output, "$byte_count")? } catch {
+            std.sys.IoError { kind, path } => fail .Local { kind, path },
+            std.Malformed { .. } | std.json.Bad { .. } => fail .InvalidResponse,
+        }
+        if result.ok {
+            let .Ok(receipt) = try std.json.decode<FileReceipt>(result.body) else { fail .InvalidResponse }
+            return move receipt
+        }
+    }
+    fail blob_error(result.body)
+}

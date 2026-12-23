@@ -1,0 +1,125 @@
+namespace indra
+
+pub shareable service Store {
+    fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError }
+    fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError }
+    fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError }
+}
+
+pub fn Store.value(key: str) -> Option<StoredValue> needs { Store } fails { StateError } {
+    let rows = Store.values([key.clone()])?
+    rows.remove(key)
+}
+
+pub fn Store.put(key: str, move value: StoredValue, id: RequestID) -> str needs { Store } fails { StateError } {
+    let batch = StoreBatch.new()
+    batch.put(key, move value)
+    Store.commit(batch, id)?
+}
+
+pub fn Store.delete(key: str, id: RequestID) -> str needs { Store } fails { StateError } {
+    let batch = StoreBatch.new()
+    batch.delete(key)
+    Store.commit(batch, id)?
+}
+
+pub shareable service Jobs {
+    priv fn job_request(args: Vec<str>) -> Reply
+
+    fn page(queue: str, after: str, limit: u64) -> JobPage fails { JobError } {
+        read_job_page(queue, after, limit)?
+    }
+
+    fn enqueue(job: Submission, request_id: RequestID) fails { JobError } {
+        submit_job_command(["jobs", "enqueue", std.json.encode(job)], request_id)?
+    }
+
+    fn time() -> u64 fails { JobError } {
+        let reply = Jobs.job_request(["jobs", "time"])
+        if !reply.ok { fail job_error(reply.body) }
+        let .Some(value) = job_number(reply.body) else { fail .InvalidResponse }
+        value
+    }
+
+    // A cancellation retry must reuse both the leader time and request ID.
+    fn cancel(id: str, observed_at: u64, request_id: RequestID) fails { JobError } {
+        submit_job_command(["jobs", "cancel", id.clone(), "$observed_at"], request_id)?
+    }
+
+    fn prune(id: str, attempts: u64, request_id: RequestID) fails { JobError } {
+        submit_job_command(["jobs", "prune", id.clone(), "$attempts"], request_id)?
+    }
+}
+
+pub shareable service Discovery {
+    fn peers() -> Vec<str> fails { StateError }
+    fn members() -> Vec<Member> fails { StateError }
+}
+
+pub shareable service Cluster {
+    fn status() -> Status fails { StateError }
+    fn status_at(host: str) -> Status fails { StateError }
+    fn roster() -> Vec<str> fails { StateError }
+}
+
+pub shareable service Blobs {
+    priv fn storage_peers() -> Vec<str> fails { StateError }
+    priv fn catalog_request(args: Vec<str>) -> Reply
+    priv fn blob_request(host: str, args: Vec<str>) -> Reply
+
+    fn replicas(sha256: str) -> BlobLocations fails { BlobError } {
+        let placement = locate_blob(sha256)?
+        if placement.locations.copies == 0 { fail .Rejected("blob absent from catalog") }
+        move placement.locations
+    }
+
+    // Persist this reference with the upload intent before sending any data.
+    fn owned_reference(host: str, allocation: str, sha256: str, byte_count: u64) -> OwnedBlobRef fails { OwnedBlobError } {
+        if !valid_contact(host) || allocation.is_empty() || allocation.len() > 128 ||
+            !file_id(sha256) || byte_count > FILE_LIMIT { fail .InvalidReference }
+        let storage_id = owned_response(Blobs.blob_request(host, ["files", "owned", "identity"]))?
+        if !file_id(storage_id) { fail .InvalidResponse }
+        OwnedBlobRef {
+            host: host.clone(), storage_id, allocation: allocation.clone(), sha256: sha256.clone(), byte_count,
+        }
+    }
+
+    // A released reference returns Released, since it can never be published again.
+    fn owned_present(r: OwnedBlobRef) -> bool fails { OwnedBlobError } {
+        if !valid_owned(r) { fail .InvalidReference }
+        let encoded = std.json.encode(r)
+        let reply = Blobs.blob_request(r.host, ["files", "owned", "info", encoded.clone()])
+        if !reply.ok && reply.body == OWNED_MISSING { return false }
+        if checked_owned(r, encoded, reply)? != "present" { fail .InvalidResponse }
+        true
+    }
+
+    fn owned_release(r: OwnedBlobRef) fails { OwnedBlobError } {
+        if !valid_owned(r) { fail .InvalidReference }
+        let result = owned_response(Blobs.blob_request(r.host, ["files", "owned", "release", std.json.encode(r)]))?
+        if result != "released" { fail .InvalidResponse }
+    }
+}
+
+pub layer Remote(client: Client): Store, Jobs, Blobs, Discovery, Cluster
+    needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } { client.values(keys)? }
+    fn scan(lower: str, upper: str, after: Option<StateCursor>, limit: u64) -> StatePage fails { StateError } {
+        client.scan(lower, upper, after, limit)?
+    }
+    fn commit(batch: StoreBatch, id: RequestID) -> str fails { StateError } { client.commit(batch, id)? }
+    fn job_request(args: Vec<str>) -> Reply {
+        if args[0] == "worker-presence" && client.socket.is_none() {
+            return exchange(client.scope_id, client.peer, args, PRESENCE_TIMEOUT) ?? failure("worker observation unavailable")
+        }
+        client.request(args)
+    }
+    fn storage_peers() -> Vec<str> fails { StateError } { client.peers()? }
+    fn catalog_request(args: Vec<str>) -> Reply { client.request(args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply { client.request_at(host, args) }
+    fn peers() -> Vec<str> fails { StateError } { client.peers()? }
+    fn members() -> Vec<Member> fails { StateError } { client.discovery()? }
+    fn status() -> Status fails { StateError } { client.status()? }
+    fn status_at(host: str) -> Status fails { StateError } { client.at(host).status()? }
+    fn roster() -> Vec<str> fails { StateError } { client.peers()? }
+}

@@ -4,7 +4,7 @@ const FILE_CHUNK: u64 = 1048576
 const FILE_LIMIT: u64 = 1099511627776
 
 @derive(std.Json)
-struct FileReceipt { id: str, sha256: str, byteCount: u64 }
+pub struct FileReceipt { pub id: str, pub sha256: str, pub byteCount: u64 }
 
 @derive(std.Json)
 struct SharedEntry { name: str, size: u64 }

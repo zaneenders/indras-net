@@ -7,6 +7,12 @@
 blood build --release
 # Check types and ownership, lint both packages, then run the tests.
 blood check && blood lint src examples/workspace/src && blood test
+# Inspect the five services and their typed operations.
+blood show --sig indra.Store 'indra.Store.*' indra.Jobs 'indra.Jobs.*' indra.Blobs 'indra.Blobs.*' indra.Discovery indra.Cluster 'indra.Cluster.*'
+# Inspect the providers and the single-node configuration.
+blood show indra.Remote indra.Memory indra.Embedded indra.EmbeddedConfig
+# Exercise Memory and Embedded with workspace operations and recovery tests.
+blood test -k 'services:'
 # Run optimized tests and the worker schedules that require VM fibers.
 blood test --release --skip-tag deterministic && blood test --engine vm --tag deterministic
 # Run all seeded tests, including VM worker schedules, across 64 seeds.
@@ -23,10 +29,10 @@ blood test src/verification
 blood bench --samples 10
 # Check cluster failover, application reads, owned files, jobs and retries.
 ./indra demo --check
-# Restart a worker from its saved step and commit a repeat edit with job completion.
+# Run the workspace through Remote and resume a saved job after daemon restart.
 blood run workspace.main -- ./indra
-# Stream 4 GiB plus one byte through the application socket. Allow 9 GiB of temporary space.
-blood run --release workspace.main -- ./indra --large-media
+# Stream 4 GiB plus one byte through the application socket. Allow 9 GiB of quota in TMPDIR.
+TMPDIR="$HOME/.cache" blood run --release workspace.main -- ./indra --large-media
 # Run three temporary local daemons and copy the printed export into another terminal.
 ./indra demo
 # Inspect voters, services and application state in the second terminal.

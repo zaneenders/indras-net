@@ -1,6 +1,6 @@
 namespace indra
 
-fn swim_trio() -> (Discovery, Discovery, Discovery) {
+fn swim_trio() -> (DiscoveryState, DiscoveryState, DiscoveryState) {
     let a = discovery_new(discovery_fixture("7001", false))
     let b = discovery_new(discovery_fixture("7002", true))
     let c = discovery_new(discovery_fixture("7003", true))

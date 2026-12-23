@@ -1,0 +1,69 @@
+namespace indra
+
+priv fn probe_embedded(config: EmbeddedConfig)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    provide { Embedded(config) } {
+        if (try Cluster.status()).is_err() { fail .InvalidReplica("status unavailable") }
+    }
+}
+
+test "services: embedded locks the replica, checks its identity and releases the lock on errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let config = EmbeddedConfig {
+            store: "tests", name: "local", peer: "127.0.0.1:7001", directory: dir.join("nested/node")?,
+        }
+        let receipt = provide { Embedded(config) } {
+            assert (try probe_embedded(config)) is .Err(.Io { .. })
+            Store.put("item", StoredValue.text("one"), .Id("insert"))?
+        }
+        let other = config.clone()
+        other.store = "different"
+        assert (try probe_embedded(other)) is .Err(.WrongStore)
+        other.store = config.store.clone()
+        other.peer = "127.0.0.1:7002"
+        assert (try probe_embedded(other)) is .Err(.InvalidConfig)
+        provide { Embedded(config) } {
+            assert Store.put("item", StoredValue.text("one"), .Id("insert"))? == receipt
+            assert Store.value("item")? == .Some(StoredValue.text("one"))
+        }
+        let head = dir.join("nested/node/replica/raft.json")?
+        std.sys.Fs.remove(head)?
+        assert (try probe_embedded(config)) is .Err(.InvalidReplica(_))
+        assert !std.sys.Fs.exists(head)?
+    }
+}
+
+test "services: embedded stops serving after a failed sync until the journal is recovered" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let config = EmbeddedConfig {
+            store: "tests", name: "local", peer: "127.0.0.1:7001", directory: "/node",
+        }
+        let disk = std.sim.SimFsFaults {
+            eio_at: 0, space: 1, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0,
+            short_write_at: 0, drop_dirty_on_sync_eio: false, ordered_volatile: false, subsector_tear: false,
+        }
+        let receipt = provide { Embedded(config) } {
+            let first = Store.put("item", StoredValue.text("one"), .Id("insert"))?
+            std.sim.Disk.faults(disk)
+            assert (try Store.put("item", StoredValue.text("two"), .Id("edit"))) is .Err(.Unavailable)
+            disk.space = 0
+            std.sim.Disk.faults(disk)
+            assert (try Store.value("item")) is .Err(.Unavailable)
+            assert (try Cluster.status()) is .Err(.Unavailable)
+            assert (try Discovery.members()) is .Err(.Unavailable)
+            assert (try Discovery.peers()) is .Err(.Unavailable)
+            assert (try Jobs.time()) is .Err(.Unavailable)
+            first
+        }
+        std.sim.Disk.crash(0)
+        provide { Embedded(config) } {
+            assert Store.value("item")? == .Some(StoredValue.text("one"))
+            assert Store.put("item", StoredValue.text("one"), .Id("insert"))? == receipt
+            let edited = Store.put("item", StoredValue.text("two"), .Id("edit"))?
+            assert Store.put("item", StoredValue.text("two"), .Id("edit"))? == edited
+            assert Store.value("item")? == .Some(StoredValue.text("two"))
+        }
+    }
+}
