@@ -371,3 +371,70 @@ test "verification: replacement elections preserve committed writes across misse
         replacement_failover(before, delivery, after, restart, dropped) ?? false
     }
 }
+
+@derive(Copy, Eq)
+priv enum NextChange { RemoveLeader, AbortLearner }
+
+priv fn election_during_change(change: NextChange, mut t: std.Tape) -> bool fails { std.json.Bad } {
+    let before = t.pick(12)
+    let restart = t.pick(4)
+    let dropped = t.pick(3)
+    t.show("prior writes", before)
+    t.show("restart mask", restart)
+    t.show("dropped votes", dropped)
+    let (a, c, d) = replace_after_promotion(before, 3)?
+    raft_exchange(mut a, mut d)?
+    assert d.commit == d.config_index && d.retired == ["b"] && !raft_voter(c, "d")
+    let voters = d.voters.clone()
+    if change == .RemoveLeader {
+        let joint = raft_change(mut a, ["c", "d"], .None)
+        assert joint > 0
+        raft_exchange(mut a, mut d)?
+        assert d.old == voters && d.voters == ["c", "d"] && d.commit < joint && raft_last(d) == joint
+        // A and D have an old majority but lack the new one.
+        let outgoing = raft_load(raft_save(a))?
+        let candidate = d.clone()
+        assert can_campaign(outgoing, probe(candidate), false)
+        survivor_probe(mut candidate, outgoing)?
+        assert !candidate.candidate && candidate.leader.is_empty()
+    } else {
+        let admission = raft_change(mut a, ["a", "c", "d", "e"], .None)
+        assert admission > 0
+        for _ in 0..20 {
+            raft_exchange(mut a, mut d)?
+            raft_tick(mut a)
+        }
+        assert d.learners == ["e"] && d.commit == admission && a.learners.is_empty()
+        // D acknowledges the abort, but A crashes before its next heartbeat.
+        raft_exchange(mut a, mut d)?
+        assert a.commit == admission + 1 && d.config_index == a.commit && d.commit == admission
+        assert d.learners.is_empty() && d.voters == voters
+    }
+    if restart & 1 != 0 { c = raft_load(raft_save(c))? }
+    if restart & 2 != 0 { d = raft_load(raft_save(d))? }
+    let prefix = d.log.clone()
+    if !elect_replacement(mut c, mut d, dropped)? { return false }
+    for _ in 0..5 { raft_exchange(mut d, mut c)? }
+    let marker = raft_submit(mut d, "survived")
+    if marker == 0 { return false }
+    for _ in 0..2 { raft_exchange(mut d, mut c)? }
+    let expected: Vec<str> = if change == .RemoveLeader { ["c", "d"] } else { voters }
+    c.commit == marker && d.commit == marker && c.log == d.log && c.log.slice(0, prefix.len()) == prefix &&
+        c.voters == expected && d.voters == expected && c.old.is_empty() && d.old.is_empty()
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a stale voter can elect the replacement during joint removal" (seed: u64) {
+    verify.property(name: "joint removal election", seed: seed, trials: 12u64, shrink_replays: 24u64) { mut t =>
+        election_during_change(.RemoveLeader, mut t) ?? false
+    }
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a stale voter can elect the replacement before abort notification" (seed: u64) {
+    verify.property(name: "learner abort election", seed: seed, trials: 12u64, shrink_replays: 24u64) { mut t =>
+        election_during_change(.AbortLearner, mut t) ?? false
+    }
+}

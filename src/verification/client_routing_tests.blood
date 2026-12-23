@@ -56,7 +56,12 @@ priv fn read_after_seed_reload(retained: RetainedSeed) -> (Reply, Reply)
     assert reload(mut client).ok && client.config.seeds == config.seeds
     let live = discovered(client.discovery)
     assert live.contains(leader.config.peer) && live.contains(joining.config.peer)
+    compare_routed_read(leader, joining, client, client.config.peer)?
+}
 
+priv fn compare_routed_read(leader: Node, joining: Node, client: Node, via: str) -> (Reply, Reply)
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed } {
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 2 }
     let first = std.sys.Net.listen(address(leader.config.peer)?, opts)?
     defer std.sys.Net.close_quiet(move first)
@@ -65,9 +70,61 @@ priv fn read_after_seed_reload(retained: RetainedSeed) -> (Reply, Reply)
     let third = std.sys.Net.listen(address(client.config.peer)?, opts)?
     defer std.sys.Net.close_quiet(move third)
     let query: Vec<str> = ["store", "get", "key"]
-    let scope_id = binding(config)
+    let scope_id = binding(client.config)
     provide { RoutingPeers(first, second, third, leader, joining, client) } {
-        (routed(scope_id, leader.config.peer, query), routed(scope_id, client.config.peer, query))
+        (routed(scope_id, leader.config.peer, query), routed(scope_id, via, query))
+    }
+}
+
+priv fn read_without_founder(configured: bool) -> (Reply, Reply)
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let founder = replica_raft(discovery_fixture("7001", false))
+    let leader = fixture_node(discovery_fixture("7002", false))
+    create_replica(leader.config)?
+    raft_elect(mut founder)
+    assert raft_change(mut founder, [leader.raft.id.clone()], .None) > 0
+    for _ in 0..3 { raft_exchange(mut founder, mut leader.raft)? }
+    raft_elect(mut leader.raft)
+    assert leader.raft.retired == [founder.id.clone()]
+    assert handle(mut leader, ["store", "put", "key", "saved", "--request-id", "write"])?.ok
+
+    let config = discovery_fixture("7003", false)
+    if configured { config.seeds = [leader.config.peer.clone()] }
+    let joining = fixture_node(config)
+    assert joining.raft.voters == [founder.id.clone()] && joining.raft.leader.is_empty()
+    if configured {
+        // Before the first gossip round the seed is the only working contact.
+        assert discovered(joining.discovery).is_empty()
+    } else {
+        assert share_gossip(mut joining.discovery, mut leader.discovery, 0)
+        assert discovered(joining.discovery).contains(leader.config.peer)
+    }
+    let client = fixture_node(discovery_fixture("7004", true))
+    compare_routed_read(leader, joining, client, joining.config.peer)?
+}
+
+@tag("regression")
+@tag("review")
+test "routing: a joining replica reaches a live seed when the founder is offline" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let (direct, read) = read_without_founder(true)?
+        assert direct.ok && direct.body == "saved"
+        assert read.body == direct.body
+        assert read.ok
+    }
+}
+
+@tag("regression")
+@tag("review")
+test "routing: a joining replica reaches a discovered voter when the founder is offline" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let (direct, read) = read_without_founder(false)?
+        assert direct.ok && direct.body == "saved"
+        assert read.body == direct.body
+        assert read.ok
     }
 }
 

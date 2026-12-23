@@ -121,3 +121,21 @@ test "verification: contact recovery accepts a complete history or falls back to
         contact_recovery(mut t) ?? false
     }
 }
+
+@tag("regression")
+@tag("review")
+test "configuration: successful initialization survives an immediate crash" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom } {
+        let path = "/config.json"
+        let result = initialize(path, ["init", "--store-id", "local", "--replica-directory", "/replica"])?
+        assert result.ok
+        std.sim.Disk.crash(0)
+        assert std.sys.Fs.exists("/replica/raft.json")?
+        assert std.sys.Fs.exists(path)?
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved == result.body
+        let n = fixture_node(std.json.decode<Config>(saved)?)
+        assert recover(mut n)?.ok
+    }
+}

@@ -233,3 +233,45 @@ test "unavailable values fail reads and stop conditional replay without consumin
         assert read_live(n, ["store", "get", "result"]).body == "ok"
     }
 }
+
+@tag("regression")
+@tag("review")
+test "checkpoint: a busy follower compacts the applied prefix and recovers the pending write" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
+        let leader = replica_raft(discovery_fixture("7001", false))
+        let config = discovery_fixture("7002", false)
+        create_replica(config)?
+        let follower = fixture_node(config)
+        raft_elect(mut leader)
+        assert raft_change(mut leader, [leader.id.clone(), follower.raft.id.clone()], .None) > 0
+        for _ in 0..4 { raft_exchange(mut leader, mut follower.raft)? }
+        assert follower.raft.commit == raft_last(leader) && follower.raft.old.is_empty()
+
+        // Each append announces the preceding commit and carries a new write.
+        let writes = 0u64
+        while writes < 4 * CHECKPOINT_INTERVAL {
+            writes += 1
+            let args: Vec<str> = ["store", "put", "key", "$writes", "--session", "writer", "--sequence", "$writes"]
+            let index = raft_submit(mut leader, std.json.encode(args))
+            assert index > 0
+            raft_exchange(mut leader, mut follower.raft)?
+            persist(mut follower)?
+            assert replay(mut follower)?.ok
+            assert leader.commit == index && raft_last(follower.raft) == index && follower.applied + 1 == index
+            checkpoint(mut follower)?
+            if follower.raft.base.index > 0 { break }
+        }
+        assert follower.raft.base.index > 0
+        assert follower.raft.base.index == follower.applied
+        let last = leader.log[leader.commit - 1].clone()
+        assert follower.raft.log == [last.clone()]
+        std.sim.Disk.crash(0)
+        let restored = fixture_node(config)
+        assert recover(mut restored)?.ok
+        assert restored.applied == follower.applied && restored.raft.log == [last.clone()]
+        assert apply(mut restored.state, ["store", "get", "key"]).body == "${writes - 1}"
+        raft_exchange(mut leader, mut restored.raft)?
+        assert replay(mut restored)?.ok && restored.applied == leader.commit
+        assert apply(mut restored.state, ["store", "get", "key"]).body == "$writes"
+    }
+}
