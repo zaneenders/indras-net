@@ -229,7 +229,7 @@ priv fn campaign_proofs(r: Raft, voters: Vec<str>) -> Map<str, str> {
 fn campaign_membership(r: Raft) -> Option<Base> {
     if r.config_index == 0 || !r.voters.contains(r.id) || r.initial.contains(r.id) { return .None }
     // Prove membership at commit. The live configuration still determines
-    // both majorities during a joint removal.
+    // both majorities during a joint change.
     let voters = if r.config_index <= r.commit {
         if !r.old.is_empty() { return .None }
         r.voters.clone()
@@ -239,10 +239,17 @@ fn campaign_membership(r: Raft) -> Option<Base> {
         let transitioning = n > 0 && (!r.log[n - 1].old.is_empty() || !r.log[n - 1].target.is_empty())
         let previous = if n == 0 { r.base.voters.clone() } else { r.log[n - 1].voters.clone() }
         if !r.old.is_empty() {
-            // A removal can only shrink a stable configuration.
-            if transitioning || r.old != previous || r.voters.len() >= previous.len() { return .None }
-            for id in r.voters {
-                if !previous.contains(id) { return .None }
+            if r.old != previous || !previous.contains(r.id) { return .None }
+            if transitioning {
+                // Only an existing voter can use the committed admission as
+                // proof, and the joint entry must promote its exact target.
+                if r.log[n - 1].target != r.voters { return .None }
+            } else {
+                // A removal can only shrink a stable configuration.
+                if r.voters.len() >= previous.len() { return .None }
+                for id in r.voters {
+                    if !previous.contains(id) { return .None }
+                }
             }
         } else {
             // Admission, its abort and the final entry after a joint change

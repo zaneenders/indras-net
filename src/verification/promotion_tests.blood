@@ -458,3 +458,90 @@ test "replacement election: a stale voter can elect the replacement before abort
         election_during_change(.AbortLearner, mut t) ?? false
     }
 }
+
+// C misses the replacement of B by D. A then admits E and crashes after
+// sending the joint entry to D and E, before receiving either reply.
+priv fn pending_expansion(delivery: u64, target: Vec<str>) -> (Raft, Raft, Raft) fails { std.json.Bad } {
+    let (a, c, d) = replace_after_promotion(0, delivery)?
+    let e = raft_new("e", a.initial)
+    raft_exchange(mut a, mut d)?
+    let admission = raft_change(mut a, target, .None)
+    assert admission > 0
+    raft_exchange(mut a, mut d)?
+    raft_exchange(mut a, mut e)?
+    assert a.old == ["a", "c", "d"] && !raft_voter(c, "d")
+    let _ = raft_receive(mut d, raft_request(a, "d"))?
+    let _ = raft_receive(mut e, raft_request(a, "e"))?
+    assert d.commit == admission && d.config_index == admission + 1 && d.old == a.old
+    assert e.log == d.log && e.commit == admission
+    (raft_load(raft_save(c))?, raft_load(raft_save(d))?, raft_load(raft_save(e))?)
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a stale voter helps elect the replacement during joint expansion" {
+    let target: Vec<str> = ["a", "c", "d", "e"]
+    for delivery in 0..4 {
+        let (c, d, e) = pending_expansion(delivery, target)?
+        let prefix = d.log.clone()
+        // C and D alone have the old majority but lack a third new vote.
+        survivor_probe(mut d, c)?
+        assert !d.candidate
+        let messages = start_probe(mut d)
+        let answers: Vec<Reply> = []
+        for msg in messages {
+            let p = std.json.decode<Probe>(msg.args[2])?
+            if msg.peer == "a" { answers.push(failure("offline")); continue }
+            let reply = if msg.peer == "c" { probe_reply(c, p, false) } else { probe_reply(e, p, false) }
+            answers.push(success(std.json.encode(reply)))
+        }
+        finish_probe(mut d, messages, answers)
+        assert d.candidate
+        raft_exchange(mut d, mut c)?
+        assert d.candidate && d.votes == ["c"]
+        raft_exchange(mut d, mut e)?
+        assert d.leader == "d"
+        for _ in 0..5 {
+            raft_exchange(mut d, mut c)?
+            raft_exchange(mut d, mut e)?
+        }
+        let marker = raft_submit(mut d, "survived")
+        assert marker > 0 && d.old.is_empty() && d.voters == target
+        for _ in 0..2 {
+            raft_exchange(mut d, mut c)?
+            raft_exchange(mut d, mut e)?
+        }
+        assert d.commit == marker && c.commit == marker && e.commit == marker
+        assert c.log == d.log && e.log == d.log && d.log.slice(0, prefix.len()) == prefix
+    }
+}
+
+test "replacement election: replacing A with E still requires the old majority during joint expansion" {
+    let (c, d, e) = pending_expansion(3, ["c", "d", "e"])?
+    // D and E are a majority of the target. Only D belongs to the old voters.
+    survivor_probe(mut d, e)?
+    assert !d.candidate && d.leader.is_empty()
+    raft_elect(mut d)
+    raft_exchange(mut d, mut e)?
+    assert d.candidate && d.votes == ["e"]
+    raft_exchange(mut d, mut c)?
+    assert d.leader == "d"
+}
+
+test "promotion: joint expansion proves only the voters of the committed admission" {
+    let (_, d, e) = pending_expansion(3, ["a", "c", "d", "e"])?
+    assert campaign_membership(e).is_none()
+    let .Some(proof) = campaign_membership(d) else { assert false; return }
+    assert proof.index == d.commit && proof.voters == d.old
+    assert proof.promotions.contains("d") && !proof.promotions.contains("e")
+    let early = d.clone()
+    early.commit -= 1
+    assert campaign_membership(early).is_none()
+    let wrong = d.clone()
+    wrong.log[wrong.config_index - 1].old = ["a", "d"]
+    raft_config(mut wrong)
+    assert campaign_membership(wrong).is_none()
+    d.log[d.config_index - 1].voters = ["a", "c", "d", "other"]
+    raft_config(mut d)
+    assert campaign_membership(d).is_none()
+}
