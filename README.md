@@ -3,7 +3,7 @@
 ## Blood
 
 ```sh
-# Build with Blood 0.0.19.
+# Build with Blood 0.0.20.
 blood build --release
 # Check types and ownership, lint both packages, then run the tests.
 blood check && blood lint src examples/workspace/src && blood test
