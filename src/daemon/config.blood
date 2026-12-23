@@ -213,9 +213,11 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Ra
     if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384)?
     defer std.sys.Fs.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.json.encode(c))?
+    let data = std.json.encode(c)
+    std.sys.Fs.write_all(fd, data)?
     std.sys.Fs.sync(fd, .Stable)?
-    success(std.json.encode(c))
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if dir.is_empty() { "." } else { dir }))?
+    success(data)
 }
 
 fn can_reload(current: Config, next: Config) -> bool {

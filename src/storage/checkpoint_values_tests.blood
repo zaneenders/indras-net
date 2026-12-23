@@ -19,6 +19,22 @@ test "the journal byte budget can trigger an early checkpoint only at an applied
     }
 }
 
+test "checkpoint: a pending final configuration cannot describe an earlier applied prefix" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
+        let leader = replica_raft(discovery_fixture("7001", false))
+        let follower = fixture_node(discovery_fixture("7002", false))
+        raft_elect(mut leader)
+        assert raft_change(mut leader, [leader.id.clone(), follower.raft.id.clone()], .None) > 0
+        for _ in 0..3 { raft_exchange(mut leader, mut follower.raft)? }
+        assert replay(mut follower)?.ok
+        follower.journal.size = CHECKPOINT_BYTES
+        assert follower.applied + 1 == follower.raft.config_index && follower.raft.old.is_empty()
+        assert capture(follower).is_none()
+        raft_exchange(mut leader, mut follower.raft)?
+        assert replay(mut follower)?.ok && capture(follower).is_some()
+    }
+}
+
 test "spilled values survive writes racing capture, repeated checkpoints and restart" {
     provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
         let c = discovery_fixture("7001", false)

@@ -193,13 +193,18 @@ fn commit_group(mut n: Node, commands: Vec<Vec<str>>) -> Vec<Reply>
 }
 
 fn redirect_to_replica(n: Node) -> Reply {
-    let candidates: Vec<str> = if n.config.client { n.config.seeds.clone() } else { voter_endpoints(n.raft.voters) }
+    // Until the first configuration arrives, the founder may already have left.
+    let bootstrap = n.config.client || n.raft.config_index == 0
+    let candidates = if bootstrap { n.config.seeds.clone() } else { voter_endpoints(n.raft.voters) }
+    if bootstrap && !n.config.client && !candidates.contains(n.config.genesis) {
+        candidates.push(n.config.genesis.clone())
+    }
     // Discovery retains old seeds across reloads. Prefer a live configured replica.
     let discovered_peer = ""
     for member in n.discovery.members {
         if member.peer == n.config.peer || member.state != "alive" || !member.services.contains("raft") { continue }
         if candidates.contains(member.peer) { return failure("redirect ${member.peer}") }
-        if n.config.client && discovered_peer.is_empty() { discovered_peer = member.peer.clone() }
+        if bootstrap && discovered_peer.is_empty() { discovered_peer = member.peer.clone() }
     }
     if !discovered_peer.is_empty() { return failure("redirect $discovered_peer") }
     for peer in candidates {
@@ -269,8 +274,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     if args[0] == "status" || args[0] == "health" || args[0] == "services" ||
         (args[0] == "store" && (args.get(1) ?? "") == "status") { return status(n) }
     if args[0] != "store" && args[0] != "jobs" && args[0] != "catalog" { return failure("unknown command") }
-    // Joining and outgoing replicas can both lack a leader. Route through
-    // their known voters, including the founder before the first config entry.
+    // Joining and outgoing replicas can both lack a leader.
     if n.config.client || (n.raft.leader.is_empty() && !n.raft.voters.contains(n.raft.id)) {
         return redirect_to_replica(n)
     }

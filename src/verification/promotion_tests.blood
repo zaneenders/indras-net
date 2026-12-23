@@ -128,7 +128,7 @@ test "promotion: checkpoint proofs belong only to surviving voters" {
     let behind = probe(b)
     for _ in 0..3 { raft_exchange(mut a, mut b)? }
     let base = Base {
-        index: a.commit, term: a.term, voters: a.voters.clone(), retired: [], promotions: checkpoint_promotions(a),
+        index: a.commit, term: a.term, voters: a.voters.clone(), retired: [], promotions: checkpoint_promotions(a, a.voters),
     }
     assert base.promotions.len() == 1 && base.promotions.contains("b")
     assert raft_valid_base(base, a.initial, a.term)
@@ -144,7 +144,7 @@ test "promotion: checkpoint proofs belong only to surviving voters" {
     assert probe_reply(a, behind, false).promotion.is_some()
     assert raft_change(mut a, ["a"], .None) > 0
     raft_exchange(mut a, mut b)?
-    assert a.retired.contains("b") && checkpoint_promotions(a).is_empty()
+    assert a.retired.contains("b") && checkpoint_promotions(a, a.voters).is_empty()
     assert probe_reply(a, behind, false).promotion.is_none()
 }
 
@@ -233,7 +233,7 @@ test "promotion: a founding voter can elect a replacement it missed" {
 test "promotion: a replacement can win after missing the final commit notification" {
     let (a, c, d) = replace_after_promotion(0, 3)?
     assert c.commit == c.config_index && c.old.is_empty() && raft_voter(c, c.id)
-    assert checkpoint_promotions(c).get("c")? == checkpoint_promotions(d).get("c")?
+    assert checkpoint_promotions(c, c.voters).get("c")? == checkpoint_promotions(d, d.voters).get("c")?
 
     // Deliver just the commit notification to a copy of D as a control.
     let notified = d.clone()
@@ -304,7 +304,7 @@ test "promotion: pending admission preserves only the committed voters after com
     raft_exchange(mut a, mut d)?
     assert d.commit == raft_last(d)
     d.base = Base {
-        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d),
+        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d, d.voters),
     }
     d.log = []
     d = raft_load(raft_save(d))?
@@ -319,10 +319,30 @@ test "promotion: pending admission preserves only the committed voters after com
     assert campaign_membership(d).is_none()
 }
 
+test "promotion: a pending removal proves the committed voters and cannot introduce a new voter" {
+    let (a, c, d) = replace_after_promotion(0, 3)?
+    raft_exchange(mut a, mut d)?
+    let .Some(before) = campaign_membership(d) else { assert false; return }
+    assert raft_change(mut a, ["c", "d"], .None) > 0
+    raft_exchange(mut a, mut d)?
+    assert d.commit < d.config_index && can_campaign(c, probe(d), false)
+    let .Some(during) = campaign_membership(d) else { assert false; return }
+    assert during.index == before.index && during.voters == before.voters
+    assert during.promotions.get("a")? == before.promotions.get("a")?
+
+    let wrong = d.clone()
+    wrong.log[wrong.config_index - 1].old = ["a", "other", "d"]
+    raft_config(mut wrong)
+    assert campaign_membership(wrong).is_none()
+    d.log[d.config_index - 1].voters = ["other", "d"]
+    raft_config(mut d)
+    assert campaign_membership(d).is_none()
+}
+
 test "promotion: a replacement must show the shared promotion after compaction" {
     let (c, d, _) = replacement_survivors(2, 0, 3)?
     d.base = Base {
-        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d),
+        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d, d.voters),
     }
     d.log = []
     d = raft_load(raft_save(d))?
