@@ -63,6 +63,17 @@ priv fn pack_orders(pool: Worker) -> Reply
     Reply { ok, body: std.text.join(output, "\n") }
 }
 
+priv fn worker_help(args: Vec<str>) -> bool {
+    let i = 1u64
+    while i < args.len() {
+        if args[i] == "--help" { return true }
+        if args[i] == "--queue" || args[i] == "--queues" || args[i] == "--name" || args[i] == "--slots" {
+            i += 2
+        } else { i += 1 }
+    }
+    false
+}
+
 pub fn worker(scope_id: str, peer: str, args: Vec<str>) -> Reply
     needs { SocketDial, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sys.Random, std.sys.Stdio } {
     let queue = option(args, "--queue", "pack")

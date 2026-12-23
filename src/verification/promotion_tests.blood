@@ -299,6 +299,26 @@ test "promotion: a replacement proof must advance the committed prefix and outra
     assert !raft_vote_allowed(c, d.id, prior, proof.term, .Some(proof.clone()))
 }
 
+test "promotion: pending admission preserves only the committed voters after compaction" {
+    let (a, c, d) = replace_after_promotion(0, 3)?
+    raft_exchange(mut a, mut d)?
+    assert d.commit == raft_last(d)
+    d.base = Base {
+        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d),
+    }
+    d.log = []
+    d = raft_load(raft_save(d))?
+    assert raft_change(mut a, ["a", "c", "d", "e"], .None) == d.commit + 1
+    raft_exchange(mut a, mut d)?
+    d = raft_load(raft_save(d))?
+    assert d.commit == d.base.index && d.config_index == d.commit + 1
+    assert d.learners == ["e"] && can_campaign(c, probe(d), false)
+
+    d.log[0].voters.push("other")
+    raft_config(mut d)
+    assert campaign_membership(d).is_none()
+}
+
 test "promotion: a replacement must show the shared promotion after compaction" {
     let (c, d, _) = replacement_survivors(2, 0, 3)?
     d.base = Base {

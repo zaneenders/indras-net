@@ -269,9 +269,9 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     if args[0] == "status" || args[0] == "health" || args[0] == "services" ||
         (args[0] == "store" && (args.get(1) ?? "") == "status") { return status(n) }
     if args[0] != "store" && args[0] != "jobs" && args[0] != "catalog" { return failure("unknown command") }
-    // An outgoing voter can stop receiving heartbeats at the joint entry.
-    // With no known leader, route requests to the surviving voters.
-    if n.config.client || (n.raft.leader.is_empty() && n.raft.config_index > 0 && !n.raft.voters.contains(n.raft.id)) {
+    // Joining and outgoing replicas can both lack a leader. Route through
+    // their known voters, including the founder before the first config entry.
+    if n.config.client || (n.raft.leader.is_empty() && !n.raft.voters.contains(n.raft.id)) {
         return redirect_to_replica(n)
     }
     if args[0] == "store" && args.len() == 3 && args[1] == "transfer" {

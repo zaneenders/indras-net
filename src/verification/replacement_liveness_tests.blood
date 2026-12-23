@@ -1,6 +1,9 @@
 namespace indra
 
-priv fn replacement_election_succeeds(speculative_writes: u64, admit_learner: bool) -> bool fails { std.json.Bad } {
+@derive(Copy, Eq)
+priv enum LearnerDelivery { NoAdmission, AdmissionOnly, CommitNotified }
+
+priv fn replacement_election_succeeds(speculative_writes: u64, delivery: LearnerDelivery) -> bool fails { std.json.Bad } {
     let a = raft_new("a", ["a"])
     let b = raft_new("b", ["a"])
     let c = raft_new("c", ["a"])
@@ -32,10 +35,17 @@ priv fn replacement_election_succeeds(speculative_writes: u64, admit_learner: bo
     assert index > 0
     for _ in 0..2 { raft_exchange(mut b, mut d)? }
     assert b.commit == index && d.commit == index && d.retired == ["c"]
-    if admit_learner {
-        assert raft_change(mut b, ["a", "b", "d", "e"], .None) > 0
-        for _ in 0..2 { raft_exchange(mut b, mut d)? }
-        assert d.commit == d.config_index && d.learners == ["e"]
+    if delivery != .NoAdmission {
+        let admission = raft_change(mut b, ["a", "b", "d", "e"], .None)
+        assert admission > index
+        // D's reply commits the admission on B. Only the next heartbeat tells D.
+        raft_exchange(mut b, mut d)?
+        assert b.commit == admission && d.config_index == admission && d.commit == index
+        assert d.learners == ["e"]
+        if delivery == .CommitNotified {
+            raft_exchange(mut b, mut d)?
+            assert d.commit == admission && d.learners == ["e"]
+        }
     }
 
     // B fails. A and D restart with a majority, but A has never seen D.
@@ -57,18 +67,24 @@ priv fn replacement_election_succeeds(speculative_writes: u64, admit_learner: bo
 }
 
 test "replacement election: a founding voter with a shorter log elects the replacement" {
-    assert replacement_election_succeeds(0, false)?
-    assert replacement_election_succeeds(4, false)?
+    assert replacement_election_succeeds(0, .NoAdmission)?
+    assert replacement_election_succeeds(4, .NoAdmission)?
 }
 
 @tag("regression")
 @tag("review")
 test "replacement election: a divergent suffix reaching the committed index still permits election" {
-    assert replacement_election_succeeds(5, false)?
+    assert replacement_election_succeeds(5, .NoAdmission)?
 }
 
 @tag("regression")
 @tag("review")
 test "replacement election: a pending learner admission still permits election" {
-    assert replacement_election_succeeds(0, true)?
+    assert replacement_election_succeeds(0, .CommitNotified)?
+}
+
+@tag("regression")
+@tag("review")
+test "replacement election: a replacement missing the learner admission commit notification can lead" {
+    assert replacement_election_succeeds(0, .AdmissionOnly)?
 }

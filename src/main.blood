@@ -44,7 +44,8 @@ priv fn run(args: Vec<str>) -> Reply
         }
     }
     if cmd.is_empty() { return failure(usage()) }
-    if cmd[0] == "--help" || (cmd.len() == 2 && cmd[1] == "--help") { return success(usage()) }
+    if cmd[0] == "--help" || (cmd.len() == 2 && cmd[1] == "--help") ||
+        (cmd[0] == "worker" && worker_help(cmd)) { return success(usage()) }
     if cmd[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
     if cmd[0] == "demo" { return demo(cmd.contains("--check"))? }
     if !endpoint.is_empty() {

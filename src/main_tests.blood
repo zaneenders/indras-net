@@ -44,3 +44,22 @@ test "cli: store put saves a literal --help value and returns a write receipt" {
         }
     }
 }
+
+@tag("regression")
+@tag("review")
+test "cli: worker --once --help shows usage without polling for jobs" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk,
+        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets } {
+        let c = discovery_fixture("7001", false)
+        std.sim.EnvCtrl.set("INDRA_CONFIG", "/node.json")
+        durable("/node.json", std.json.encode(c))?
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+        let listener = std.sys.Net.listen(address(c.peer)?, opts)?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { CliStorePeer(listener, binding(c)) } {
+            let help = run(["worker", "--once", "--help"])?
+            assert help.body == usage()
+            assert help.ok
+        }
+    }
+}

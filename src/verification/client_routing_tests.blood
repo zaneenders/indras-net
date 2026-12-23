@@ -30,41 +30,67 @@ priv layer RoutingPeers(first: std.os.Fd, second: std.os.Fd, third: std.os.Fd, l
     ..
 }
 
+@derive(Copy)
+priv enum RetainedSeed { Leader, Joining }
+
+priv fn read_after_seed_reload(retained: RetainedSeed) -> (Reply, Reply)
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
+    let leader = fixture_node(discovery_fixture("7001", false))
+    let joining = fixture_node(discovery_fixture("7002", false))
+    let config = discovery_fixture("7003", true)
+    config.seeds = match retained {
+        .Leader => [joining.config.peer.clone(), leader.config.peer.clone()],
+        .Joining => [leader.config.peer.clone(), joining.config.peer.clone()],
+    }
+    let client = fixture_node(config)
+    create_replica(leader.config)?
+    raft_elect(mut leader.raft)
+    assert handle(mut leader, ["store", "put", "key", "saved", "--request-id", "write"])?.ok
+    assert share_gossip(mut client.discovery, mut joining.discovery, 0)
+    assert share_gossip(mut client.discovery, mut leader.discovery, 0)
+    // Remove the first seed while both peers remain live in discovery.
+    client.config_path = "/client.json"
+    config.seeds = [config.seeds[1].clone()]
+    durable(client.config_path, std.json.encode(config))?
+    assert reload(mut client).ok && client.config.seeds == config.seeds
+    let live = discovered(client.discovery)
+    assert live.contains(leader.config.peer) && live.contains(joining.config.peer)
+
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 2 }
+    let first = std.sys.Net.listen(address(leader.config.peer)?, opts)?
+    defer std.sys.Net.close_quiet(move first)
+    let second = std.sys.Net.listen(address(joining.config.peer)?, opts)?
+    defer std.sys.Net.close_quiet(move second)
+    let third = std.sys.Net.listen(address(client.config.peer)?, opts)?
+    defer std.sys.Net.close_quiet(move third)
+    let query: Vec<str> = ["store", "get", "key"]
+    let scope_id = binding(config)
+    provide { RoutingPeers(first, second, third, leader, joining, client) } {
+        (routed(scope_id, leader.config.peer, query), routed(scope_id, client.config.peer, query))
+    }
+}
+
 @tag("regression")
 @tag("review")
 test "routing: a joining replica cannot mask a reachable leader after seed reload" {
     provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
         std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
-        let leader = fixture_node(discovery_fixture("7001", false))
-        let joining = fixture_node(discovery_fixture("7002", false))
-        let config = discovery_fixture("7003", true)
-        config.seeds = [joining.config.peer.clone(), leader.config.peer.clone()]
-        let client = fixture_node(config)
-        create_replica(leader.config)?
-        raft_elect(mut leader.raft)
-        assert handle(mut leader, ["store", "put", "key", "saved", "--request-id", "write"])?.ok
-        assert share_gossip(mut client.discovery, mut joining.discovery, 0)
-        assert share_gossip(mut client.discovery, mut leader.discovery, 0)
-        // Removing a seed leaves its live SWIM record in the discovery roster.
-        client.config_path = "/client.json"
-        config.seeds = [leader.config.peer.clone()]
-        durable(client.config_path, std.json.encode(config))?
-        assert reload(mut client).ok && client.config.seeds == config.seeds
+        let (direct, read) = read_after_seed_reload(.Leader)?
+        assert direct.ok && direct.body == "saved"
+        assert read.body == "saved"
+        assert read.ok
+    }
+}
 
-        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 2 }
-        let first = std.sys.Net.listen(address(leader.config.peer)?, opts)?
-        defer std.sys.Net.close_quiet(move first)
-        let second = std.sys.Net.listen(address(joining.config.peer)?, opts)?
-        defer std.sys.Net.close_quiet(move second)
-        let third = std.sys.Net.listen(address(client.config.peer)?, opts)?
-        defer std.sys.Net.close_quiet(move third)
-        let query: Vec<str> = ["store", "get", "key"]
-        let scope_id = binding(config)
-        provide { RoutingPeers(first, second, third, leader, joining, client) } {
-            assert routed(scope_id, leader.config.peer, query).body == "saved"
-            let read = routed(scope_id, client.config.peer, query)
-            assert read.body == "saved"
-            assert read.ok
-        }
+@tag("regression")
+@tag("review")
+test "routing: a configured joining seed cannot mask a discovered leader after reload" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
+        std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.tasks.Tasks.Deterministic } {
+        let (direct, read) = read_after_seed_reload(.Joining)?
+        assert direct.ok && direct.body == "saved"
+        assert read.body == "saved"
+        assert read.ok
     }
 }

@@ -162,6 +162,10 @@ fn inventory(scope_id: str, local: str, node: str, peers: Vec<str>, a: Vec<str>)
     if limit == 0 || limit > 100 { return failure("expected --limit 1...100") }
     let cursor = file_option(a, "--cursor")
     if !cursor.is_empty() && !file_id(cursor) { return failure("invalid inventory cursor") }
+    // The requested interface can differ from the node's advertised address.
+    let identity = status_rpc(scope_id, node)
+    if !identity.ok { return identity }
+    let advertised = address(std.json.decode<Status>(identity.body)?.peer)?
     let list = rpc(scope_id, node, ["files", "blob", "list", cursor, "${limit + 1}"])
     if !list.ok { return list }
     let rows = std.json.decode<Vec<SharedEntry>>(list.body)?
@@ -180,7 +184,8 @@ fn inventory(scope_id: str, local: str, node: str, peers: Vec<str>, a: Vec<str>)
         for peer in peers {
             if rpc(scope_id, peer, ["files", "blob", "info", row.name.clone()]).ok {
                 reachable = reachable + 1
-                if address(peer)? != stopped { after = after + 1 }
+                let endpoint = address(peer)?
+                if endpoint != stopped && endpoint != advertised { after = after + 1 }
             }
         }
         entries.push(BlobImpact {

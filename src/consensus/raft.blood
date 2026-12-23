@@ -227,16 +227,18 @@ priv fn campaign_proofs(r: Raft) -> Map<str, str> {
 }
 
 fn campaign_membership(r: Raft) -> Option<Base> {
-    // A learner admission leaves the voting set unchanged.
     if r.config_index == 0 || !r.old.is_empty() ||
         !r.voters.contains(r.id) || r.initial.contains(r.id) { return .None }
-    // The final entry takes effect on append. If its commit notification
-    // was lost, the committed joint entry must already name this target.
+    // A pending admission must preserve the committed voters. A pending
+    // final entry must match the target of the committed joint entry.
     if r.config_index > r.commit {
         let n = config_prefix(r, r.config_index - r.base.index - 1)
-        if n == 0 || r.base.index + n > r.commit { return .None }
-        let joint = r.log[n - 1]
-        if joint.old.is_empty() || joint.voters != r.voters { return .None }
+        if r.base.index + n > r.commit { return .None }
+        let joint = n > 0 && !r.log[n - 1].old.is_empty()
+        if r.learners.is_empty() != joint { return .None }
+        if n == 0 {
+            if r.base.voters != r.voters { return .None }
+        } else if r.log[n - 1].voters != r.voters { return .None }
     }
     let promotions = campaign_proofs(r)
     if !promotions.contains(r.id) { return .None }
