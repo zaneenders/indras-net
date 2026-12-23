@@ -121,6 +121,11 @@ fn reset_election(mut n: Node) needs { std.sys.Clock, std.sys.Random } fails { s
     n.election = std.sys.Clock.now() + 900000000 + bytes[0].to_u64() * 4000000
 }
 
+priv fn restore_heartbeats(mut r: Raft, term: u64, earlier: Vec<str>) {
+    if r.term != term || r.leader != r.id { return }
+    for peer in earlier { raft_note_response(mut r, peer) }
+}
+
 fn transact(mut n: Node, args: Vec<str>) -> Reply
     needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if n.raft.leader.is_empty() { return failure("leader unknown, retry after election") }
@@ -128,10 +133,11 @@ fn transact(mut n: Node, args: Vec<str>) -> Reply
     let change = args[0] == "store" && args.len() >= 2 && (args[1] == "add-node" || args[1] == "drop-node")
     let write = is_write(args)
     if !change && !write {
-        // Require fresh acknowledgements from a majority after the read arrived.
-        // Ignore earlier heartbeat replies, even if they were in this tick.
+        // Count only fresh replies for this read, but keep both sets of
+        // acknowledgements for the leader's current heartbeat window.
         let term = n.raft.term
-        n.raft.responsive = []
+        let earlier = std.mem.replace(mut n.raft.responsive, [])
+        defer restore_heartbeats(mut n.raft, term, earlier)
         replicate(mut n)?
         let _ = replay(mut n)?
         if n.raft.leader != n.raft.id || term != n.raft.term ||

@@ -238,7 +238,7 @@ priv layer InstallCuts: std.sim.CutSweepTarget needs { ReplicaStore, std.sys.Fs,
         if !restored.ok { fail std.sys.IoError { kind: .Invalid, path: n.config.directory.clone() } }
         let state = n.state.clone()
         let _ = apply(mut state, order_request("next", "shoes"))
-        let base = Base { index: 3, term: 2, voters: [n.raft.id.clone()], retired: [] }
+        let base = Base { promotions: Map.new(), index: 3, term: 2, voters: [n.raft.id.clone()], retired: [] }
         let raw = std.json.encode(Snapshot { base, state })
         let cut = raw.len() / 2
         let piece = SnapshotChunk {

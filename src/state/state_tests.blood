@@ -32,6 +32,28 @@ fn sample_job() -> str {
     r#"{"id":"j","queue":"pack","name":"box","version":1,"input":"abc","maximumAttempts":3,"initialRetryDelay":100,"maximumRetryDelay":1000,"notBefore":0,"attemptPolicy":{"WhileProgressing":{"startWithin":60000,"stallAfter":[{"stage":0,"milliseconds":60000}]}}}"#
 }
 
+test "pruning: hot session replies drop job bodies while submission outcomes survive" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.input = "private-submission"
+    let enqueue: Vec<str> = ["jobs", "enqueue", std.json.encode(job), "--request-id", "create"]
+    let duplicate = enqueue.clone()
+    duplicate[4] = "duplicate"
+    let claim: Vec<str> = ["jobs", "claim", "j", "0", "1", "worker", "--session", "client", "--sequence", "1"]
+    assert apply(mut s, enqueue).body == "accepted"
+    assert apply(mut s, duplicate).body == "Job ID already exists"
+    assert apply(mut s, claim).body.contains(job.input)
+    assert apply(mut s, ["jobs", "cancel", "j", "2", "--request-id", "cancel"]).ok
+    assert apply(mut s, ["jobs", "prune", "j", "1", "--request-id", "prune"]).ok
+    let image = std.json.encode(s)
+    assert !image.contains(job.input)
+    let restored = std.json.decode<State>(image)?
+    assert apply(mut restored, claim).body == "pruned"
+    assert apply(mut restored, enqueue).body == "accepted"
+    assert apply(mut restored, duplicate).body == "Job ID already exists"
+    assert restored.revision == s.revision
+}
+
 test "claim, fencing, progress, expiry, backoff, and retained attempts" {
     let s = new_state()
     assert apply(mut s, ["jobs", "enqueue", sample_job(), "--request-id", "1"]).ok
@@ -224,4 +246,27 @@ test "receipt byte budget evicts consecutive entries before capacity" {
     }
     assert s.receipts.len() == 5 && s.receipt_front == 3
     assert !s.receipts.contains("2") && s.receipts.contains("3")
+}
+
+@tag("regression")
+test "pruning: a rejected malformed batch cannot retain the corrected job's input" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    job.input = "private-submission"
+    let batch = StoreBatch.new()
+    batch.enqueue(move job)
+    let valid = std.json.encode(batch)
+    let malformed: Vec<str> = ["store", "batch", "$valid,", "--request-id", "bad"]
+    let rejected = apply(mut s, malformed)
+    assert !rejected.ok && rejected.body == "Invalid batch"
+    assert apply(mut s, ["store", "batch", valid.clone(), "--request-id", "good"]).ok
+    assert apply(mut s, ["jobs", "cancel", "j", "1", "--request-id", "cancel"]).ok
+    assert apply(mut s, ["jobs", "prune", "j", "0", "--request-id", "prune"]).ok
+
+    let image = std.json.encode(s)
+    let restored = std.json.decode<State>(image)?
+    assert apply(mut restored, malformed).body == rejected.body
+    assert apply(mut restored, ["store", "batch", valid, "--request-id", "bad"]).body == REQUEST_CONFLICT
+    assert restored.revision == s.revision
+    assert !image.contains("private-submission")
 }

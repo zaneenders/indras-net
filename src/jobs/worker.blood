@@ -103,13 +103,16 @@ priv fn job_time(until: u64) -> JobTime needs { WorkerStore, std.sys.Clock } fai
     JobTime { start, ms }
 }
 
-priv fn job_mutation(move args: Vec<str>, until: u64) -> Job
+// A pruned receipt still confirms this exact mutation, but cannot grant
+// a live lease or supply the input needed to start a handler.
+priv fn job_mutation(move args: Vec<str>, until: u64) -> Option<Job>
     needs { WorkerStore, std.sys.Clock, std.sys.Random } fails { JobError } {
     let .Ok(id) = try std.Uuid.v4() else { fail .Unavailable }
     args.push("--request-id")
     args.push(id.text())
     let reply = worker_request(args, until)?
-    decode_job(reply)?
+    if reply.body == "pruned" { return .None }
+    .Some(decode_job(reply)?)
 }
 
 // A retry receives the last committed step in JobContext.resume. References
@@ -121,9 +124,9 @@ pub fn JobContext.save_step(context: JobContext, step: JobStep)
     let until = context.lease.with { value => value.until }
     provide { WorkerRemote(context.client) } {
         let now = job_time(until)?
-        let job = job_mutation([
+        let .Some(job) = job_mutation([
             "jobs", "checkpoint", context.id.clone(), "${context.attempt}", "${now.ms}", "${step.number}", step.output.clone(),
-        ], until)?
+        ], until)? else { fail .LeaseLost }
         if job.submission.id != context.id || job.state != "running" || job.attempts != context.attempt ||
             job.checkpoint != .Some(step.clone()) { fail .InvalidResponse }
     }
@@ -174,7 +177,7 @@ priv fn supervise(context: JobContext, done: std.sync.WaitFlag, wake: std.sync.C
                 let _ = wake.try_send(true)
             }
         }
-        let next = job_mutation(move args, std.num.min(sample.until, local_limit))?
+        let .Some(next) = job_mutation(move args, std.num.min(sample.until, local_limit))? else { fail .LeaseLost }
         let grant = renewed_expiry(expires, time.ms, deadline)
         let expected = if advanced || grant != expires { revision.saturating_add(1) } else { revision }
         if next.submission.id != context.id || next.attempts != context.attempt || next.state != "running" ||
@@ -270,9 +273,9 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
         return .Expired(id.clone())
     }
     let until = local_deadline(time, time.ms.saturating_add(offer.initialMilliseconds))
-    let claim = job_mutation([
+    let .Some(claim) = job_mutation([
         "jobs", "claim", id.clone(), "${offer.attempt}", "${time.ms}", worker.name.clone(),
-    ], until)?
+    ], until)? else { fail .LeaseLost }
     if claim.submission.id != id || job_definition(claim) != worker.definition ||
         claim.state != "running" || claim.attempts != offer.attempt.saturating_add(1) ||
         claim.submission.attemptPolicy.initial_ms() != offer.initialMilliseconds ||
@@ -296,7 +299,7 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
     ]
     if outcome is .Commit { batch, .. } { command.push(std.json.encode(batch)) }
     let finished = job_mutation(move command, finish_by)?
-    if finished.submission.id != id || finished.attempts != claim.attempts || finished.state == "running" {
+    if finished is .Some(job) && (job.submission.id != id || job.attempts != claim.attempts || job.state == "running") {
         fail .InvalidResponse
     }
     if outcome is .Commit { output, .. } { outcome = .Succeeded(output.clone()) }

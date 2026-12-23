@@ -1,0 +1,193 @@
+namespace indra
+
+test "Raft learner can close a gap one entry per heartbeat across the timeout" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    for _ in 0..22 { assert raft_submit(mut a, "") > 0 }
+    assert raft_change(mut a, ["a", "b"], .None) == 24
+    for tick in 0..24 {
+        for _ in 0..63 { assert raft_submit(mut a, "") > 0 }
+        raft_tick(mut a)
+        assert a.learners == ["b"]
+        raft_exchange(mut a, mut b)?
+        if tick < 23 { assert raft_last(a) - raft_last(b) == 23 - tick }
+    }
+    for _ in 0..3 { raft_exchange(mut a, mut b)? }
+    assert a.voters == ["a", "b"] && a.old.is_empty() && a.commit == raft_last(a)
+    assert b.commit == a.commit && b.log == a.log
+}
+
+test "Raft learner alternating between the same two gaps cannot postpone timeout" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"], .None) == 2
+    for tick in 0..30 {
+        let writes = if tick % 2 == 0 { 65u64 } else { 63u64 }
+        for _ in 0..writes { assert raft_submit(mut a, "") > 0 }
+        raft_tick(mut a)
+        if a.learners.is_empty() { break }
+        raft_exchange(mut a, mut b)?
+        assert raft_last(a) - raft_last(b) == 3 - tick % 2
+    }
+    assert a.learners.is_empty() && a.voters == ["a"] && a.commit == raft_last(a)
+}
+
+test "Raft progress from one learner cannot keep an unreachable second learner pending" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    for _ in 0..2048 { assert raft_submit(mut a, "") > 0 }
+    assert raft_change(mut a, ["a", "b", "c"], .None) > 0
+    for _ in 0..30 {
+        raft_tick(mut a)
+        if a.learners.is_empty() { break }
+        raft_exchange(mut a, mut b)?
+    }
+    assert a.learners.is_empty() && a.voters == ["a"] && a.commit == raft_last(a)
+}
+
+test "Raft learner snapshot progress keeps admission open before any log match" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
+        let a = fixture_node(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", false))
+        b.config.directory = "/learner"
+        create_replica(a.config)?
+        create_replica(b.config)?
+        raft_elect(mut a.raft)
+        for _ in 1..CHECKPOINT_INTERVAL { assert raft_submit(mut a.raft, "") > 0 }
+        assert replay(mut a)?.ok
+        checkpoint(mut a)?
+        let voters: Vec<str> = [a.raft.id.clone(), b.raft.id.clone()]
+        assert raft_change(mut a.raft, voters, .None) > 0
+        for i in 0..24 {
+            raft_tick(mut a.raft)
+            assert a.raft.learners == [b.raft.id.clone()] && !a.raft.matched.contains(b.raft.id)
+            let chunk = snapshot_chunk(a, b.raft.id)?
+            assert chunk.offset == i
+            let bytes = std.enc.base64_decode_vec(chunk.data, .Standard)?
+            chunk.data = std.enc.base64_str(bytes[0..1], .Standard)
+            let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut b, chunk)?.body)?
+            snapshot_reply(mut a, b.raft.id, chunk, ack)
+        }
+        let last = snapshot_chunk(a, b.raft.id)?
+        let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut b, last)?.body)?
+        assert ack.installed
+        snapshot_reply(mut a, b.raft.id, last, ack)
+        for _ in 0..4 { raft_exchange(mut a.raft, mut b.raft)? }
+        assert a.raft.voters == voters && a.raft.old.is_empty() && b.raft.commit == a.raft.commit
+    }
+}
+
+@tag("regression")
+test "Raft learner repeating the first snapshot chunk cannot postpone timeout" {
+    provide { MemoryReplica, LeaseTestEnv } {
+        let a = fixture_node(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", false))
+        b.config.directory = "/learner"
+        create_replica(a.config)?
+        create_replica(b.config)?
+        raft_elect(mut a.raft)
+        let value = std.text.repeat("x", FILE_CHUNK)
+        let command: Vec<str> = ["store", "put", "payload", value, "--request-id", "put"]
+        assert raft_submit(mut a.raft, std.json.encode(command)) == 2
+        for _ in 2..CHECKPOINT_INTERVAL { assert raft_submit(mut a.raft, "") > 0 }
+        assert replay(mut a)?.ok
+        checkpoint(mut a)?
+        let voters: Vec<str> = [a.raft.id.clone(), b.raft.id.clone()]
+        let key = ChangeKey { id: "add-b", command: "add-b" }
+        assert raft_change(mut a.raft, voters, .Some(key)) > 0
+        for _ in 0..30 {
+            raft_tick(mut a.raft)
+            if a.raft.learners.is_empty() { break }
+            let chunk = snapshot_chunk(a, b.raft.id)?
+            if chunk.offset > 0 {
+                // There is no listener on the simulated network. Only offset zero gets through.
+                send_snapshot(mut a, b.raft.id)?
+                continue
+            }
+            let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut b, chunk)?.body)?
+            assert ack.next == FILE_CHUNK && !ack.installed
+            snapshot_reply(mut a, b.raft.id, chunk, ack)
+        }
+        assert std.sys.Fs.stat(incoming_path(b.config))?.len == FILE_CHUNK
+        assert a.raft.learners.is_empty() && a.raft.voters == [a.raft.id.clone()]
+        assert a.raft.commit == raft_last(a.raft)
+        let _ = replay(mut a)?
+        assert a.state.pending_change.is_none()
+        let .Some(saved) = a.state.receipts.get_view("add-b") else { assert false; return }
+        assert !saved.reply.ok && saved.reply.body == "membership change aborted"
+    }
+}
+
+priv fn learner_chunk(mut leader: Node, mut peer: Node, limit: Option<u64>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let chunk = snapshot_chunk(leader, peer.raft.id)?
+    if limit is .Some(size) {
+        let .Ok(bytes) = try std.enc.base64_decode_vec(chunk.data, .Standard) else { return false }
+        if bytes.len() <= size { return false }
+        chunk.data = std.enc.base64_str(bytes[0..size], .Standard)
+    }
+    let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut peer, chunk)?.body)?
+    snapshot_reply(mut leader, peer.raft.id, chunk, ack)
+    ack.installed == limit.is_none()
+}
+
+// C keeps receiving bytes. B stalls, repeats or loses its partial image, or
+// installs the complete image while C still needs more than 20 heartbeats.
+priv fn learner_transfers(prefix: u64, step: u64, mode: str) -> bool
+    needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let a = fixture_node(discovery_fixture("7001", false))
+    let b = fixture_node(discovery_fixture("7002", false))
+    let c = fixture_node(discovery_fixture("7003", false))
+    b.config.directory = "/b"
+    c.config.directory = "/c"
+    create_replica(a.config)?
+    create_replica(b.config)?
+    create_replica(c.config)?
+    raft_elect(mut a.raft)
+    for _ in 1..CHECKPOINT_INTERVAL { assert raft_submit(mut a.raft, "") > 0 }
+    assert replay(mut a)?.ok
+    checkpoint(mut a)?
+    let voters: Vec<str> = [a.raft.id.clone(), b.raft.id.clone(), c.raft.id.clone()]
+    assert raft_change(mut a.raft, voters, .None) > 0
+    for tick in 0..(prefix + 24) {
+        raft_tick(mut a.raft)
+        if a.raft.learners.is_empty() {
+            return mode != "installed" && tick + 1 == prefix + 20 && a.raft.voters == [a.raft.id.clone()] &&
+                a.raft.commit == raft_last(a.raft)
+        }
+        if tick < prefix || mode == "retrying" || mode == "restarting" {
+            if tick >= prefix && mode == "retrying" { forget_transfer(mut a, b.raft.id) }
+            if tick >= prefix && mode == "restarting" && (tick - prefix) % (prefix + 1) == 0 {
+                persist(mut b)?
+                if !recover(mut b)?.ok { return false }
+            }
+            if !learner_chunk(mut a, mut b, .Some(1))? { return false }
+        } else if mode == "installed" && tick == prefix {
+            if !learner_chunk(mut a, mut b, .None)? { return false }
+        }
+        if !learner_chunk(mut a, mut c, .Some(step))? { return false }
+    }
+    if mode != "installed" || !learner_chunk(mut a, mut c, .None)? { return false }
+    for _ in 0..4 {
+        raft_exchange(mut a.raft, mut b.raft)?
+        raft_exchange(mut a.raft, mut c.raft)?
+    }
+    a.raft.voters == voters && a.raft.old.is_empty() && a.raft.commit == raft_last(a.raft) &&
+        b.raft.commit == a.raft.commit && c.raft.commit == a.raft.commit
+}
+
+@tag("regression")
+test "verification: snapshot admission tracks the slowest learner through retries and installation" (seed: u64) {
+    verify.property(name: "learner snapshot progress", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+        let prefix = 1 + t.pick(12)
+        let step = 1 + t.pick(4)
+        let mode = ["stalled", "retrying", "restarting", "installed"][t.pick(4)].clone()
+        t.show("prefix", prefix)
+        t.show("chunk size", step)
+        t.show("first learner", mode)
+        provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } { learner_transfers(prefix, step, mode) ?? false }
+    }
+}

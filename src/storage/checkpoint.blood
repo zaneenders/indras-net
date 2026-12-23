@@ -8,6 +8,25 @@ priv struct Prepared { base: Base, bytes: u64, digest: str, source: Option<Image
 @derive(Copy)
 priv struct CheckpointStart { time: u64, index: u64 }
 
+// A learner may miss its joint entry even though the other voters commit it.
+// Keep one fingerprint per surviving addition instead of every old voter list.
+priv fn checkpoint_promotions(r: Raft) -> Map<str, str> {
+    let proofs = r.base.promotions.clone()
+    for id in proofs.keys() {
+        if !r.voters.contains(id) { let _ = proofs.remove(id) }
+    }
+    for i in 0..r.log.len() {
+        let entry = r.log[i]
+        if entry.old.is_empty() { continue }
+        for id in entry.voters {
+            if entry.old.contains(id) || !r.voters.contains(id) { continue }
+            let joint = PendingConfig { index: r.base.index + i + 1, entry: entry.clone() }
+            proofs.insert(id.clone(), file_digest(std.json.encode(joint)))
+        }
+    }
+    proofs
+}
+
 priv fn capture(n: Node) -> Option<Snapshot> {
     // Large documents reach the journal budget well before the entry count.
     if n.raft.log.is_empty() || (n.raft.log.len() < CHECKPOINT_INTERVAL && n.journal.size < CHECKPOINT_BYTES) ||
@@ -15,7 +34,7 @@ priv fn capture(n: Node) -> Option<Snapshot> {
         !n.raft.old.is_empty() || !n.raft.learners.is_empty() || n.state.pending_change.is_some() { return .None }
     let base = Base {
         index: n.applied, term: raft_term_at(n.raft, n.applied),
-        voters: n.raft.voters.clone(), retired: n.raft.retired.clone(),
+        voters: n.raft.voters.clone(), retired: n.raft.retired.clone(), promotions: checkpoint_promotions(n.raft),
     }
     .Some(Snapshot { base, state: n.state.clone() })
 }

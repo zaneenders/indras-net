@@ -1,0 +1,272 @@
+namespace indra
+
+// A remains offline throughout the election. Only the other survivor
+// answers each probe, using the serialized request and reply.
+priv fn survivor_probe(mut candidate: Raft, survivor: Raft) fails { std.json.Bad } {
+    let messages = start_probe(mut candidate)
+    let answers: Vec<Reply> = []
+    for msg in messages {
+        if msg.peer == survivor.id {
+            let p = std.json.decode<Probe>(msg.args[2])?
+            answers.push(success(std.json.encode(probe_reply(survivor, p, false))))
+        } else { answers.push(failure("offline")) }
+    }
+    finish_probe(mut candidate, messages, answers)
+}
+
+test "promotion: recover a missed joint entry after two checkpoints and restart" {
+    provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs } {
+        let a = replica_raft(discovery_fixture("7001", false))
+        let b = fixture_node(discovery_fixture("7002", false))
+        let c = fixture_node(discovery_fixture("7003", false))
+        c.config.directory = "/learner"
+        create_replica(b.config)?
+        create_replica(c.config)?
+        raft_elect(mut a)
+        let old: Vec<str> = [a.id.clone(), b.raft.id.clone()]
+        let voters: Vec<str> = [a.id.clone(), b.raft.id.clone(), c.raft.id.clone()]
+        assert raft_change(mut a, old, .None) > 0
+        for _ in 0..4 { raft_exchange(mut a, mut b.raft)? }
+        let key = ChangeKey { id: "add-c", command: "add-c" }
+        let admission = raft_change(mut a, voters, .Some(key))
+        assert admission > 0
+        raft_exchange(mut a, mut b.raft)?
+        raft_exchange(mut a, mut c.raft)?
+        assert raft_last(c.raft) == admission && c.raft.learners.contains(c.raft.id)
+        persist(mut c)?
+        let joint = PendingConfig { index: admission + 1, entry: a.log[admission].clone() }
+        let digest = file_digest(std.json.encode(joint))
+
+        // Only A and B receive the promotion and the following write.
+        for _ in 0..3 { raft_exchange(mut a, mut b.raft)? }
+        assert raft_submit(mut a, std.json.encode(order_request("after", "books"))) > 0
+        for generation in 1..=2 {
+            let end = generation * CHECKPOINT_INTERVAL
+            for _ in raft_last(a)..end { assert raft_submit(mut a, "") > 0 }
+            for _ in 0..5 { raft_exchange(mut a, mut b.raft)? }
+            persist(mut b)?
+            assert replay(mut b)?.ok
+            checkpoint(mut b)?
+            assert b.raft.base.index == end && b.raft.log.is_empty()
+            assert b.raft.base.promotions.get(c.raft.id)? == digest
+        }
+        assert recover(mut b)?.ok && recover(mut c)?.ok
+        assert !can_campaign(c.raft, probe(b.raft), false)
+        let same_term = c.raft.clone()
+        survivor_probe(mut same_term, b.raft)?
+        assert raft_last(same_term) == joint.index && same_term.log[admission] == joint.entry
+
+        // A is reelected with B. C learns the new term from an append
+        // whose preceding index is beyond its tip, then A goes offline.
+        a = raft_load(raft_save(a))?
+        raft_elect(mut a)
+        raft_exchange(mut a, mut b.raft)?
+        assert a.leader == a.id
+        raft_exchange(mut a, mut c.raft)?
+        assert raft_last(c.raft) == admission && c.raft.term > joint.entry.term
+        persist(mut b)?
+        persist(mut c)?
+        assert recover(mut b)?.ok && recover(mut c)?.ok
+        let committed = c.raft.commit
+        survivor_probe(mut c.raft, b.raft)?
+        assert raft_last(c.raft) == joint.index && c.raft.log[admission] == joint.entry
+        assert c.raft.commit == committed && c.raft.vote.is_empty() && c.raft.leader.is_empty()
+        persist(mut c)?
+        assert recover(mut c)?.ok && c.raft.old == old && c.raft.voters == voters
+        survivor_probe(mut b.raft, c.raft)?
+        assert b.raft.candidate
+        raft_exchange(mut b.raft, mut c.raft)?
+        assert b.raft.leader == b.raft.id
+        raft_exchange(mut b.raft, mut c.raft)?
+        let chunk = snapshot_chunk(b, c.raft.id)?
+        let ack = std.json.decode<SnapshotAck>(receive_snapshot(mut c, chunk)?.body)?
+        assert ack.installed && c.state.jobs.contains("after")
+        snapshot_reply(mut b, c.raft.id, chunk, ack)
+        let marker = raft_submit(mut b.raft, std.json.encode(order_request("recovered", "papers")))
+        assert marker > 0
+        for _ in 0..2 { raft_exchange(mut b.raft, mut c.raft)? }
+        assert b.raft.commit == marker && c.raft.commit == marker
+        assert replay(mut c)?.ok && c.state.jobs.contains("recovered")
+    }
+}
+
+test "promotion: mismatched fingerprints and unrelated voters cannot enable a learner" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"], .None) == 2
+    raft_exchange(mut a, mut b)?
+    let before = raft_save(b)
+    let joint = PendingConfig { index: 3, entry: a.log[2].clone() }
+    let digest = file_digest(std.json.encode(joint))
+    let messages = start_probe(mut b)
+    assert messages.len() == 1 && messages[0].peer == "a"
+    let reply = ProbeReply { id: "a", term: a.term, success: false, pending: .None, promotion: .Some(digest) }
+    for fault in 0..4 {
+        let bad = reply.clone()
+        let requests = messages.clone()
+        if fault == 0 { bad.promotion = .Some("invalid") }
+        if fault == 1 {
+            let shifted = PendingConfig { index: joint.index + 1, entry: joint.entry.clone() }
+            bad.promotion = .Some(file_digest(std.json.encode(shifted)))
+        }
+        if fault >= 2 { bad.id = "stranger" }
+        if fault == 3 { requests[0].peer = "stranger" }
+        finish_probe(mut b, requests, [success(std.json.encode(bad))])
+        assert raft_save(b) == before && !raft_voter(b, b.id)
+    }
+    finish_probe(mut b, messages, [success(std.json.encode(reply))])
+    assert b.log == a.log && raft_voter(b, b.id)
+}
+
+test "promotion: checkpoint proofs belong only to surviving voters" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"], .None) > 0
+    raft_exchange(mut a, mut b)?
+    let behind = probe(b)
+    for _ in 0..3 { raft_exchange(mut a, mut b)? }
+    let base = Base {
+        index: a.commit, term: a.term, voters: a.voters.clone(), retired: [], promotions: checkpoint_promotions(a),
+    }
+    assert base.promotions.len() == 1 && base.promotions.contains("b")
+    assert raft_valid_base(base, a.initial, a.term)
+    let malformed = base.clone()
+    malformed.promotions.insert("b", "invalid")
+    assert !raft_valid_base(malformed, a.initial, a.term)
+    let unrelated = base.clone()
+    unrelated.promotions.insert("stranger", file_digest("unrelated"))
+    assert !raft_valid_base(unrelated, a.initial, a.term)
+    a.base = move base
+    a.log = []
+    raft_config(mut a)
+    assert probe_reply(a, behind, false).promotion.is_some()
+    assert raft_change(mut a, ["a"], .None) > 0
+    raft_exchange(mut a, mut b)?
+    assert a.retired.contains("b") && checkpoint_promotions(a).is_empty()
+    assert probe_reply(a, behind, false).promotion.is_none()
+}
+
+// C may miss its promotion. A and B commit it and subsequently replace B with D.
+priv fn replacement_survivors(before: u64, delivery: u64, after: u64) -> (Raft, Raft, u64) fails { std.json.Bad } {
+    let initial: Vec<str> = ["a", "b"]
+    let target: Vec<str> = ["a", "c", "d"]
+    let a = raft_new("a", initial)
+    let b = raft_new("b", initial)
+    let c = raft_new("c", initial)
+    let d = raft_new("d", initial)
+    raft_elect(mut a)
+    for _ in 0..2 { raft_exchange(mut a, mut b)? }
+    for i in 0..before { assert raft_submit(mut a, "before-$i") > 0 }
+    assert raft_change(mut a, ["a", "b", "c"], .None) > 0
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut c)?
+    for round in 0..3 {
+        if round < delivery { raft_exchange(mut a, mut c)? }
+        raft_exchange(mut a, mut b)?
+    }
+    assert a.commit == raft_last(a)
+    assert (c.learners == ["c"]) == (delivery == 0)
+    assert (c.old == initial) == (delivery == 1)
+    assert raft_change(mut a, target, .None) > 0
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut d)?
+    raft_exchange(mut a, mut b)?
+    for _ in 0..4 { raft_exchange(mut a, mut d)? }
+    assert d.voters == target && d.old.is_empty() && d.commit == raft_last(a)
+    assert d.retired == ["b"]
+    let prior = raft_submit(mut a, "before-failover")
+    assert prior > 0
+    for i in 0..after { assert raft_submit(mut a, "after-$i") > 0 }
+    for _ in 0..2 { raft_exchange(mut a, mut d)? }
+    assert d.commit == prior + after && raft_last(c) < prior
+    (move c, move d, prior)
+}
+
+priv fn replacement_failover(before: u64, delivery: u64, after: u64, restart: u64, dropped: u64)
+    -> bool fails { std.json.Bad } {
+    let (c, d, prior) = replacement_survivors(before, delivery, after)?
+    if restart & 1 != 0 { c = raft_load(raft_save(c))? }
+    if restart & 2 != 0 { d = raft_load(raft_save(d))? }
+    let committed = d.log.clone()
+    // A fails and B is retired. Only D has the latest committed write.
+    for turn in 0..40 {
+        survivor_probe(mut d, c)?
+        if d.candidate && turn < dropped {
+            let request = raft_request(d, c.id)
+            let _ = raft_receive(mut c, request)?
+            c = raft_load(raft_save(c))?
+            if c.vote != d.id || !raft_voter(c, c.id) { return false }
+            continue
+        }
+        if d.candidate { raft_exchange(mut d, mut c)? }
+        if d.leader == "d" { break }
+        survivor_probe(mut c, d)?
+        if c.candidate { raft_exchange(mut c, mut d)? }
+    }
+    if d.leader != "d" { return false }
+    let marker = raft_submit(mut d, "survived")
+    if marker == 0 { return false }
+    for _ in 0..4 { raft_exchange(mut d, mut c)? }
+    c.commit == marker && d.commit == marker && c.voters == ["a", "c", "d"] && c.log == d.log &&
+        c.log.slice(0, committed.len()) == committed && c.log[prior - 1].payload == "before-failover"
+}
+
+@tag("regression")
+test "promotion: a replacement and a voter missing its promotion can elect and commit" {
+    assert replacement_failover(0, 0, 0, 0, 0)?
+}
+
+test "promotion: a replacement must show the shared promotion after compaction" {
+    let (c, d, _) = replacement_survivors(2, 0, 3)?
+    d.base = Base {
+        index: d.commit, term: d.term, voters: d.voters.clone(), retired: d.retired.clone(), promotions: checkpoint_promotions(d),
+    }
+    d.log = []
+    d = raft_load(raft_save(d))?
+    let p = probe(d)
+    assert !can_campaign(c, p, true) && can_campaign(c, p, false)
+    let .Some(config) = p.membership else { assert false; return }
+    let before = raft_save(c)
+    raft_elect(mut d)
+    let request = std.json.decode<RaftRequest>(raft_request(d, "c"))?
+    for fault in 0..10 {
+        let bad = p.clone()
+        let proof = config.clone()
+        if fault == 0 { let _ = proof.promotions.remove("d") }
+        if fault == 1 { proof.promotions.insert("c", file_digest("another admission")) }
+        if fault == 2 { proof.promotions.insert("d", "invalid") }
+        if fault == 3 { proof.index = p.last + 1 }
+        if fault == 4 { proof.term = p.last_term + 1 }
+        if fault == 5 { bad.id = "stranger" }
+        if fault == 6 { proof.retired.push("d") }
+        bad.membership = if fault == 7 { .None } else { .Some(move proof) }
+        let vote = request.clone()
+        vote.id = bad.id.clone()
+        vote.membership = bad.membership.clone()
+        if fault == 8 { vote.commit -= 1 }
+        else if fault == 9 { vote.term = config.term }
+        else { assert !can_campaign(c, bad, false) }
+        let reply = raft_receive(mut c, std.json.encode(vote))?
+        assert !std.json.decode<RaftReply>(reply)?.success && raft_save(c) == before && !c.contact
+    }
+    let committed = c.commit
+    raft_exchange(mut d, mut c)?
+    assert d.leader == "d" && c.vote == "d" && c.old == ["a", "b"] && c.commit == committed
+}
+
+@tag("regression")
+test "verification: replacement elections preserve committed writes across missed promotions and lost votes" (seed: u64) {
+    verify.property(name: "replacement election", seed: seed, trials: 16u64, shrink_replays: 32u64) { mut t =>
+        let before = t.pick(12)
+        let delivery = t.pick(4)
+        let after = t.pick(12)
+        let restart = t.pick(4)
+        let dropped = t.pick(3)
+        t.show("promotion rounds", delivery)
+        t.show("restart mask", restart)
+        t.show("dropped votes", dropped)
+        replacement_failover(before, delivery, after, restart, dropped) ?? false
+    }
+}

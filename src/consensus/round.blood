@@ -39,15 +39,18 @@ fn replicate(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, s
 }
 
 @derive(std.Json)
-struct Probe { id: str, term: u64, last: u64, last_term: u64 }
+struct Probe { id: str, term: u64, last: u64, last_term: u64, membership: Option<Base> }
 
 fn probe(r: Raft) -> Probe {
-    Probe { id: r.id.clone(), term: r.term, last: raft_last(r), last_term: raft_term_at(r, raft_last(r)) }
+    Probe {
+        id: r.id.clone(), term: r.term, last: raft_last(r), last_term: raft_term_at(r, raft_last(r)),
+        membership: campaign_membership(r),
+    }
 }
 
 fn can_campaign(r: Raft, p: Probe, recent: bool) -> bool {
-    if !raft_vote_allowed(r, p.id) || recent || r.leader == r.id ||
-        p.term < r.term || p.last_term > p.term { return false }
+    if recent || r.leader == r.id || p.term < r.term || p.last_term > p.term ||
+        !raft_vote_allowed(r, p.id, p.last, p.last_term, p.membership) { return false }
     let last = raft_term_at(r, raft_last(r))
     p.last_term > last || (p.last_term == last && p.last >= raft_last(r))
 }
@@ -56,20 +59,28 @@ fn can_campaign(r: Raft, p: Probe, recent: bool) -> bool {
 struct PendingConfig { index: u64, entry: RaftEntry }
 
 @derive(std.Json)
-struct ProbeReply { id: str, term: u64, success: bool, pending: Option<PendingConfig> }
+struct ProbeReply { id: str, term: u64, success: bool, pending: Option<PendingConfig>, promotion: Option<str> }
 
 // A crash can strand a quorum one entry apart at admission or removal.
 // Return the durable configuration separately from the pre-vote decision.
 fn probe_reply(r: Raft, p: Probe, recent: bool) -> ProbeReply {
     let pending: Option<PendingConfig> = .None
-    if r.config_index > r.commit && p.last == r.config_index - 1 && r.voters.contains(p.id) &&
-        p.last_term == raft_term_at(r, p.last) {
-        let entry = r.log[r.config_index - r.base.index - 1]
-        if entry.target.is_empty() && entry.term == p.last_term {
-            pending = .Some(PendingConfig { index: r.config_index, entry: entry.clone() })
+    let promotion: Option<str> = .None
+    if r.voters.contains(p.id) && p.last < r.config_index {
+        if p.last < r.base.index {
+            promotion = r.base.promotions.get_cloned(p.id)
+        } else if p.last_term == raft_term_at(r, p.last) {
+            // Look at the exact next entry. A majority may already have
+            // committed both configurations while the learner was offline.
+            let entry = r.log[p.last - r.base.index]
+            let adding = !entry.old.is_empty() && !entry.old.contains(p.id) && entry.voters.contains(p.id)
+            let unfinished = r.config_index > r.commit && p.last + 1 == r.config_index
+            if (adding || unfinished) && entry.target.is_empty() && entry.term == p.last_term {
+                pending = .Some(PendingConfig { index: p.last + 1, entry: entry.clone() })
+            }
         }
     }
-    ProbeReply { id: r.id.clone(), term: r.term, success: can_campaign(r, p, recent), pending: move pending }
+    ProbeReply { id: r.id.clone(), term: r.term, success: can_campaign(r, p, recent), pending, promotion }
 }
 
 // Only complete an already recorded transition at the exact log tip.
@@ -77,13 +88,13 @@ fn probe_reply(r: Raft, p: Probe, recent: bool) -> ProbeReply {
 fn recover_config(mut r: Raft, peer: str, pending: PendingConfig) -> bool {
     let entry = pending.entry
     if peer == r.id || r.retired.contains(peer) || pending.index != raft_last(r) + 1 ||
-        entry.term != r.term || entry.term != raft_term_at(r, raft_last(r)) ||
+        entry.term != raft_term_at(r, raft_last(r)) ||
         !entry.payload.is_empty() || !entry.target.is_empty() || entry.change.is_some() { return false }
     if r.learners.contains(r.id) {
         let admission = r.log[r.config_index - r.base.index - 1]
         if !r.voters.contains(peer) || entry.old != r.voters || entry.voters != admission.target { return false }
     } else {
-        if !r.old.contains(peer) || !r.voters.contains(r.id) || !entry.old.is_empty() ||
+        if entry.term != r.term || !r.old.contains(peer) || !r.voters.contains(r.id) || !entry.old.is_empty() ||
             entry.voters != r.voters { return false }
     }
     raft_push(mut r, entry.clone())
@@ -111,6 +122,10 @@ fn finish_probe(mut r: Raft, messages: Vec<Outbound>, answers: Vec<Reply>) {
         if !answers[i].ok { continue }
         let .Ok(reply) = try std.json.decode<ProbeReply>(answers[i].body) else { continue }
         if reply.id != messages[i].peer { continue }
+        if reply.promotion is .Some(digest) && r.learners.contains(r.id) {
+            let joint = pending_promotion(r)
+            if file_digest(std.json.encode(joint)) == digest { reply.pending = .Some(move joint) }
+        }
         if reply.pending is .Some(pending) {
             if recover_config(mut r, reply.id, pending) {
                 // Persist the entry before asking the updated quorum on a later tick.

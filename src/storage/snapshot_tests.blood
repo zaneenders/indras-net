@@ -49,7 +49,7 @@ test "contradictory snapshot generations cannot replace committed data" {
         assert raft_submit(mut n.raft, std.json.encode(write)) == 2
         persist(mut n)?
         assert replay(mut n)?.ok
-        let base = Base { index: 10, term: 2, voters: [n.raft.id.clone()], retired: [] }
+        let base = Base { promotions: Map.new(), index: 10, term: 2, voters: [n.raft.id.clone()], retired: [] }
         for bad in 0..5 {
             let state = n.state.clone()
             if bad == 0 { state.data_generation = 0 }

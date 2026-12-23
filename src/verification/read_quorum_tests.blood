@@ -1,0 +1,63 @@
+namespace indra
+
+// Deliver heartbeat replies directly. The simulated network has no listeners,
+// so each read must fail its own quorum check even after a healthy heartbeat.
+priv fn read_window(size: u64, replies: u64, last_contact: u64, reads: u64) -> bool
+    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad } {
+    let config = discovery_fixture("7001", false)
+    create_replica(config)?
+    let n = fixture_node(config)
+    let voters: Vec<str> = [replica_id(config)]
+    for i in 1..size { voters.push(replica_id(discovery_fixture("${7001 + i}", false))) }
+    n.raft = raft_new(voters[0], voters)
+    let peers: Vec<Raft> = []
+    for i in 1..size { peers.push(raft_new(voters[i], voters)) }
+    raft_elect(mut n.raft)
+    for i in 0..(size / 2) { raft_exchange(mut n.raft, mut peers[i])? }
+    for i in 0..peers.len() { raft_exchange(mut n.raft, mut peers[i])? }
+    assert n.raft.leader == n.raft.id && n.raft.commit == 1
+    persist(mut n)?
+    let _ = replay(mut n)?
+    // Start at a fresh window so election traffic cannot count as contact.
+    for _ in 0..10 { raft_tick(mut n.raft) }
+    assert n.raft.leader == n.raft.id
+    for _ in 0..last_contact {
+        raft_tick(mut n.raft)
+        for i in 0..replies { raft_exchange(mut n.raft, mut peers[i])? }
+    }
+    for _ in 0..reads {
+        let reply = transact(mut n, ["jobs", "time"])?
+        if reply.ok || reply.body != "could not confirm read quorum" { return false }
+    }
+    for _ in last_contact..10 { raft_tick(mut n.raft) }
+    if (n.raft.leader == n.raft.id) != (1 + replies > size / 2) { return false }
+    // Acknowledgments cannot carry over into another silent window.
+    for _ in 0..10 { raft_tick(mut n.raft) }
+    n.raft.leader.is_empty()
+}
+
+@tag("regression")
+test "reads: one failed read after nine healthy heartbeats preserves leadership" {
+    provide { LeaseTestEnv, MemoryReplica } {
+        assert read_window(2, 1, 9, 0)?
+    }
+    provide { LeaseTestEnv, MemoryReplica } {
+        assert read_window(2, 1, 9, 1)?
+    }
+}
+
+@tag("regression")
+test "verification: failed reads leave the heartbeat quorum independent of read timing" (seed: u64) {
+    verify.property(name: "read quorum", seed: seed, trials: 16u64, shrink_replays: 32u64) { mut t =>
+        let size = 2 + t.pick(4)
+        let replies = t.pick(size)
+        let ticks = 1 + t.pick(9)
+        let reads = 1 + t.pick(4)
+        t.show("voters", size)
+        t.show("responders", replies)
+        t.show("last heartbeat", ticks)
+        t.show("reads", reads)
+        provide { LeaseTestEnv, MemoryReplica } { read_window(size, replies, ticks, reads) ?? false }
+    }
+}

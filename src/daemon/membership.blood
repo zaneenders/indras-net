@@ -84,7 +84,7 @@ fn apply_membership(mut s: State, entry: RaftEntry) needs { ReplicaStore } fails
     let reply = if pending.target == entry.voters {
         success(std.json.encode(voter_endpoints(entry.voters)))
     } else { failure("membership change aborted") }
-    let _ = save_result(mut s, pending.key.id, move pending.key.command, move reply)
+    let _ = save_result(mut s, pending.key.id, .Exact(move pending.key.command), "", move reply)
 }
 
 fn pending_result(active: ChangeKey, key: ChangeKey) -> Reply {
@@ -95,7 +95,7 @@ fn pending_result(active: ChangeKey, key: ChangeKey) -> Reply {
 
 fn change_result(n: Node, key: ChangeKey) -> Option<Reply> needs { ReplicaStore } fails { std.sys.IoError } {
     if saved_result(n.state, key.id, key.command) is .Some(reply) { return .Some(move reply) }
-    if ReplicaStore.archived(key.id)? is .Some(saved) { return .Some(archived_reply(saved, key.command)) }
+    if ReplicaStore.archived(key.id)? is .Some(saved) { return .Some(receipt_reply(saved, key.command)) }
     if n.state.pending_change is .Some(active) { return .Some(pending_result(active.key, key)) }
     // Before the opening entry commits, the log itself holds the reservation.
     for i in (n.applied - n.raft.base.index)..n.raft.log.len() {

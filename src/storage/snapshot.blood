@@ -93,6 +93,29 @@ fn send_snapshot(mut n: Node, peer: str) needs { std.sys.Net, std.sys.Clock, std
     persist(mut n)?
 }
 
+// A transfer can rewind after a lost reply or restart. Extend admission only
+// when the slowest learner reaches a new checkpoint index or byte offset.
+priv fn note_snapshot_progress(mut n: Node) {
+    let index = n.raft.base.index
+    let offset = n.journal.snapshot_bytes
+    for peer in n.raft.learners {
+        if (n.raft.matched.lookup(peer) ?? 0) >= n.raft.base.index { continue }
+        let (image, next) = if sending_previous(n, peer) {
+            (n.journal.outgoing.index, n.journal.outgoing.offsets.lookup(peer) ?? 0)
+        } else { (n.raft.base.index, n.journal.offsets.lookup(peer) ?? 0) }
+        if next == 0 { return }
+        if image < index || (image == index && next < offset) {
+            index = image
+            offset = next
+        }
+    }
+    let (best_index, best_offset) = n.raft.best_learner_snapshot
+    if index > best_index || (index == best_index && offset > best_offset) {
+        n.raft.best_learner_snapshot = (index, offset)
+        n.raft.waiting = 0
+    }
+}
+
 priv fn snapshot_reply(mut n: Node, peer: str, chunk: SnapshotChunk, ack: SnapshotAck) needs { std.sys.Fs } {
     if ack.id != peer || !snapshot_peer(n.raft, peer) { return }
     if ack.term > n.raft.term {
@@ -114,14 +137,14 @@ priv fn snapshot_reply(mut n: Node, peer: str, chunk: SnapshotChunk, ack: Snapsh
         }
         raft_reply(mut n.raft, peer, std.json.encode(reply)) ?? ()
     } else if ack.next < chunk.total {
-        if ack.next > chunk.offset {
-            // Progress confirms contact. Only installation advances the matched index.
-            raft_note_response(mut n.raft, peer)
-            if n.raft.learners.contains(peer) { n.raft.waiting = 0 }
-        }
         if ack.next == 0 { forget_transfer(mut n, peer) }
         else if previous { n.journal.outgoing.offsets.insert(peer.clone(), ack.next) }
         else { n.journal.offsets.insert(peer.clone(), ack.next) }
+        if ack.next > chunk.offset {
+            // Progress confirms contact. Only installation advances the matched index.
+            raft_note_response(mut n.raft, peer)
+            if n.raft.learners.contains(peer) { note_snapshot_progress(mut n) }
+        }
     }
 }
 

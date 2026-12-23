@@ -156,8 +156,8 @@ priv fn stream_projection(lock: Mutex<ReplicaDb>, snap: Snapshot, file: std.sys.
     for i in 0..receipts.len() {
         let key = index_key(receipts[i])?
         let bytes = lock.with_try { mut store => pinned_bytes(mut store, "E$key")? }
-        let saved = disk_decode<ArchivedReceipt>(bytes)?
-        if !file_id(key) || !file_id(saved.digest) { fail .Corrupt }
+        let saved = disk_decode<Receipt>(bytes)?
+        if !file_id(key) || !saved.valid_archive() { fail .Corrupt }
         if i > 0 { w.write(file, b",")? }
         w.write(file, std.json.encode(key))?
         w.write(file, b":")?

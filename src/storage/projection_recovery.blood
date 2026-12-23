@@ -61,7 +61,7 @@ priv fn import_projection(mut db: kv.KvDb, n: Node, head: ProjectionHead) needs 
         flush_import(mut db, mut batch)?
     }
     n.state.archive.for_each { key, saved =>
-        if !file_id(key) || !file_id(saved.digest) { fail kv.Error.Corrupt }
+        if !file_id(key) || !saved.valid_archive() { fail kv.Error.Corrupt }
         project_archived(mut batch, key, saved)
         flush_import(mut db, mut batch)?
     }
@@ -111,7 +111,7 @@ priv fn restore_control(mut db: kv.KvDb, move head: ProjectionHead) -> State nee
             !s.receipt_ids[slot].is_empty() { valid = false; return false }
         let .Ok(saved) = try disk_decode<SavedReceipt>(bytes) else { valid = false; return false }
         if saved.id.is_empty() || s.receipts.contains(saved.id) { valid = false; return false }
-        s.receipt_bytes += saved.id.len() + saved.result.command.len() + saved.result.reply.body.len()
+        s.receipt_bytes += saved.id.len() + saved.result.size()
         s.receipt_ids[slot] = saved.id.clone()
         s.receipts.insert(move saved.id, move saved.result)
         true

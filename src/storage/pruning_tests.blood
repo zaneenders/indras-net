@@ -1,0 +1,99 @@
+namespace indra
+
+priv fn check_prune_retries(mut n: Node, commands: Vec<Vec<str>>, originals: Vec<Reply>, pruned: bool)
+    needs { ReplicaStore, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    let before = ReplicaStore.query(n, ["jobs", "show", "old"])
+    let job = std.json.decode<Job>(before.body)?
+    assert job.state == "failed" && job.attempts == 1 && job.pruned == pruned
+    assert job.submission.input.is_empty() == pruned && job.history.is_empty() == pruned
+    assert job.checkpoint.is_none() == pruned
+    for i in 0..commands.len() {
+        let args = commands[i]
+        let id = args[args.len() - 1]
+        let reply = disk_submit(mut n, args)?
+        if pruned && args[0] == "jobs" && args[2] == "old" && originals[i].ok {
+            assert reply.ok && reply.body == "pruned"
+        } else {
+            assert reply.ok == originals[i].ok && reply.body == originals[i].body
+        }
+        let conflict = disk_submit(mut n, ["store", "delete", "pad", "--request-id", id.clone()])?
+        assert !conflict.ok && conflict.body == REQUEST_CONFLICT
+    }
+    assert ReplicaStore.query(n, ["store", "get", "pad"]).body == "v"
+    assert ReplicaStore.query(n, ["jobs", "show", "old"]).body == before.body
+    assert ReplicaStore.query(n, ["jobs", "show", "other"]).body == originals[2].body
+    assert n.state.leases == 0 && valid_job_counts(n.state)
+}
+
+@tag("regression")
+test "pruning: mixed hot and archived retries survive projection loss on both sides of prune" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "mixed-prune", "")?
+        let path = "${c.directory}/state.kv"
+        let commands: Vec<Vec<str>> = [
+            order_request("other", "keep-input"),
+            ["jobs", "claim", "other", "0", "1", "worker", "--request-id", "other-claim"],
+            ["jobs", "finish", "other", "1", "2", "succeeded", "keep-result", "--request-id", "other-finish"],
+        ]
+        commands.append_move(job_history_commands(2, "permanent"))
+        commands.push(["jobs", "checkpoint", "old", "2", "4", "3", "late", "--request-id", "rejected"])
+        let originals: Vec<Reply> = []
+        let prune: Vec<str> = ["jobs", "prune", "old", "1", "--request-id", "prune"]
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            for args in commands {
+                let reply = disk_submit(mut n, args)?
+                if args[args.len() - 1] == "rejected" { assert !reply.ok && reply.body == "Stale attempt" }
+                else { assert reply.ok }
+                originals.push(move reply)
+            }
+            // Evict the claim and first step while keeping the final replies hot.
+            for i in 1..=(RECEIPT_LIMIT - 5) {
+                assert raft_submit(mut n.raft, std.json.encode(turnover_command(i))) > 0
+            }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            assert ReplicaStore.archived("claim")?.is_some() && ReplicaStore.archived("step-1")?.is_some()
+            assert n.state.receipts.contains("step-2") && n.state.receipts.contains("terminal")
+            checkpoint(mut n)?
+            assert n.raft.base.index == n.applied && n.raft.log.is_empty()
+        }
+        std.sys.Fs.remove_tree(path)?
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, ["jobs", "prune", "old", "0", "--request-id", "wrong"])?.body == "Stale attempt"
+            check_prune_retries(mut n, commands, originals, false)?
+            assert disk_submit(mut n, prune)?.ok
+            check_prune_retries(mut n, commands, originals, true)?
+        }
+        assert compact_projection(c)?.ok
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            assert disk_submit(mut n, prune)?.body == "pruned"
+            check_prune_retries(mut n, commands, originals, true)?
+            // Reach the checkpoint threshold without evicting the hot receipts.
+            for _ in 0..CHECKPOINT_INTERVAL { assert raft_submit(mut n.raft, "") > 0 }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            checkpoint(mut n)?
+            assert n.raft.base.index == n.applied && n.raft.log.is_empty()
+            let image = std.sys.Fs.read_text(segment_path(c, n.raft.base.index, 0))?
+            assert !retained_payload(image) && image.contains("keep-input") && image.contains("keep-result")
+        }
+        std.sys.Fs.remove_tree(path)?
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            check_prune_retries(mut n, commands, originals, true)?
+        }
+    }
+}

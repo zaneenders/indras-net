@@ -57,6 +57,8 @@ pub struct Raft {
     prefix: Map<str, u64>,
     ticks: u64,
     waiting: u64,
+    best_learner_lag: u64,
+    best_learner_snapshot: (u64, u64),
     responsive: Vec<str>,
 }
 
@@ -65,6 +67,7 @@ struct RaftRequest {
     id: str,
     term: u64,
     election: bool,
+    membership: Option<Base>,
     prev: u64,
     prev_term: u64,
     entries: Vec<RaftEntry>,
@@ -81,17 +84,17 @@ struct RaftReply {
 }
 
 @derive(std.Json)
-struct Base { index: u64, term: u64, voters: Vec<str>, retired: Vec<str> }
+struct Base { index: u64, term: u64, voters: Vec<str>, retired: Vec<str>, promotions: Map<str, str> }
 
 fn raft_last(r: Raft) -> u64 { r.base.index + r.log.len() }
 
 pub fn raft_new(id: str, voters: Vec<str>) -> Raft {
     Raft {
-        base: Base { index: 0, term: 0, voters: voters.clone(), retired: [] }, saved: 0,
+        base: Base { index: 0, term: 0, voters: voters.clone(), retired: [], promotions: Map.new() }, saved: 0,
         id: id.clone(), initial: voters.clone(), term: 0, vote: "", log: [], commit: 0,
         voters: voters.clone(), old: [], learners: [], retired: [], config_index: 0, leader: "", candidate: false,
         contact: false, votes: [], matched: Map.new(), prefix: Map.new(),
-        ticks: 0, waiting: 0, responsive: [], dirty: true,
+        ticks: 0, waiting: 0, best_learner_lag: std.u64.MAX, best_learner_snapshot: (0, 0), responsive: [], dirty: true,
     }
 }
 
@@ -111,8 +114,11 @@ fn raft_valid_voters(ids: Vec<str>) -> bool {
 }
 
 fn raft_valid_base(base: Base, initial: Vec<str>, term: u64) -> bool {
-    if base.index == 0 { return base.term == 0 && base.voters == initial && base.retired.is_empty() }
+    if base.index == 0 { return base.term == 0 && base.voters == initial && base.retired.is_empty() && base.promotions.is_empty() }
     if base.term == 0 || base.term > term || !raft_valid_voters(base.voters) { return false }
+    for id in base.promotions.keys_view() {
+        if !base.voters.contains(id) || !file_id(base.promotions.get_cloned(id) ?? "") { return false }
+    }
     let retired = Set.new<str>()
     for id in base.retired {
         if id.is_empty() || base.voters.contains(id) || !retired.insert(id.clone()) { return false }
@@ -181,6 +187,8 @@ fn raft_commit(mut r: Raft, index: u64) {
 fn raft_config(mut r: Raft) {
     r.learners = []
     r.waiting = 0
+    r.best_learner_lag = std.u64.MAX
+    r.best_learner_snapshot = (0, 0)
     let n = r.log.len()
     while n > 0 {
         let entry = r.log[n - 1]
@@ -204,8 +212,32 @@ fn raft_voter(r: Raft, peer: str) -> bool {
     r.voters.contains(peer) || r.old.contains(peer)
 }
 
-fn raft_vote_allowed(r: Raft, candidate: str) -> bool {
-    candidate != r.id && raft_voter(r, r.id) && raft_voter(r, candidate) && !r.retired.contains(candidate)
+// A later replacement may be the only surviving peer with the committed
+// configuration. A founding voter list or a pending admission is insufficient.
+fn campaign_membership(r: Raft) -> Option<Base> {
+    if r.config_index == 0 || r.config_index > r.commit || !r.old.is_empty() || !r.learners.is_empty() ||
+        !r.voters.contains(r.id) { return .None }
+    let promotions = checkpoint_promotions(r)
+    if !promotions.contains(r.id) { return .None }
+    .Some(Base {
+        index: r.commit, term: raft_term_at(r, r.commit), voters: r.voters.clone(), retired: r.retired.clone(), promotions,
+    })
+}
+
+fn raft_vote_allowed(r: Raft, candidate: str, last: u64, last_term: u64, membership: Option<Base>) -> bool {
+    if candidate == r.id || r.retired.contains(candidate) { return false }
+    if raft_voter(r, candidate) { return raft_voter(r, r.id) }
+    let .Some(base) = membership else { return false }
+    let tip = raft_last(r)
+    if base.index <= tip || base.index > last || base.term < raft_term_at(r, tip) ||
+        (base.index == last && base.term != last_term) || !raft_valid_base(base, r.initial, last_term) ||
+        !base.promotions.contains(candidate) { return false }
+    let .Some(digest) = base.promotions.get_view(r.id) else { return false }
+    if r.learners.contains(r.id) {
+        let joint = pending_promotion(r)
+        return base.index > joint.index && file_digest(std.json.encode(joint)) == digest
+    }
+    raft_voter(r, r.id) && (checkpoint_promotions(r).get_cloned(r.id) ?? "") == digest
 }
 
 pub fn raft_peers(r: Raft) -> Vec<str> {
@@ -258,6 +290,21 @@ fn raft_follow(mut r: Raft, term: u64) {
     r.responsive = []
     r.ticks = 0
     r.waiting = 0
+    r.best_learner_lag = std.u64.MAX
+    r.best_learner_snapshot = (0, 0)
+}
+
+fn promotion_entry(r: Raft, term: u64) -> RaftEntry {
+    let admission = r.log[r.config_index - r.base.index - 1]
+    RaftEntry {
+        term, payload: "", voters: admission.target.clone(), old: r.voters.clone(), target: [], change: .None,
+    }
+}
+
+// A rejected append may have advanced the term without changing the log.
+fn pending_promotion(r: Raft) -> PendingConfig {
+    let last = raft_last(r)
+    PendingConfig { index: last + 1, entry: promotion_entry(r, raft_term_at(r, last)) }
 }
 
 fn raft_advance(mut r: Raft) {
@@ -276,10 +323,8 @@ fn raft_advance(mut r: Raft) {
         for peer in r.learners {
             if (r.matched.lookup(peer) ?? 0) < raft_last(r) { return }
         }
-        let target = r.log[r.config_index - r.base.index - 1].target.clone()
-        raft_push(mut r, RaftEntry {
-            term: r.term, payload: "", voters: move target, old: r.voters.clone(), target: [], change: .None,
-        })
+        let joint = promotion_entry(r, r.term)
+        raft_push(mut r, move joint)
         raft_config(mut r)
         return
     }
@@ -368,17 +413,26 @@ pub fn raft_request(r: Raft, peer: str) -> str {
     }
     std.json.encode(RaftRequest {
         id: r.id.clone(), term: r.term, election: r.candidate, prev,
+        membership: if r.candidate { campaign_membership(r) } else { .None },
         prev_term: raft_term_at(r, prev), entries: move entries, commit: r.commit,
     })
 }
 
 fn raft_grant_vote(mut r: Raft, req: RaftRequest) -> bool {
-    if !raft_vote_allowed(r, req.id) { return false }
+    if req.membership is .Some(base) && (base.index != req.commit || base.term >= req.term) { return false }
+    if !raft_vote_allowed(r, req.id, req.prev, req.prev_term, req.membership) { return false }
     if req.term > r.term { raft_follow(mut r, req.term) }
     if !r.vote.is_empty() && r.vote != req.id { return false }
     let last = raft_term_at(r, raft_last(r))
     if req.prev_term < last || (req.prev_term == last && req.prev < raft_last(r)) {
         return false
+    }
+    // Persist the exact missing joint entry with the vote. The elected
+    // leader must still replicate every subsequent entry in order.
+    if r.learners.contains(r.id) {
+        let joint = pending_promotion(r)
+        raft_push(mut r, move joint.entry)
+        raft_config(mut r)
     }
     if r.vote != req.id {
         r.dirty = true
@@ -472,9 +526,9 @@ pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
         let matched = r.matched.lookup(peer) ?? 0
         if reply.success {
             if reply.through > matched {
-                if r.learners.contains(peer) { r.waiting = 0 }
                 r.matched.insert(peer.clone(), reply.through)
                 r.prefix.insert(peer.clone(), reply.through)
+                if r.learners.contains(peer) { note_learner_progress(mut r) }
                 raft_advance(mut r)
             }
         } else {
@@ -489,6 +543,20 @@ pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
                 r.prefix.insert(peer.clone(), retry)
             }
         }
+    }
+}
+
+// Promotion requires every learner at the tip. A moving tip can leave the
+// slowest learner further behind even when it acknowledges every append.
+priv fn note_learner_progress(mut r: Raft) {
+    let last = raft_last(r)
+    let lag = 0u64
+    for peer in r.learners {
+        lag = std.num.max(lag, last - (r.matched.lookup(peer) ?? 0))
+    }
+    if lag < r.best_learner_lag {
+        r.best_learner_lag = lag
+        r.waiting = 0
     }
 }
 

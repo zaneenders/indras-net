@@ -195,6 +195,9 @@ fn write_job(mut s: State, args: Vec<str>) -> Reply {
         let .Some(job) = s.jobs.get_cloned(args[2]) else { return failure("Job not found") }
         if job.attempts != expected { return failure("Stale attempt") }
         if active_job(job) { return failure("Job still active") }
+        if job.pruned { return success("pruned") }
+        s.receipt_bytes -= prune_receipts(mut s.receipts, args[2])
+        let _ = prune_receipts(mut s.archive, args[2])
         // Retain the ID and final status. Reusing an ID could make an old
         // completion or a delayed enqueue apply to a different job.
         job.pruned = true

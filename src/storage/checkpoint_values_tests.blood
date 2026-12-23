@@ -174,7 +174,7 @@ test "a damaged pending checkpoint never replaces the last good generation or it
 }
 
 test "checkpoint spans reject bad bounds, unclaimed tails and inconsistent body digests" {
-    let base = Base { index: 1, term: 1, voters: ["a"], retired: [] }
+    let base = Base { promotions: Map.new(), index: 1, term: 1, voters: ["a"], retired: [] }
     let body = std.text.repeat("x", INLINE_LIMIT + 1)
     let span = ValueSpan { offset: 0, length: body.len(), document: false, digest: file_digest(body) }
     for fault in 0..7 {

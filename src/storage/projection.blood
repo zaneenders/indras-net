@@ -111,19 +111,45 @@ priv fn project_receipt(mut batch: kv.WriteBatch, s: State, slot: u64) fails { k
     batch.put("R$slot", std.json.encode(SavedReceipt { id: id.clone(), result: result.to_owned() }))
 }
 
-// The index enumerates a pinned checkpoint without materializing reply bodies.
-priv fn project_archived(mut batch: kv.WriteBatch, key: str, receipt: ArchivedReceipt) {
+priv fn job_receipt_prefix(job: str) -> str { "G${job.len()}:$job/" }
+
+// F enumerates a pinned checkpoint. G locates only the replies for a prune.
+priv fn project_archived(mut batch: kv.WriteBatch, key: str, receipt: Receipt) {
     batch.put("E$key", std.json.encode(receipt))
     batch.put("F$key", b"")
+    if !receipt.job.is_empty() && receipt.reply.body != "pruned" {
+        batch.put("${job_receipt_prefix(receipt.job)}$key", b"")
+    }
 }
 
-priv fn archived_receipt(mut store: ReplicaDb, id: str) -> Option<ArchivedReceipt> needs { std.sys.Fs } fails { kv.Error } {
+priv fn project_prune(mut db: kv.KvDb, mut batch: kv.WriteBatch, s: State, job: str)
+    needs { std.sys.Fs } fails { kv.Error } {
+    for i in 0..s.receipts.len() {
+        let slot = (s.receipt_front + i) % RECEIPT_LIMIT
+        let .Some(saved) = s.receipts.get_view(s.receipt_ids[slot]) else { fail .Corrupt }
+        if saved.job == job { project_receipt(mut batch, s, slot)? }
+    }
+    let prefix = job_receipt_prefix(job)
+    let entries = db.scan_prefix(prefix)?
+    for entry in entries {
+        let .Ok(key) = try std.text.from_utf8_slice(entry.key[prefix.len()..entry.key.len()]) else { fail .Corrupt }
+        if !file_id(key) { fail .Corrupt }
+        let .Some(bytes) = db.get("E$key")? else { fail .Corrupt }
+        let saved = disk_decode<Receipt>(bytes)?
+        if saved.job != job || !saved.reply.ok || !saved.valid_archive() { fail .Corrupt }
+        saved.reply = success("pruned")
+        batch.put("E$key", std.json.encode(saved))
+        batch.delete(entry.key)
+    }
+}
+
+priv fn archived_receipt(mut store: ReplicaDb, id: str) -> Option<Receipt> needs { std.sys.Fs } fails { kv.Error } {
     if store.archived == 0 { return .None }
     let key = file_digest(id)
     if !store.db.contains("F$key")? { return .None }
     let .Some(bytes) = store.db.get("E$key")? else { fail .Corrupt }
-    let saved = disk_decode<ArchivedReceipt>(bytes)?
-    if !file_id(saved.digest) { fail .Corrupt }
+    let saved = disk_decode<Receipt>(bytes)?
+    if !saved.valid_archive() { fail .Corrupt }
     .Some(move saved)
 }
 
@@ -217,6 +243,7 @@ priv fn commit_projection(mut store: ReplicaDb, mut n: Node) needs { std.sys.Fs 
     for id in store.jobs.items_view() {
         if n.state.jobs.get_view(id) is .Some(job) {
             if !active_job(job) && !store.db.contains("T$id")? { terminal += 1 }
+            if job.pruned { project_prune(mut store.db, mut batch, n.state, id)? }
             project_job(mut batch, job)
         }
     }

@@ -1,0 +1,131 @@
+namespace indra
+
+// Lose the original leader after admission. Only the two survivors can
+// exchange pre-votes, replicate the new term and commit the next write.
+priv fn admission_failover(before: u64, after: u64, joint_delivery: u64, restart: u64, first: u64)
+    -> bool fails { std.json.Bad } {
+    let net = network()
+    let initial: Vec<str> = ["a", "b"]
+    let target: Vec<str> = ["a", "b", "c"]
+    for i in 0..3 { net.nodes[i] = raft_new(target[i], initial) }
+    raft_elect(mut net.nodes[0])
+    joint_round(mut net, 0, 8)?
+    for i in 0..before { assert raft_submit(mut net.nodes[0], "before-$i") > 0 }
+    joint_round(mut net, 0, 8)?
+    let key = ChangeKey { id: "add-c", command: "add-c" }
+    assert raft_change(mut net.nodes[0], target, .Some(key)) > 0
+    joint_round(mut net, 0, 8)?
+    assert net.nodes[2].learners.contains("c") && !net.nodes[0].old.is_empty()
+    // B acknowledges. C misses the joint entry, loses the reply or acknowledges.
+    joint_round(mut net, 0, 2 + 3 * joint_delivery)?
+    net.isolated = 2
+    for _ in 0..3 { joint_round(mut net, 0, 8)? }
+    // A protocol that waits for C before finalizing can finish the admission here.
+    if !net.nodes[0].old.is_empty() || net.nodes[0].commit < net.nodes[0].config_index {
+        net.isolated = 3
+        for _ in 0..4 { joint_round(mut net, 0, 8)? }
+    }
+    for i in 0..after { assert raft_submit(mut net.nodes[0], "after-$i") > 0 }
+    for _ in 0..2 { joint_round(mut net, 0, 8)? }
+    assert net.nodes[1].voters == target && net.nodes[1].old.is_empty()
+    assert net.nodes[1].commit == raft_last(net.nodes[0])
+    net.isolated = 0
+    for i in 1..3 {
+        if restart & i != 0 { net.nodes[i] = raft_load(raft_save(net.nodes[i]))? }
+    }
+    for turn in 0..40 {
+        let i = 1 + (first + turn) % 2
+        joint_timeout(mut net, i)?
+        if net.nodes[i].leader != net.nodes[i].id { continue }
+        for _ in 0..6 { joint_round(mut net, i, 8)? }
+        let marker = raft_submit(mut net.nodes[i], "survived")
+        if marker == 0 { return false }
+        for _ in 0..3 { joint_round(mut net, i, 8)? }
+        return net.nodes[1].commit == marker && net.nodes[2].commit == marker &&
+            net.nodes[1].log == net.committed && net.nodes[2].log == net.committed
+    }
+    false
+}
+
+@tag("regression")
+test "admission: a voter missing both configuration entries can help the surviving majority elect" {
+    // Losing only C's reply leaves the same majority able to make progress.
+    assert admission_failover(0, 0, 1, 3, 0)?
+    assert admission_failover(0, 0, 0, 3, 0)?
+}
+
+@tag("regression")
+test "verification: admission survives leader loss across delivery and restart schedules" (seed: u64) {
+    verify.property(name: "admission failover", seed: seed, trials: 24u64, shrink_replays: 48u64) { mut t =>
+        let before = t.pick(12)
+        let after = t.pick(12)
+        let delivery = t.pick(3)
+        let restart = t.pick(4)
+        let first = t.pick(2)
+        t.show("joint delivery", delivery)
+        t.show("restart mask", restart)
+        t.show("first survivor", first)
+        admission_failover(before, after, delivery, restart, first) ?? false
+    }
+}
+
+// A single voter can commit writes between heartbeats without sending any
+// traffic to its learner. One AppendEntries carries at most 64 small writes.
+priv fn busy_admission(writes: u64, cadence: u64, rounds: u64) -> bool
+    needs { ReplicaStore, std.sys.Fs } fails { std.json.Bad, std.sys.IoError } {
+    let n = fixture_node(discovery_fixture("7001", false))
+    let learner = raft_new("b", n.raft.voters)
+    let target: Vec<str> = [n.raft.id.clone(), learner.id.clone()]
+    let key = ChangeKey { id: "busy", command: "add-b" }
+    raft_elect(mut n.raft)
+    assert raft_change(mut n.raft, target, .Some(key)) > 0
+    let accepted = 0u64
+    for round in 0..rounds {
+        for _ in 0..writes {
+            let args: Vec<str> = ["store", "put", "key", "$accepted", "--session", "writer", "--sequence", "${accepted + 1}"]
+            if raft_submit(mut n.raft, std.json.encode(args)) == 0 { break }
+            accepted += 1
+        }
+        raft_tick(mut n.raft)
+        if n.raft.learners.is_empty() { break }
+        if (round + 1) % cadence == 0 { raft_exchange(mut n.raft, mut learner)? }
+    }
+    // Allow a successful promotion to finish, but don't drain a growing backlog.
+    for _ in 0..3 {
+        if n.raft.old.is_empty() && n.raft.config_index <= n.raft.commit { break }
+        raft_exchange(mut n.raft, mut learner)?
+    }
+    if !n.raft.learners.is_empty() || !n.raft.old.is_empty() || n.raft.config_index > n.raft.commit { return false }
+    // Early resolution can leave a healthy log below the checkpoint threshold.
+    while raft_last(n.raft) < CHECKPOINT_INTERVAL {
+        assert raft_submit(mut n.raft, "") > 0
+        if n.raft.voters.contains(learner.id) { raft_exchange(mut n.raft, mut learner)? }
+    }
+    let _ = replay(mut n)?
+    assert (n.state.sessions.lookup("writer") ?? 0) == accepted
+    if n.state.pending_change.is_some() { return false }
+    let .Some(receipt) = n.state.receipts.get_view("busy") else { return false }
+    if receipt.reply.ok != (n.raft.voters == target) { return false }
+    capture(n).is_some()
+}
+
+@tag("regression")
+test "admission: 65 writes per heartbeat cannot block checkpoints forever" {
+    provide { MemoryReplica, std.sys.Host } {
+        assert busy_admission(32, 1, 100)?
+        assert busy_admission(65, 1, 100)?
+    }
+}
+
+@tag("regression")
+test "verification: learner admission resolves under sustained replication lag" (seed: u64) {
+    verify.property(name: "learner lag", seed: seed, trials: 6u64, shrink_replays: 16u64) { mut t =>
+        let cadence = 1 + t.pick(4)
+        let writes = 64 / cadence + 1 + t.pick(12)
+        let rounds = 60 + t.pick(41)
+        t.show("writes per tick", writes)
+        t.show("ticks per exchange", cadence)
+        t.show("ticks", rounds)
+        provide { MemoryReplica, std.sys.Host } { busy_admission(writes, cadence, rounds) ?? false }
+    }
+}

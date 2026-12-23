@@ -1,0 +1,146 @@
+namespace indra
+
+// Pruning may keep a request fingerprint to reject reuse. After the hot
+// receipts turn over, the archive should no longer carry the job bodies.
+priv fn retained_payload(bytes: str) -> bool {
+    bytes.contains("private-input") || bytes.contains("private-step") || bytes.contains("private-result")
+}
+
+priv fn job_history_commands(steps: u64, outcome: str) -> Vec<Vec<str>> {
+    let commands: Vec<Vec<str>> = [
+        order_request("old", "private-input"),
+        ["jobs", "claim", "old", "0", "1", "worker", "--request-id", "claim"],
+    ]
+    for i in 1..=steps {
+        commands.push(["jobs", "checkpoint", "old", "1", "$i", "$i", "private-step-$i", "--request-id", "step-$i"])
+        commands.push(["jobs", "renew", "old", "1", "$i", "$i", "$i", "1", "--request-id", "renew-$i"])
+    }
+    let end = steps + 1
+    if outcome == "cancelled" {
+        commands.push(["jobs", "cancel", "old", "$end", "--request-id", "terminal"])
+    } else {
+        commands.push(["jobs", "finish", "old", "1", "$end", outcome.clone(), "private-result", "--request-id", "terminal"])
+    }
+    commands
+}
+
+priv fn turnover_command(sequence: u64) -> Vec<str> {
+    ["store", "put", "pad", "v", "--session", "padding", "--sequence", "$sequence"]
+}
+
+@tag("regression")
+test "verification: rejected batches keep replay outcomes without retaining job inputs" (seed: u64) {
+    verify.property(name: "invalid batch receipts", seed: seed, trials: 12u64, shrink_replays: 32u64) { mut t =>
+        let input = "private-input-${t.pick(10000)}"
+        let valid = std.json.encode(order_batch("old", input))
+        let fault = t.pick(3)
+        let session = t.pick(2) == 1
+        t.show("fault", fault)
+        t.show("session", session)
+        let invalid = ["$valid,", "[$valid]", "$valid$valid"][fault].clone()
+        let args: Vec<str> = if session {
+            ["store", "batch", invalid, "--session", "client", "--sequence", "1"]
+        } else { ["store", "batch", invalid, "--request-id", "bad"] }
+        let s = new_state()
+        let rejected = apply(mut s, args)
+        if rejected.ok || rejected.body != "Invalid batch" { return false }
+        let image = std.json.encode(s)
+        if image.contains(input) { return false }
+        let .Ok(restored) = try std.json.decode<State>(image) else { return false }
+        let retry = apply(mut restored, args)
+        args[2] = valid
+        let conflict = apply(mut restored, args)
+        !retry.ok && retry.body == rejected.body && !conflict.ok && conflict.body == REQUEST_CONFLICT &&
+            restored.revision == s.revision && !restored.jobs.contains("old")
+    }
+}
+
+@tag("regression")
+test "pruning: compacted replica and checkpoint discard job bodies while fencing old requests" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let c = demo_config(tmp.path(), "pruning", "")?
+        let path = "${c.directory}/state.kv"
+        let commands = job_history_commands(1, "succeeded")
+        let retained: Vec<str> = []
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            raft_elect(mut n.raft)
+            for args in commands { assert disk_submit(mut n, args)?.ok }
+            assert disk_submit(mut n, ["jobs", "prune", "old", "1", "--request-id", "prune"])?.ok
+            for i in 1..=RECEIPT_LIMIT {
+                assert raft_submit(mut n.raft, std.json.encode(turnover_command(i))) > 0
+            }
+            persist(mut n)?
+            assert replay(mut n)?.ok
+            assert !n.state.receipts.contains("terminal")
+            checkpoint(mut n)?
+            assert n.raft.base.index == n.applied && n.raft.log.is_empty()
+        }
+        assert compact_projection(c)?.ok
+        provide { DiskReplica(path) } {
+            let n = fixture_node(c)
+            assert recover(mut n)?.ok
+            let job = std.json.decode<Job>(ReplicaStore.query(n, ["jobs", "show", "old"]).body)?
+            assert job.pruned && job.state == "succeeded" && job.attempts == 1
+            assert job.submission.input.is_empty() && job.checkpoint.is_none() && job.history.is_empty()
+            raft_elect(mut n.raft)
+            for args in commands {
+                let id = args[args.len() - 1]
+                if ReplicaStore.archived(id)? is .Some(saved) && retained_payload(saved.reply.body) {
+                    retained.push(id.clone())
+                }
+                let conflict: Vec<str> = ["store", "put", "forbidden", "v", "--request-id", id.clone()]
+                assert disk_submit(mut n, conflict)?.body == REQUEST_CONFLICT
+            }
+            assert !ReplicaStore.query(n, ["store", "get", "forbidden"]).ok
+            let image = std.sys.Fs.read_text(segment_path(c, n.raft.base.index, 0))?
+            if retained_payload(image) { retained.push("checkpoint") }
+        }
+        assert std.text.join(retained, ", ") == ""
+    }
+}
+
+priv fn prune_history(steps: u64, outcome: str, padding: u64, restart: bool) -> bool fails { std.json.Bad } {
+    let s = new_state()
+    let commands = job_history_commands(steps, outcome)
+    for args in commands { assert apply(mut s, args).ok }
+    for i in 0..=RECEIPT_LIMIT {
+        if i == padding {
+            if restart { s = std.json.decode<State>(std.json.encode(s))? }
+            assert apply(mut s, ["jobs", "prune", "old", "1", "--request-id", "prune"]).ok
+        }
+        if i < RECEIPT_LIMIT { assert apply(mut s, turnover_command(i + 1)).ok }
+    }
+    let .Some(job) = s.jobs.get_view("old") else { return false }
+    let expected = if outcome == "permanent" { "failed" } else { outcome.clone() }
+    if !job.pruned || job.state != expected || job.attempts != 1 || !valid_job_record(job) { return false }
+    let revision = s.revision
+    let before = std.json.encode(s.jobs)
+    for args in commands {
+        let id = args[args.len() - 1]
+        if s.receipts.contains(id) { return false }
+        if !apply(mut s, args).ok { return false }
+        let conflict: Vec<str> = ["store", "delete", "pad", "--request-id", id.clone()]
+        if apply(mut s, conflict).body != REQUEST_CONFLICT { return false }
+    }
+    s.revision == revision && std.json.encode(s.jobs) == before && !retained_payload(std.json.encode(s.archive))
+}
+
+@tag("regression")
+test "verification: pruning removes payloads before, during and after receipt eviction" (seed: u64) {
+    verify.property(name: "pruned receipts", seed: seed, trials: 6u64, shrink_replays: 16u64) { mut t =>
+        let steps = 1 + t.pick(6)
+        let outcome = ["succeeded", "permanent", "cancelled"][t.pick(3)].clone()
+        let phase = t.pick(3)
+        let padding = if phase == 0 { 0u64 } else if phase == 1 { RECEIPT_LIMIT - 1 - t.pick(2 * steps) }
+            else { RECEIPT_LIMIT }
+        let restart = t.pick(2) == 1
+        t.show("steps", steps)
+        t.show("outcome", outcome)
+        t.show("writes before prune", padding)
+        prune_history(steps, outcome, padding, restart) ?? false
+    }
+}

@@ -4,15 +4,26 @@ const RECEIPT_LIMIT: u64 = 4096
 const RECEIPT_BYTES: u64 = 16777216
 
 @derive(std.Json)
-struct Receipt { command: str, reply: Reply }
+enum ReceiptCommand { Exact(str), Digest(str) }
 
-// The hot ring keeps exact commands. After eviction, keep just their
-// fingerprints and original outcomes, including failed preconditions.
 @derive(std.Json)
-priv struct ArchivedReceipt { digest: str, reply: Reply }
+struct Receipt { command: ReceiptCommand, job: str, reply: Reply }
 
-priv fn archived_reply(saved: ArchivedReceipt, command: str) -> Reply {
-    if saved.digest != file_digest(command) { return failure(REQUEST_CONFLICT) }
+fn Receipt.size(saved: Receipt) -> u64 {
+    let bytes = match saved.command { .Exact(text) => text.len(), .Digest(hash) => hash.len() }
+    bytes + saved.job.len() + saved.reply.body.len()
+}
+
+fn Receipt.valid_archive(saved: Receipt) -> bool {
+    saved.command is .Digest(hash) && file_id(hash)
+}
+
+priv fn receipt_reply(saved: Receipt, command: str) -> Reply {
+    let same = match saved.command {
+        .Exact(text) => text == command,
+        .Digest(hash) => hash == file_digest(command),
+    }
+    if !same { return failure(REQUEST_CONFLICT) }
     saved.reply.clone()
 }
 
@@ -30,7 +41,7 @@ pub struct State {
     queue_limits: Map<str, u64>,
     queue_leases: Map<str, u64>,
     receipts: Map<str, Receipt>,
-    archive: Map<str, ArchivedReceipt>,
+    archive: Map<str, Receipt>,
     pending_change: Option<PendingMembership>,
     receipt_ids: Vec<str>,
     receipt_front: u64,
@@ -183,38 +194,60 @@ priv fn apply_write(mut s: State, args: Vec<str>, batch: Option<StoreBatch>, arr
     let reply = if arrival is .Some(at) && stale_delivery(s, operation, at) { failure("Stale lease") }
         else { write_state(mut s, operation, id, batch, image)? }
     if sequenced { s.sessions.insert(args[cut + 1].clone(), seq) }
-    save_result(mut s, id, move command, move reply)
+    let job = if reply.ok && operation[0] == "jobs" && operation[1] != "limit" &&
+        operation[1] != "enqueue" && operation[1] != "prune" { operation[2].clone() } else { "" }
+    // A batch can contain private job input even when it fails to decode.
+    let stored: ReceiptCommand = if operation[0] == "jobs" || operation[1] == "batch" {
+        .Digest(file_digest(command))
+    } else { .Exact(move command) }
+    save_result(mut s, id, move stored, move job, move reply)
 }
 
 const REQUEST_CONFLICT: str = "Request ID already used for a different command"
 
 fn saved_result(s: State, id: str, command: str) -> Option<Reply> {
     if s.receipts.get_view(id) is .Some(saved) {
-        if saved.command != command { return .Some(failure(REQUEST_CONFLICT)) }
-        return .Some(saved.reply.clone())
+        return .Some(receipt_reply(saved, command))
     }
     if s.archive.is_empty() || id.starts_with("session:") { return .None }
     let .Some(old) = s.archive.get_view(file_digest(id)) else { return .None }
-    .Some(archived_reply(old, command))
+    .Some(receipt_reply(old, command))
+}
+
+priv fn prune_receipts(mut receipts: Map<str, Receipt>, job: str) -> u64 {
+    let keys: Vec<str> = []
+    receipts.for_each { key, saved =>
+        if saved.job == job { keys.push(key.clone()) }
+    }
+    let reclaimed = 0u64
+    for key in keys {
+        let _ = receipts.modify(key) { mut saved =>
+            reclaimed += saved.reply.body.len() - "pruned".len()
+            saved.reply = success("pruned")
+        }
+    }
+    reclaimed
 }
 
 // Session high-water marks fence evicted sequence numbers. Ordinary writes
 // and membership changes share one durable request ID namespace.
-fn save_result(mut s: State, id: str, move command: str, move reply: Reply) -> Reply {
-    let cost = id.len() + command.len() + reply.body.len()
+fn save_result(mut s: State, id: str, move command: ReceiptCommand, move job: str, move reply: Reply) -> Reply {
+    let saved = Receipt { command, job, reply: reply.clone() }
+    let cost = id.len() + saved.size()
     while s.receipts.len() > 0 && (s.receipts.len() >= RECEIPT_LIMIT || s.receipt_bytes + cost > RECEIPT_BYTES) {
         let key = std.mem.replace(mut s.receipt_ids[s.receipt_front], "")
         s.receipt_front = (s.receipt_front + 1) % RECEIPT_LIMIT
         let .Some(old) = s.receipts.remove(key) else { continue }
-        s.receipt_bytes = s.receipt_bytes - key.len() - old.command.len() - old.reply.body.len()
+        s.receipt_bytes -= key.len() + old.size()
         if !key.starts_with("session:") {
-            s.archive.insert(file_digest(key), ArchivedReceipt { digest: file_digest(old.command), reply: move old.reply })
+            if old.command is .Exact(text) { old.command = .Digest(file_digest(text)) }
+            s.archive.insert(file_digest(key), move old)
         }
     }
     let tail = (s.receipt_front + s.receipts.len()) % RECEIPT_LIMIT
     if tail == s.receipt_ids.len() { s.receipt_ids.push(id.clone()) }
     else { s.receipt_ids[tail] = id.clone() }
     s.receipt_bytes = s.receipt_bytes + cost
-    s.receipts.insert(id.clone(), Receipt { command: move command, reply: reply.clone() })
+    s.receipts.insert(id.clone(), move saved)
     move reply
 }

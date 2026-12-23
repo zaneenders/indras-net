@@ -32,8 +32,18 @@ priv layer MemoryJobs: WorkerStore, WorkerProbe needs { std.sys.Clock } {
         if args == ["jobs", "time"] { return success("${1_000_000 + std.sys.Clock.now() / 1_000_000}") }
         data.with { mut value =>
             let reply = apply(mut value.state, args)
-            if reply.ok && value.drop == args[1] {
+            let prune = value.drop == "prune-after-${args[1]}"
+            if reply.ok && (value.drop == args[1] || prune) {
                 value.drop = ""
+                if prune {
+                    let .Ok(job) = try decode_job(reply) else { return failure("Expected a job before pruning") }
+                    if active_job(job) {
+                        let cancel: Vec<str> = ["jobs", "cancel", args[2].clone(), args[4].clone(), "--request-id", "cancel"]
+                        assert apply(mut value.state, cancel).ok
+                    }
+                    let cmd: Vec<str> = ["jobs", "prune", args[2].clone(), "${job.attempts}", "--request-id", "prune"]
+                    assert apply(mut value.state, cmd).ok
+                }
                 return failure("RPC failed after committing write")
             }
             reply
@@ -462,4 +472,66 @@ test "jobs: fenced success frees exactly one queue slot and rolls back on overfl
     assert apply(mut s, repeat_finish("today", 1, 3, "accepted", "finish")?).ok
     assert s.leases == 0 && valid_job_counts(s) && s.jobs.contains("next-today")
     assert s.queue_depths.lookup("pack") == .Some(JOB_QUEUE_DEPTH)
+}
+
+@tag("regression")
+@tag("deterministic")
+test "worker: a lost atomic finish reply survives pruning before retry" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        assert submit_video(video_job("today", "repeat", 60_000))
+        WorkerProbe.drop_reply("prune-after-finish")
+        let result = poll_slots(video_pool(1))?
+        let parent = video_status("today")?
+        assert parent.pruned && parent.state == "succeeded" && parent.attempts == 1
+        assert WorkerProbe.calls() == 1
+        assert video_status("tomorrow")?.state == "queued"
+        assert WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+        assert result.len() == 1
+        assert result[0] is .Ok(.Finished { id: "today", attempt: 1, outcome: .Succeeded("scheduled") })
+    }
+}
+
+priv fn pruned_worker_retry(operation: str, input: str) -> bool
+    needs { JobHandler, WorkerStore, WorkerProbe, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
+    let job = video_job("today", input, 60_000)
+    job.maximumAttempts = 1
+    job.notBefore = 0
+    if !submit_video(job) { return false }
+    if operation == "expire" {
+        if !WorkerStore.request(["jobs", "claim", "today", "0", "0", "gone", "--request-id", "claim"]).ok { return false }
+    }
+    WorkerProbe.drop_reply("prune-after-$operation")
+    let result = poll_slots(video_pool(1))?
+    let saved = video_status("today")?
+    if result.len() != 1 || !saved.pruned || saved.attempts != 1 || !saved.history.is_empty() { return false }
+    if operation == "expire" {
+        return WorkerProbe.calls() == 0 && saved.state == "failed" && result[0] is .Ok(.Expired("today"))
+    }
+    if operation == "claim" || operation == "renew" {
+        let calls = if operation == "claim" { 0u64 } else { 1u64 }
+        return WorkerProbe.calls() == calls && saved.state == "cancelled" && result[0] is .Err(.LeaseLost)
+    }
+    if WorkerProbe.calls() != 1 { return false }
+    let .Ok(.Finished { id: "today", attempt: 1, outcome }) = result[0] else { return false }
+    if input == "broken" { return saved.state == "failed" && outcome is .Permanent("invalid-source") }
+    if input == "retry" { return saved.state == "failed" && outcome is .Retryable("busy") }
+    if input == "repeat" {
+        return saved.state == "succeeded" && outcome is .Succeeded("scheduled") &&
+            video_status("tomorrow")?.state == "queued" && WorkerStore.request(["store", "get", "tasks/next"]).body == "generated"
+    }
+    saved.state == "succeeded" && outcome is .Succeeded("transcoded today on attempt 1")
+}
+
+@tag("regression")
+test "verification: pruned worker retries acknowledge completed operations without reviving leases" (seed: u64) {
+    verify.property(name: "pruned worker retry", seed: seed, trials: 8u64, shrink_replays: 16u64) { mut t =>
+        let operation = ["claim", "renew", "expire", "finish"][t.pick(4)].clone()
+        let input = if operation == "finish" { ["ok", "broken", "retry", "repeat"][t.pick(4)].clone() } else { "ok" }
+        t.show("operation", operation)
+        t.show("input", input)
+        provide { std.sys.Clock.Test, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.PoolTasks, MemoryJobs, VideoHandler } {
+            pruned_worker_retry(operation, input) ?? false
+        }
+    }
 }

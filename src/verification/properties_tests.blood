@@ -102,7 +102,7 @@ test "same term divergent committed entries cannot match" {
     assert raft_submit(mut a, "A") == 2
     assert raft_submit(mut b, "B") == 2
     let request = RaftRequest {
-        id: "a", term: 2, election: false, prev: 0, prev_term: 0, commit: 2, entries: a.log.clone(),
+        id: "a", term: 2, election: false, membership: .None, prev: 0, prev_term: 0, commit: 2, entries: a.log.clone(),
     }
     let response = raft_receive(mut b, std.json.encode(request))?
     assert !std.json.decode<RaftReply>(response)?.success

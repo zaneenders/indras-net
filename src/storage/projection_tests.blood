@@ -142,6 +142,7 @@ test "kv: a lost projection rebuilds the checkpoint, archived jobs, and a concur
             // A missing index entry must never become a new Raft checkpoint.
             let snap = Snapshot {
                 base: Base {
+                    promotions: Map.new(),
                     index: n.applied, term: raft_term_at(n.raft, n.applied),
                     voters: n.raft.voters.clone(), retired: n.raft.retired.clone(),
                 }, state: n.state.clone(),

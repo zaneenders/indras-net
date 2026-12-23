@@ -7,6 +7,24 @@ fn raft_exchange(mut from: Raft, mut to: Raft) fails { std.json.Bad } {
     raft_reply(mut from, to.id, reply)?
 }
 
+test "promotion: an uncompacted joint entry retains its term after a learner learns a newer term" {
+    let a = raft_new("a", ["a"])
+    let b = raft_new("b", ["a"])
+    raft_elect(mut a)
+    assert raft_change(mut a, ["a", "b"], .None) == 2
+    raft_exchange(mut a, mut b)?
+    raft_follow(mut b, 2)
+    let committed = b.commit
+    let .Some(pending) = probe_reply(a, probe(b), false).pending else { assert false; return }
+    let wrong = pending.clone()
+    wrong.entry.term = b.term
+    assert !recover_config(mut b, a.id, wrong)
+    assert recover_config(mut b, a.id, pending)
+    let restored = raft_load(raft_save(b))?
+    assert restored.term == 2 && restored.log == a.log && restored.commit == committed
+    assert restored.vote.is_empty() && restored.leader.is_empty()
+}
+
 test "Raft bootstrap and restart retain data and clear leadership" {
     let r = raft_new("a", ["a"])
     assert raft_submit(mut r, "lost") == 0
@@ -197,7 +215,7 @@ test "Raft cannot restore a different founding quorum or a retired checkpoint vo
     assert (try raft_load(raft_save(r))).is_err()
     r.term = 2
     r.commit = 10
-    r.base = Base { index: 10, term: 1, voters: ["a"], retired: ["b", "c"] }
+    r.base = Base { promotions: Map.new(), index: 10, term: 1, voters: ["a"], retired: ["b", "c"] }
     assert (try raft_load(raft_save(r))).is_ok()
     for invalid in ["a", "b", ""] {
         r.base.retired = ["b", invalid.clone()]
@@ -325,7 +343,7 @@ test "Raft committed prefixes resist conflicting requests and stale acknowledgme
     assert b.commit == 2
     let stale = raft_receive(mut b, raft_request(a, "b"))?
     let request = RaftRequest {
-        id: "c", term: 3, election: false, prev: 1, prev_term: 1, commit: 2,
+        id: "c", term: 3, election: false, membership: .None, prev: 1, prev_term: 1, commit: 2,
         entries: [RaftEntry { term: 3, payload: "replaced", voters: [], old: [], target: [], change: .None }],
     }
     let response = raft_receive(mut b, std.json.encode(request))?

@@ -221,7 +221,7 @@ test "a well-encoded snapshot with contradictory membership cannot replace durab
         assert raft_submit(mut n.raft, std.json.encode(order_request("local", "books"))) == 2
         persist(mut n)?
         let _ = replay(mut n)?
-        let base = Base { index: 10, term: 2, voters: ["leader", n.raft.id.clone()], retired: [n.raft.id.clone()] }
+        let base = Base { promotions: Map.new(), index: 10, term: 2, voters: ["leader", n.raft.id.clone()], retired: [n.raft.id.clone()] }
         let data = std.json.encode(Snapshot { base, state: new_state() })
         let chunk = SnapshotChunk {
             leader: "leader", term: 2, index: 10, digest: file_digest(data),
@@ -243,7 +243,7 @@ test "a stable snapshot cannot strand an unfinished membership request" {
         let b = discovery_fixture("7002", false)
         let .Some(request) = parse_change(["store", "add-node", b.peer.clone(), "--request-id", "add"])
             else { assert false; return }
-        let base = Base { index: 10, term: 2, voters: [replica_id(c)], retired: [] }
+        let base = Base { promotions: Map.new(), index: 10, term: 2, voters: [replica_id(c)], retired: [] }
         let state = new_state()
         state.pending_change = .Some(PendingMembership { key: move request.key, target: [replica_id(c), replica_id(b)] })
         let data = std.json.encode(Snapshot { base: base.clone(), state })
