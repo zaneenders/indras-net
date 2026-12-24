@@ -69,10 +69,10 @@ priv fn application_worker(listener: std.os.Fd, id: ApplicationIdentity, stop: s
     }
 }
 
-priv fn run_service(mut n: Node, path: str)
-    needs { ReplicaStore, SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+priv fn run_service(mut n: Node, path: str, sources: Vec<u32>)
+    needs { ReplicaStore, SocketDial, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
-    if path.is_empty() { event_loop(mut n)?; return }
+    if path.is_empty() { event_loop(mut n, sources)?; return }
     validate_application_path(path, n.config)?
     let lock = std.sys.Fs.open("$path.lock", .ReadWriteCreateNoFollow)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -91,7 +91,7 @@ priv fn run_service(mut n: Node, path: str)
             let second = fork { application_worker(listener, id, stop) }
             defer std.tasks.Task.join_ok(move second)
             defer std.sync.Channel.close(stop)
-            event_loop(mut n)?
+            event_loop(mut n, sources)?
         }
     }
 }

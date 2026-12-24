@@ -74,6 +74,8 @@ TMPDIR="$HOME/.cache" blood run --release workspace.main -- ./indra --large-medi
 # Place the optional application socket in a private directory outside all service roots.
 mkdir -p -m 700 "$HOME/.local/state/indra-blood/run"
 ./indra daemon --application-socket "$HOME/.local/state/indra-blood/run/app.sock"
+# Restrict TCP callers to exact IPv4 peers, including self, on a trusted encrypted network.
+./indra daemon --config "$PRIVATE_NODE" --accept-from "$SELF_IPV4,$PEER_IPV4,$CLIENT_IPV4"
 # Start a second replica in another terminal.
 ./indra init --config /tmp/beta.json --store-id local --replica-directory "$HOME/.local/state/indra-blood/beta" --port 7332 --name beta --replica-startup join --bootstrap-node 127.0.0.1:7331
 ./indra daemon --config /tmp/beta.json

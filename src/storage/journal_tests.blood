@@ -272,7 +272,7 @@ test "missing replica head cannot bootstrap and an unpublished segment is ignore
         assert recover(mut node)?.ok
         assert node.raft.commit == 1
         std.sys.Fs.remove(std.path.join(c.directory, "raft.json"))?
-        assert !serve(c, "missing", "")?.ok
+        assert !serve(c, "missing", "", [])?.ok
         assert !std.sys.Fs.exists(std.path.join(c.directory, "raft.json"))?
     }
 }

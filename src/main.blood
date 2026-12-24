@@ -26,7 +26,7 @@ priv fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { Socket
 }
 
 priv fn run(args: Vec<str>) -> Reply
-    needs { SocketDial, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { SocketDial, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if args.is_empty() { return success(usage()) }
     let home = std.sys.Env.var("HOME") ?? "."
@@ -59,11 +59,9 @@ priv fn run(args: Vec<str>) -> Reply
     if cmd[0] == "configure" { return configure(path, mut config, cmd)? }
     if cmd == ["storage", "compact"] { return compact_projection(config)? }
     if cmd[0] == "daemon" {
-        if cmd.len() == 1 { return serve(config, path, std.sys.Env.var("INDRA_APPLICATION_SOCKET") ?? "")? }
-        if cmd.len() != 3 || cmd[1] != "--application-socket" || !cmd[2].starts_with("/") {
-            return failure("expected daemon [--application-socket /absolute/app.sock]")
-        }
-        return serve(config, path, cmd[2])?
+        let options = try { daemon_options(cmd)? } catch { e => return failure(e.reason) }
+        let app = options.application ?? (std.sys.Env.var("INDRA_APPLICATION_SOCKET") ?? "")
+        return serve(config, path, app, options.sources)?
     }
     remote(binding(config), config.peer, cmd)
 }

@@ -1,5 +1,25 @@
 namespace indra
 
+test "daemon: exact IPv4 admission, explicit opt in and bounded source lists" {
+    let plain = daemon_options(["daemon"])?
+    assert plain.sources.is_empty() && plain.application.is_none()
+    let app = daemon_options(["daemon", "--application-socket", "/run/app.sock", "--accept-from", "127.0.0.1,192.0.2.1"])?
+    assert app.sources == [0x7f000001u32, 0xc0000201u32] && app.application == .Some("/run/app.sock")
+    let invalid: Vec<Vec<str>> = [
+        ["daemon", "--accept-from"], ["daemon", "--accept-from", ""], ["daemon", "--accept-from", "0.0.0.0"],
+        ["daemon", "--accept-from", "127.0.0.1,"], ["daemon", "--accept-from", "::1"],
+        ["daemon", "--accept-from", "192.0.2.1,192.0.2.1"], ["daemon", "--accept-from", "192.0.2.1/24"],
+        ["daemon", "--accept-from", "192.0.2.1", "--accept-from", "192.0.2.2"],
+        ["daemon", "--application-socket", "relative"], ["daemon", "--unknown", "123"],
+    ]
+    for args in invalid { assert (try daemon_options(args)).is_err() }
+    let ips: Vec<str> = []
+    for i in 0..256 { ips.push("192.0.2.$i") }
+    assert daemon_options(["daemon", "--accept-from", std.text.join(ips, ",")])?.sources.len() == 256
+    ips.push("192.0.3.1")
+    assert (try daemon_options(["daemon", "--accept-from", std.text.join(ips, ",")])).is_err()
+}
+
 test "configuration: service roots cannot alias each other or expose private storage through Setu" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.new()?

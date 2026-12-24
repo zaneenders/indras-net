@@ -173,6 +173,35 @@ fn valid_config(c: Config, config_path: str) -> bool needs { std.sys.Fs } {
 struct ConfigOptions { fields: Map<str, str>, seeds: Vec<str> }
 struct InvalidSetting { reason: str }
 
+// Require an explicit nonempty list when the operator requests a filter.
+// Absence retains the loopback demo and existing deployment behavior.
+struct DaemonOptions { application: Option<str>, sources: Vec<u32> }
+
+fn daemon_options(cmd: Vec<str>) -> DaemonOptions fails { InvalidSetting } {
+    let opts = DaemonOptions { application: .None, sources: [] }
+    let i = 1u64
+    while i < cmd.len() {
+        let arg = cmd.get(i + 1) ?? ""
+        if cmd[i] == "--application-socket" && opts.application.is_none() && arg.starts_with("/") {
+            opts.application = .Some(arg.clone())
+        } else if cmd[i] == "--accept-from" && opts.sources.is_empty() && !arg.is_empty() && arg.len() <= 4095 {
+            for ip in arg.split(",") {
+                let .Ok(v4) = try std.sys.Ipv4Addr.parse(ip) else {
+                    fail InvalidSetting { reason: "expected a comma-separated list of IPv4 source addresses" }
+                }
+                if v4.bits() == 0 || v4.text() != ip || opts.sources.len() >= 256 || opts.sources.contains(v4.bits()) {
+                    fail InvalidSetting { reason: "expected 1 to 256 distinct IPv4 source addresses" }
+                }
+                opts.sources.push(v4.bits())
+            }
+        } else {
+            fail InvalidSetting { reason: "expected daemon [--application-socket /absolute/app.sock] [--accept-from IPv4,IPv4,...]" }
+        }
+        i += 2
+    }
+    opts
+}
+
 fn config_options(args: Vec<str>) -> ConfigOptions fails { InvalidSetting } {
     if args.len() < 2 { fail InvalidSetting { reason: "specify a setting to change" } }
     let creating = args[0] == "init"

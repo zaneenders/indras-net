@@ -4,7 +4,8 @@ priv fn usage() -> str {
     std.text.join([
         "indra demo [--check]",
         "indra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]",
-        "indra daemon [--application-socket /private/app.sock]",
+        "indra daemon [--application-socket /private/app.sock] [--accept-from IPv4,IPv4,...]",
+        "Use an encrypted private network. --accept-from restricts inbound TCP to the listed IPv4 addresses.",
         "Use a private socket directory and separate --replica-directory, --blob-directory and --setu-directory roots.",
         "indra config check | configure | health | status | nodes | services | monitor | ping IP:PORT",
         "indra configure [--seed IP:PORT ... | --clear-seeds] [--probe-interval-milliseconds N] [--request-timeout-milliseconds N]",
