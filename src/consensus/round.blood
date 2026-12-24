@@ -2,10 +2,18 @@ namespace indra
 
 struct Outbound { peer: str, args: Vec<str> }
 
+// Each round opens a fresh TCP connection. A data frame may need several
+// round trips before the follower can durably acknowledge it. Keep small
+// heartbeats fast and stay below the minimum election timeout (900 ms).
+fn round_timeout(args: Vec<str>) -> u64 {
+    if args.len() == 3 && args[0] == "raft" && args[2].len() >= 32768 { 600000000 }
+    else { 250000000 }
+}
+
 fn dispatch_round(scope_id: str, messages: Vec<Outbound>) -> Vec<Reply>
     needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
     std.tasks.par_map(messages.view_of(), |msg: Outbound| -> Reply {
-        exchange(scope_id, replica_endpoint(msg.peer), msg.args, 250000000) ?? failure("unreachable")
+        exchange(scope_id, replica_endpoint(msg.peer), msg.args, round_timeout(msg.args)) ?? failure("unreachable")
     })
 }
 

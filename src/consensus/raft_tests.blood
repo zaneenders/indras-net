@@ -7,6 +7,29 @@ fn raft_exchange(mut from: Raft, mut to: Raft) fails { std.json.Bad } {
     raft_reply(mut from, to.id, reply)?
 }
 
+test "Bound Raft catch-up frames before appending another entry and allow a large entry alone" {
+    let a = raft_new("a", ["a", "b"])
+    let b = raft_new("b", ["a", "b"])
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b)?
+    raft_exchange(mut a, mut b)?
+    assert a.leader == "a"
+    for n in [32768u64, 32768, 1, 262145, 16] {
+        assert raft_submit(mut a, std.text.repeat("x", n)) != 0
+    }
+    for count in [2u64, 1, 1, 1] {
+        let data = raft_request(a, b.id)
+        let request = std.json.decode<RaftRequest>(data)?
+        assert request.entries.len() == count
+        let budget = if request.entries[0].payload.len() >= 32768 { 600000000u64 } else { 250000000u64 }
+        assert round_timeout(["raft", "b", data]) == budget
+        raft_exchange(mut a, mut b)?
+    }
+    raft_exchange(mut a, mut b)?
+    assert a.commit == b.commit && b.log == a.log
+    assert round_timeout(["pre-vote", "b", std.text.repeat("x", 65536)]) == 250000000
+}
+
 test "promotion: an uncompacted joint entry retains its term after a learner learns a newer term" {
     let a = raft_new("a", ["a"])
     let b = raft_new("b", ["a"])

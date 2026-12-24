@@ -449,7 +449,10 @@ pub fn raft_request(r: Raft, peer: str) -> str {
         let bytes: u64 = 0
         if prev < r.base.index { return "" }
         for i in (prev - r.base.index)..r.log.len() {
-            if entries.len() >= 64 || bytes >= 262144 { break }
+            // Sending a growing backlog after a timeout can prevent the peer
+            // from ever catching up. Permit a single oversized payload after
+            // an election's empty entry to avoid an extra round trip.
+            if entries.len() >= 64 || bytes > 0 && bytes + r.log[i].payload.len() > 65536 { break }
             entries.push(r.log[i].clone())
             bytes = bytes + r.log[i].payload.len()
         }
