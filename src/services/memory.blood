@@ -4,7 +4,7 @@ namespace indra
 // across requests, while the application retains its own Fs and simulation.
 priv layer MemoryDisk(disk: Mutex<std.sim.SimFs>): std.sim.Disk {
     fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
-        disk.with_try { mut fs => std.sim.sim_fs_run(mut fs, op)? }
+        disk.with { mut fs => std.sim.sim_fs_run(mut fs, op)? }
     }
     fn crash(seed: u64) { disk.with { mut fs => std.sim.sim_fs_crash(mut fs, seed) } }
     fn crash_from(mut t: std.Tape) { disk.with { mut fs => std.sim.sim_fs_crash_from(mut fs, mut t) } }

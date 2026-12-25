@@ -31,7 +31,7 @@ priv fn pinned_bytes(mut store: ReplicaDb, key: str) -> Vec<u8> needs { std.sys.
 }
 
 priv fn pinned_row(lock: Mutex<ReplicaDb>, key: str) -> StoredValue needs { std.sys.Fs } fails { kv.Error } {
-    let bytes = lock.with_try { mut store => pinned_bytes(mut store, "D$key")? }
+    let bytes = lock.with { mut store => pinned_bytes(mut store, "D$key")? }
     disk_decode<StoredValue>(bytes)?
 }
 
@@ -106,7 +106,7 @@ priv fn stream_rows(lock: Mutex<ReplicaDb>, rows: Vec<kv.Entry>, file: std.sys.A
         while end < rows.len() && end - i < 128 && rows[end].value.is_empty() { end += 1 }
         let lower = "D$key"
         let upper = "D${index_key(rows[end - 1])?}\0"
-        let page = lock.with_try { store => snapshot_index(store.db, store.pins, lower, upper)? }
+        let page = lock.with { store => snapshot_index(store.db, store.pins, lower, upper)? }
         if page.len() != end - i { fail .Corrupt }
         for row in page {
             if !std.bytes.eq(row.key[1..row.key.len()], rows[i].key[1..rows[i].key.len()]) { fail .Corrupt }
@@ -124,23 +124,23 @@ priv fn stream_rows(lock: Mutex<ReplicaDb>, rows: Vec<kv.Entry>, file: std.sys.A
 
 priv fn stream_projection(lock: Mutex<ReplicaDb>, snap: Snapshot, file: std.sys.AtomicFile, mut w: CheckpointWriter)
     needs { std.sys.Fs } fails { kv.Error, std.sys.IoError } {
-    let bytes = lock.with_try { mut store => pinned_bytes(mut store, "H")? }
+    let bytes = lock.with { mut store => pinned_bytes(mut store, "H")? }
     let head = disk_decode<ProjectionHead>(bytes)?
     if head.index != snap.base.index || head.term != snap.base.term ||
         head.active != snap.state.jobs.records.len() || !snap.state.data.rows.is_empty() { fail .Corrupt }
     let metadata = std.json.encode(snap)
     let (data, jobs, archive) = checkpoint_slots(metadata)?
     w.write(file, metadata[0..data])?
-    let rows = lock.with_try { store => snapshot_index(store.db, store.pins, "K", "L")? }
+    let rows = lock.with { store => snapshot_index(store.db, store.pins, "K", "L")? }
     if rows.len() != head.rows { fail .Corrupt }
     let size = stream_rows(lock, rows, file, mut w)?
     w.write(file, metadata[data..jobs])?
-    let ids = lock.with_try { store => snapshot_index(store.db, store.pins, "T", "U")? }
+    let ids = lock.with { store => snapshot_index(store.db, store.pins, "T", "U")? }
     if ids.len() != head.terminal { fail .Corrupt }
     let first = true
     for entry in ids {
         let id = index_key(entry)?
-        let bytes = lock.with_try { mut store => pinned_bytes(mut store, "J$id")? }
+        let bytes = lock.with { mut store => pinned_bytes(mut store, "J$id")? }
         let job = disk_job(bytes, id)?
         if active_job(job) || snap.state.jobs.contains(id) { fail .Corrupt }
         if !first { w.write(file, b",")? }
@@ -151,11 +151,11 @@ priv fn stream_projection(lock: Mutex<ReplicaDb>, snap: Snapshot, file: std.sys.
     }
     if !first && head.active > 0 { w.write(file, b",")? }
     w.write(file, metadata[jobs..archive])?
-    let receipts = lock.with_try { store => snapshot_index(store.db, store.pins, "F", "G")? }
+    let receipts = lock.with { store => snapshot_index(store.db, store.pins, "F", "G")? }
     if receipts.len() != head.archived { fail .Corrupt }
     for i in 0..receipts.len() {
         let key = index_key(receipts[i])?
-        let bytes = lock.with_try { mut store => pinned_bytes(mut store, "E$key")? }
+        let bytes = lock.with { mut store => pinned_bytes(mut store, "E$key")? }
         let saved = disk_decode<Receipt>(bytes)?
         if !file_id(key) || !saved.valid_archive() { fail .Corrupt }
         if i > 0 { w.write(file, b",")? }

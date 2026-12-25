@@ -150,21 +150,21 @@ priv fn local_scan(db: Mutex<LocalNode>, lower: str, upper: str, after: Option<S
 priv const LOCAL_UNAVAILABLE: str = "local replica storage unavailable, reopen to recover"
 
 priv fn local_peers(db: Mutex<LocalNode>) -> Vec<str> fails { StateError } {
-    db.with_try { mut local =>
+    db.with { mut local =>
         if local.failed { fail StateError.Unavailable }
         [local.node.config.peer.clone()]
     }
 }
 
 priv fn local_members(db: Mutex<LocalNode>) -> Vec<Member> fails { StateError } {
-    db.with_try { mut local =>
+    db.with { mut local =>
         if local.failed { fail StateError.Unavailable }
         local.node.discovery.members.clone()
     }
 }
 
 priv fn local_status(db: Mutex<LocalNode>, host: str) -> Status needs { std.sys.Clock } fails { StateError } {
-    db.with_try { mut local =>
+    db.with { mut local =>
         if local.failed || local.node.config.peer != host { fail StateError.Unavailable }
         node_status(local.node, .None)
     }

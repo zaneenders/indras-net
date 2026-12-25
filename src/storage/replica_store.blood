@@ -76,14 +76,14 @@ priv layer DiskReplica(path: str): ReplicaStore needs { std.sys.Fs } fails { std
     let lock: Mutex<ReplicaDb> = open_projection(path)?
     defer close_projection(move lock)
     fn resume(mut n: Node) -> bool fails { std.sys.IoError } {
-        try { lock.with_try { mut store => resume_projection(mut store, mut n)? } } catch { e => fail db_error(path, e) }
+        try { lock.with { mut store => resume_projection(mut store, mut n)? } } catch { e => fail db_error(path, e) }
     }
     fn restore(mut n: Node) fails { std.sys.IoError } {
         let result = lock.with { mut store => try restore_projection(mut store, mut n) }
         if result is .Err(e) { fail db_error(path, e) }
     }
     fn archived(id: str) -> Option<Receipt> fails { std.sys.IoError } {
-        try { lock.with_try { mut store => archived_receipt(mut store, id)? } } catch { e => fail db_error(path, e) }
+        try { lock.with { mut store => archived_receipt(mut store, id)? } } catch { e => fail db_error(path, e) }
     }
     fn stage(mut s: State, args: Vec<str>, batch: Option<StoreBatch>) fails { std.sys.IoError } {
         let result = lock.with { mut store => try stage_projection(mut store, mut s, args, batch) }

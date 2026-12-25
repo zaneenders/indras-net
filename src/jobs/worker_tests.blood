@@ -134,7 +134,7 @@ test "worker: long attempts keep advertising without depending on observation re
         assert WorkerProbe.observations() >= 4 && WorkerProbe.calls() == 1
         assert video_status("long")?.state == "succeeded"
         let stopped = WorkerProbe.observations()
-        std.sys.Clock.sleep(std.time.seconds(30))
+        std.tasks.fiber_sleep(std.time.seconds(30).ns.to_u64())
         assert WorkerProbe.observations() == stopped
     }
 }
@@ -222,7 +222,7 @@ test "worker: delayed claim receipt never starts a stale handler" {
         let recovery = poll_slots(pool)?
         assert recovery.len() == 1 && recovery[0] is .Ok(.Expired("late"))
         assert poll_slots(pool)?.is_empty()
-        std.sys.Clock.sleep(std.time.millis(100))
+        std.tasks.fiber_sleep(std.time.millis(100).ns.to_u64())
         let retry = poll_slots(pool)?
         assert retry.len() == 1 && retry[0].is_ok()
         let job = video_status("late")?
@@ -276,9 +276,9 @@ test "worker: retries are delayed and permanent or oversized results close their
         assert huge.state == "failed" && huge.history[0].result == "result-too-large"
         let waiting = video_status("retry")?
         assert waiting.state == "queued" && waiting.history[0].result == "busy"
-        std.sys.Clock.sleep(std.time.millis(99))
+        std.tasks.fiber_sleep(std.time.millis(99).ns.to_u64())
         assert poll_slots(pool)?.is_empty()
-        std.sys.Clock.sleep(std.time.millis(1))
+        std.tasks.fiber_sleep(std.time.millis(1).ns.to_u64())
         assert poll_slots(pool)?[0].is_ok()
         let done = video_status("retry")?
         assert done.attempts == 2 && done.history[1].result == "transcoded retry on attempt 2"
@@ -419,7 +419,7 @@ test "worker: competing polls fence the loser and never run the same offer twice
         assert earlier.len() == 2
         let winner = poll_slots(pool)?
         assert winner.len() == 2 && winner[0].is_ok() && winner[1].is_ok()
-        std.sys.Clock.sleep(std.time.millis(100))
+        std.tasks.fiber_sleep(std.time.millis(100).ns.to_u64())
         for offer in earlier { assert (try process_offer(pool, offer)) is .Err(.Contended) }
         assert WorkerProbe.calls() == 2
         let retry = poll_slots(pool)?
@@ -442,7 +442,7 @@ test "worker: a lost atomic finish reply preserves edits and one delayed success
         assert video_status("today")?.state == "succeeded"
         assert video_status("tomorrow")?.state == "queued"
         assert Jobs.job_request(["store", "get", "tasks/next"]).body == "generated"
-        std.sys.Clock.sleep(std.time.seconds(86_400))
+        std.tasks.fiber_sleep(std.time.seconds(86_400).ns.to_u64())
         assert poll_slots(pool)?[0] is .Ok(.Finished { id: "tomorrow", .. })
         assert WorkerProbe.calls() == 2 && poll_slots(pool)?.is_empty()
     }
