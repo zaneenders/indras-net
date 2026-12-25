@@ -1,0 +1,7 @@
+namespace cli
+
+pub fn main() -> u8
+    needs { std.sys.Unix, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } { indra.command(std.os.args())? }
+}

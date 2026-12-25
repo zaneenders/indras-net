@@ -24,7 +24,7 @@ priv layer CliStorePeer(listener: std.os.Fd, scope_id: str): std.sys.Net needs {
 @tag("review")
 test "cli: store put saves a literal --help value and returns a write receipt" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk,
-        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets } {
+        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets, std.sys.Unix.Live } {
         let c = discovery_fixture("7001", false)
         std.sim.EnvCtrl.set("INDRA_CONFIG", "/node.json")
         durable("/node.json", std.json.encode(c))?
@@ -49,7 +49,7 @@ test "cli: store put saves a literal --help value and returns a write receipt" {
 @tag("review")
 test "cli: worker --once --help shows usage without polling for jobs" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk,
-        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets } {
+        std.sim.SimEnvStore, std.sim.SimHost, std.tasks.Tasks.Deterministic, LocalSockets, std.sys.Unix.Live } {
         let c = discovery_fixture("7001", false)
         std.sim.EnvCtrl.set("INDRA_CONFIG", "/node.json")
         durable("/node.json", std.json.encode(c))?

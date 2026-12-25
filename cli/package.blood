@@ -1,0 +1,6 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    ffi: Ffi {}
+    deps: [Dep { name: "indra", caps: [.Fs], allow_ffi: true }]
+}

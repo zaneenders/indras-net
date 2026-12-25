@@ -4,7 +4,7 @@
 
 ```sh
 blood pkg lock  # Refresh dependencies after changing Blood versions.
-blood build --release
+blood build --release cli.main -o ./indra
 # Check types and ownership, lint both packages, then run the tests.
 blood check && blood lint src examples/workspace/src && blood test
 # Inspect the five provider services and their typed operations.

@@ -26,7 +26,7 @@ priv fn remote(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { Socket
 }
 
 priv fn run(args: Vec<str>) -> Reply
-    needs { SocketDial, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
+    needs { SocketDial, std.sys.Unix, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.Malformed, std.json.Bad, std.os.Errno } {
     if args.is_empty() { return success(usage()) }
     let home = std.sys.Env.var("HOME") ?? "."
@@ -66,9 +66,9 @@ priv fn run(args: Vec<str>) -> Reply
     remote(binding(config), config.peer, cmd)
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+pub fn command(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Unix, std.os.Libc, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { std.sys.IoError } {
-    let reply = try { provide { LocalSockets, std.tasks.PoolTasks } { run(std.os.args())? } } catch {
+    let reply = try { provide { NonblockingDial } { run(args)? } } catch {
         std.sys.IoError { kind, path } => failure("I/O error ${std.text.show(kind)} at $path"),
         std.Malformed { .. } => failure("invalid address or text"),
         std.json.Bad { at, expected, .. } => failure("invalid JSON at $at, expected $expected"),

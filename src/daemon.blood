@@ -316,7 +316,7 @@ fn discard_incoming(move item: Incoming) needs { std.sys.Net } {
 }
 
 fn serve(c: Config, config_path: str, application: str, sources: Vec<u32>) -> Reply
-    needs { SocketDial, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { SocketDial, std.sys.Unix, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     if !c.shared.is_empty() { std.sys.Fs.make_dir_all(c.shared)? }
     let owned = open_owned_storage(c)?

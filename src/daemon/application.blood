@@ -70,7 +70,7 @@ priv fn application_worker(listener: std.os.Fd, id: ApplicationIdentity, stop: s
 }
 
 priv fn run_service(mut n: Node, path: str, sources: Vec<u32>)
-    needs { ReplicaStore, SocketDial, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
+    needs { ReplicaStore, SocketDial, std.sys.Unix, std.os.Libc, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Stdio }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno, std.Malformed } {
     if path.is_empty() { event_loop(mut n, sources)?; return }
     validate_application_path(path, n.config)?
@@ -78,7 +78,7 @@ priv fn run_service(mut n: Node, path: str, sources: Vec<u32>)
     defer std.sys.Fs.close_quiet(move lock)
     std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
     let id = ApplicationIdentity { scope_id: binding(n.config), peer: n.config.peer.clone(), store: n.config.store.clone() }
-    provide { std.sys.Unix.Live } {
+    {
         let listener = listen_application(path)?
         defer std.sys.Net.close_quiet(move listener)
         let bound = std.sys.Fs.lstat(path)?
