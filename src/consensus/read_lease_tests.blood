@@ -1,0 +1,88 @@
+namespace indra
+
+@derive(std.Json)
+priv struct LegacyAck { id: str, term: u64, election: bool, success: bool, through: u64 }
+
+test "read lease: isolated leader stops answering when its lease expires" {
+    provide { LeaseTestEnv, MemoryReplica } {
+        let config = discovery_fixture("7001", false)
+        create_replica(config)?
+        let n = fixture_node(config)
+        let b = fixture_node(discovery_fixture("7002", false))
+        let voters: Vec<str> = [replica_id(config), replica_id(b.config)]
+        n.raft = raft_new(voters[0], voters)
+        b.raft = raft_new(voters[1], voters)
+        raft_elect(mut n.raft)
+        raft_exchange(mut n.raft, mut b.raft)?
+        std.sim.ClockCtrl.advance(1000000000)
+        let lease = ReadLease { term: n.raft.term, config: n.raft.config_index,
+            start: std.sys.Clock.now(), wall: leader_millis() }
+        let ack = receive_replication(mut b, raft_request(n.raft, b.raft.id), lease.start)?
+        assert std.json.decode<LegacyAck>(ack)?.success
+        raft_reply(mut n.raft, b.raft.id, ack)?
+        persist(mut n)?
+        let _ = replay(mut n)?
+        finish_read_round(mut n, lease, 1)
+        assert transact(mut n, ["jobs", "time"])?.ok
+        assert n.timings.read_rounds == 0
+        std.sim.ClockCtrl.advance(READ_LEASE_MS * 1000000)
+        assert !transact(mut n, ["jobs", "time"])?.ok
+        assert n.timings.read_count == 2 && n.timings.read_rounds == 1
+    }
+}
+
+test "read lease: fresh quorum, legacy replies, delayed packets and loss of authority" {
+    let n = fixture_node(discovery_fixture("7001", false))
+    let b = fixture_node(discovery_fixture("7002", false))
+    let voters: Vec<str> = ["a", "b", "c"]
+    n.raft = raft_new("a", voters)
+    b.raft = raft_new("b", voters)
+    raft_elect(mut n.raft)
+    raft_exchange(mut n.raft, mut b.raft)?
+    let lease = ReadLease { term: n.raft.term, config: n.raft.config_index, start: 100, wall: 1000 }
+    let request = raft_request(n.raft, "b")
+    let legacy = std.json.decode<RaftReply>(raft_receive(mut b.raft, request)?)?
+    assert !lease_grant("b", legacy, lease.term)
+    let reply = std.json.decode<RaftReply>(receive_replication(mut b, request, 200)?)?
+    assert lease_grant("b", reply, lease.term)
+    assert !lease_grant("c", reply, lease.term) && !lease_grant("b", reply, lease.term + 1)
+    apply_raft_reply(mut n.raft, "b", reply)?
+    finish_read_round(mut n, lease, 0)
+    assert n.read_lease.is_none()
+    finish_read_round(mut n, lease, 1)
+    assert !valid_read_lease(n, 201, 1001)
+    n.applied = n.raft.commit
+    let end = lease.start + READ_LEASE_MS * 1000000
+    assert valid_read_lease(n, end - 1, 1000 + READ_LEASE_MS - 1)
+    assert !valid_read_lease(n, end, 1001)
+    assert !valid_read_lease(n, 201, 1000 + READ_LEASE_MS)
+    assert !valid_read_lease(n, 201, 999)
+    assert !valid_read_lease(n, 99, 1000)
+    n.raft.config_index += 1
+    assert !valid_read_lease(n, 201, 1001)
+    n.raft.config_index -= 1
+    n.raft.old = voters.clone()
+    assert !valid_read_lease(n, 201, 1001)
+    n.raft.old.clear()
+    raft_follow(mut n.raft, lease.term + 1)
+    assert !valid_read_lease(n, 201, 1001)
+}
+
+test "read lease: a voter cannot elect a replacement during the hold" {
+    let b = fixture_node(discovery_fixture("7002", false))
+    let voters: Vec<str> = ["a", "b", "c"]
+    let a = raft_new("a", voters)
+    b.raft = raft_new("b", voters)
+    raft_elect(mut a)
+    raft_exchange(mut a, mut b.raft)?
+    let _ = receive_replication(mut b, raft_request(a, "b"), 100)?
+    assert b.vote_after == 100 + VOTE_HOLD_NS
+    let c = raft_new("c", voters)
+    raft_exchange(mut a, mut c)?
+    raft_elect(mut c)
+    let vote = raft_request(c, "b")
+    let before = std.json.decode<RaftReply>(receive_replication(mut b, vote, 99 + VOTE_HOLD_NS)?)?
+    assert !before.success && b.raft.term == a.term
+    let after = std.json.decode<RaftReply>(receive_replication(mut b, vote, 100 + VOTE_HOLD_NS)?)?
+    assert after.success && b.raft.term == c.term
+}

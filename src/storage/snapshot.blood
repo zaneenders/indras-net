@@ -133,6 +133,7 @@ priv fn snapshot_reply(mut n: Node, peer: str, chunk: SnapshotChunk, ack: Snapsh
     if ack.installed {
         forget_transfer(mut n, peer)
         let reply = RaftReply {
+            hold_vote: .None,
             id: peer.clone(), term: ack.term, election: false, success: true, through: chunk.index,
         }
         raft_reply(mut n.raft, peer, std.json.encode(reply)) ?? ()

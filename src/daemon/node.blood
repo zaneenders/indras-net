@@ -1,6 +1,8 @@
 namespace indra
 
 struct Node {
+    read_lease: Option<ReadLease>,
+    vote_after: u64,
     timings: Timings,
     journal: Journal,
     config: Config,
@@ -16,6 +18,7 @@ struct Node {
 
 priv fn new_node(c: Config, config_path: str, started: u64) -> Node {
     Node {
+        read_lease: .None, vote_after: 0,
         timings: new_timings(), journal: new_journal(), config: c.clone(), config_path: config_path.clone(),
         discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
         applied: 0, started, election: 0, heartbeat: 0,
@@ -143,12 +146,13 @@ priv fn restore_heartbeats(mut r: Raft, term: u64, earlier: Vec<str>) {
 priv fn confirm_reads(mut n: Node, count: u64) -> bool
     needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if n.raft.leader != n.raft.id { return false }
+    n.timings.read_count += count
+    if valid_read_lease(n, std.sys.Clock.now(), leader_millis()) { return true }
     let term = n.raft.term
     let config = n.raft.config_index
     let earlier = std.mem.replace(mut n.raft.responsive, [])
     defer restore_heartbeats(mut n.raft, term, earlier)
     n.timings.read_rounds += 1
-    n.timings.read_count += count
     replicate(mut n)?
     let _ = replay(mut n)?
     n.raft.leader == n.raft.id && term == n.raft.term && n.applied == n.raft.commit &&
@@ -258,7 +262,8 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     }
     if args[0] == "pre-vote" {
         let .Ok(p) = try std.json.decode<Probe>(args[2]) else { return failure("invalid probe") }
-        let recent = !n.raft.leader.is_empty() && std.sys.Clock.now() < n.election
+        let now = std.sys.Clock.now()
+        let recent = now < n.vote_after || !n.raft.leader.is_empty() && now < n.election
         return success(std.json.encode(probe_reply(n.raft, p, recent)))
     }
     if args[0] == "snapshot" {
@@ -271,7 +276,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
         return result
     }
     if args[0] == "raft" {
-        let answer = try { raft_receive(mut n.raft, args[2])? } catch {
+        let answer = try { receive_replication(mut n, args[2], std.sys.Clock.now())? } catch {
             std.json.Bad { .. } => return failure("invalid raft request")
         }
         persist(mut n)?

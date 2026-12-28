@@ -148,7 +148,7 @@ test "Raft rejects pre-votes and direct elections involving an unadmitted identi
     let answer = raft_receive(mut fresh, request)?
     assert !std.json.decode<RaftReply>(answer)?.success && fresh.vote.is_empty() && !fresh.contact
     assert (try raft_reply(mut voter, "b@old", answer)).is_err()
-    let stray = RaftReply { id: fresh.id.clone(), term: voter.term + 1, election: true, success: true, through: 0 }
+    let stray = RaftReply { hold_vote: .None, id: fresh.id.clone(), term: voter.term + 1, election: true, success: true, through: 0 }
     raft_reply(mut voter, fresh.id, std.json.encode(stray))?
     assert voter.candidate && voter.votes.is_empty()
 
@@ -328,7 +328,7 @@ test "Raft rejects impossible replication progress before counting a read quorum
     raft_exchange(mut a, mut b)?
     assert a.commit == 1
     a.responsive = []
-    let invalid = RaftReply { id: "c", term: a.term, election: false, success: true, through: 2 }
+    let invalid = RaftReply { hold_vote: .None, id: "c", term: a.term, election: false, success: true, through: 2 }
     assert (try raft_reply(mut a, "c", std.json.encode(invalid))).is_err()
     assert !raft_responsive(a, a.voters) && !a.matched.contains("c")
     raft_exchange(mut a, mut b)?

@@ -1,0 +1,45 @@
+namespace indra
+
+// The voter holds its vote from receipt, the leader counts from before send.
+// A voter must not advance 800 ms while the leader advances less than 350 ms.
+// Also expire on wall time to cover a leader whose monotonic clock stops in suspend.
+const VOTE_HOLD_NS: u64 = 800000000
+const READ_LEASE_MS: u64 = 350
+
+@derive(Copy)
+struct ReadLease { term: u64, config: u64, start: u64, wall: u64 }
+
+fn receive_replication(mut n: Node, data: str, now: u64) -> str fails { std.json.Bad } {
+    let req = std.json.decode<RaftRequest>(data)?
+    let reply = receive_message(mut n.raft, req, now >= n.vote_after)?
+    if !reply.election && reply.success && n.raft.voters.contains(n.raft.id) {
+        n.vote_after = now.saturating_add(VOTE_HOLD_NS)
+        reply.hold_vote = .Some(true)
+    }
+    std.json.encode(reply)
+}
+
+fn lease_grant(peer: str, reply: RaftReply, term: u64) -> bool {
+    reply.hold_vote == .Some(true) && reply.id == peer && reply.term == term &&
+        !reply.election && reply.success
+}
+
+fn finish_read_round(mut n: Node, lease: ReadLease, grants: u64) {
+    // raft_peers emits each other voter once. Legacy replies grant no lease.
+    if grants + 1 > n.raft.voters.len() / 2 && stable_leader(n.raft, lease) {
+        n.read_lease = .Some(lease)
+    }
+}
+
+fn stable_leader(r: Raft, lease: ReadLease) -> bool {
+    r.leader == r.id && r.term == lease.term && r.config_index == lease.config &&
+        r.old.is_empty() && r.learners.is_empty() && r.config_index <= r.commit &&
+        r.voters.contains(r.id) && r.commit > 0 && raft_term_at(r, r.commit) == r.term
+}
+
+fn valid_read_lease(n: Node, now: u64, wall: u64) -> bool {
+    let .Some(lease) = n.read_lease else { return false }
+    now >= lease.start && now - lease.start < READ_LEASE_MS * 1000000 &&
+        lease.wall > 0 && wall >= lease.wall && wall - lease.wall < READ_LEASE_MS &&
+        n.applied == n.raft.commit && stable_leader(n.raft, lease)
+}

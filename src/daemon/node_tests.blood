@@ -24,6 +24,7 @@ test "recover a durable command and its receipt after a restart" {
         let config = demo_config(tmp.path(), "single", "")?
         std.sys.Fs.make_dir_all(config.directory)?
         let n = Node {
+            read_lease: .None, vote_after: 0,
             timings: new_timings(), journal: new_journal(),
             config: config.clone(), config_path: tmp.join("single.json")?, discovery: discovery_new(config), raft: replica_raft(config),
             state: new_state(), applied: 0, started: 0, election: 0, heartbeat: 0,

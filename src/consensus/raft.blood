@@ -76,6 +76,7 @@ struct RaftRequest {
 
 @derive(std.Json)
 struct RaftReply {
+    @std.Json(omit_empty: true) hold_vote: Option<bool>,
     id: str,
     term: u64,
     election: bool,
@@ -527,8 +528,12 @@ fn raft_append(mut r: Raft, req: RaftRequest) -> (bool, u64) {
 }
 
 pub fn raft_receive(mut r: Raft, data: str) -> str fails { std.json.Bad } {
-    r.contact = false
     let req = std.json.decode<RaftRequest>(data)?
+    std.json.encode(receive_message(mut r, req, true)?)
+}
+
+fn receive_message(mut r: Raft, req: RaftRequest, votes_allowed: bool) -> RaftReply fails { std.json.Bad } {
+    r.contact = false
     if req.id.is_empty() || req.id == r.id || req.term == 0 || req.prev_term > req.term
         || (req.prev == 0) != (req.prev_term == 0) || (req.election && !req.entries.is_empty()) {
         fail raft_bad()
@@ -541,21 +546,26 @@ pub fn raft_receive(mut r: Raft, data: str) -> str fails { std.json.Bad } {
     let result: (bool, u64) = if req.term < r.term {
         (false, 0)
     } else if req.election {
-        (raft_grant_vote(mut r, req), 0)
+        (votes_allowed && raft_grant_vote(mut r, req), 0)
     } else if r.retired.contains(req.id) {
         (false, 0)
     } else {
         if req.term > r.term { raft_follow(mut r, req.term) }
         raft_append(mut r, req)
     }
-    std.json.encode(RaftReply {
+    RaftReply {
+        hold_vote: .None,
         id: r.id.clone(), term: r.term, election: req.election,
         success: result.0, through: result.1,
-    })
+    }
 }
 
 pub fn raft_reply(mut r: Raft, peer: str, data: str) fails { std.json.Bad } {
     let reply = std.json.decode<RaftReply>(data)?
+    apply_raft_reply(mut r, peer, reply)?
+}
+
+fn apply_raft_reply(mut r: Raft, peer: str, reply: RaftReply) fails { std.json.Bad } {
     if reply.id != peer || peer == r.id { fail raft_bad() }
     if !raft_voter(r, peer) && (reply.election || !r.learners.contains(peer)) { return }
     if reply.term > r.term {

@@ -5,7 +5,7 @@ fn tick(mut n: Node)
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     if n.config.client { return }
     let now = std.sys.Clock.now()
-    if now >= n.election && n.raft.leader != n.raft.id {
+    if now >= n.election && now >= n.vote_after && n.raft.leader != n.raft.id {
         n.timings.election_started = now
         pre_vote(mut n)
         persist(mut n)?
@@ -336,6 +336,10 @@ fn serve(c: Config, config_path: str, application: str, sources: Vec<u32>) -> Re
         let recovered = recover(mut n)?
         n.timings.recovery = std.sys.Clock.now() - n.started
         if !recovered.ok { return recovered }
+        // A prior process could have acknowledged a heartbeat immediately before exit.
+        if n.raft.voters.len() > 1 || !n.raft.old.is_empty() {
+            n.vote_after = std.sys.Clock.now().saturating_add(VOTE_HOLD_NS)
+        }
         if n.raft.voters.len() > 1 { reset_election(mut n)? }
         run_service(mut n, application, sources)?
         success("stopped")

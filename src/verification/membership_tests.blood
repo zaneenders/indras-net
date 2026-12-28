@@ -126,7 +126,7 @@ test "exhaustive: all joint quorum subsets after restart for votes and commits" 
             let leader = raft_load(disk)?
             raft_elect(mut leader)
             for id in peers {
-                let vote = RaftReply { id: id.clone(), term: leader.term, election: true, success: true, through: 0 }
+                let vote = RaftReply { hold_vote: .None, id: id.clone(), term: leader.term, election: true, success: true, through: 0 }
                 raft_reply(mut leader, id, std.json.encode(vote))?
             }
             assert leader.leader == "a" && leader.commit == 2
@@ -138,8 +138,8 @@ test "exhaustive: all joint quorum subsets after restart for votes and commits" 
                 if (mask & bit) == 0 { continue }
                 seen = seen | bit
                 let peer = peers[i]
-                let vote = RaftReply { id: peer.clone(), term: candidate.term, election: true, success: true, through: 0 }
-                let ack = RaftReply { id: peer.clone(), term: leader.term, election: false, success: true, through }
+                let vote = RaftReply { hold_vote: .None, id: peer.clone(), term: candidate.term, election: true, success: true, through: 0 }
+                let ack = RaftReply { hold_vote: .None, id: peer.clone(), term: leader.term, election: false, success: true, through }
                 for _ in 0..2 {
                     raft_reply(mut candidate, peer, std.json.encode(vote))?
                     raft_reply(mut leader, peer, std.json.encode(ack))?

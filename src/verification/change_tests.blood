@@ -1,7 +1,7 @@
 namespace indra
 
 priv fn acknowledge_change(mut r: Raft, id: str, index: u64) fails { std.json.Bad } {
-    let ack = RaftReply { id: id.clone(), term: r.term, election: index == 0, success: true, through: index }
+    let ack = RaftReply { hold_vote: .None, id: id.clone(), term: r.term, election: index == 0, success: true, through: index }
     raft_reply(mut r, id, std.json.encode(ack))?
 }
 

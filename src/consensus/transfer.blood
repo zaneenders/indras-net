@@ -13,6 +13,11 @@ fn transfer(mut n: Node, target: str) -> Reply
     needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.os.Errno } {
     if !ready_to_transfer(n.raft, target) { return failure("expected a caught-up voter in a stable configuration") }
+    // Relinquish leadership before authorizing an early self-vote. A lost reply
+    // must never let this term resume serving reads or renewing a lease.
+    n.read_lease = .None
+    raft_follow(mut n.raft, n.raft.term)
+    reset_election(mut n)?
     let result = exchange(binding(n.config), replica_endpoint(target), [
         "timeout-now", target.clone(), n.raft.id.clone(), "${n.raft.term}", "${n.raft.commit}",
     ], 500000000) ?? failure("handoff unconfirmed, check store status")
@@ -21,7 +26,6 @@ fn transfer(mut n: Node, target: str) -> Reply
     if term <= n.raft.term { return failure("handoff unconfirmed, check store status") }
     raft_follow(mut n.raft, term)
     persist(mut n)?
-    reset_election(mut n)?
     success("election started on ${replica_endpoint(target)}")
 }
 

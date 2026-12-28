@@ -34,11 +34,22 @@ fn replicate(mut n: Node) needs { std.tasks.Tasks, std.sys.Net, std.sys.Clock, s
         }
     }
     if !messages.is_empty() {
+        let lease = ReadLease { term: n.raft.term, config: n.raft.config_index,
+            start: std.sys.Clock.now(), wall: leader_millis() }
+        let leading = n.raft.leader == n.raft.id
+        let grants = 0u64
         let answers = dispatch_round(binding(n.config), messages)
         for i in 0..answers.len() {
-            if answers[i].ok { raft_reply(mut n.raft, messages[i].peer, answers[i].body) ?? () }
+            if !answers[i].ok { continue }
+            let peer = messages[i].peer
+            let .Ok(reply) = try std.json.decode<RaftReply>(answers[i].body) else { continue }
+            if (try apply_raft_reply(mut n.raft, peer, reply)).is_err() { continue }
+            if leading && n.raft.voters.contains(peer) && lease_grant(peer, reply, lease.term) {
+                grants += 1
+            }
         }
         persist(mut n)?
+        if leading { finish_read_round(mut n, lease, grants) }
     }
     for peer in behind {
         if n.raft.leader != n.raft.id { break }
