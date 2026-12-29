@@ -1,0 +1,49 @@
+namespace kvfixture
+
+priv fn populate(path: str, mode: str) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    if mode == "empty" { return }
+    db.put("!", "indras-net/replica/3")?
+    if mode == "wal" { return }
+    db.put("H", "before")?
+    db.put("gone", "tombstone")?
+    db.flush()?
+    let blob = Vec.filled<u8>(262144, 191)
+    db.put(b"\x00\xff", blob.view_of())?
+    db.put("empty", "")?
+    db.flush()?
+    db.delete("gone")?
+    db.put("H", "after")?
+}
+
+priv fn validate(path: str) needs { std.sys.Fs } fails { kv.Error } {
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    let .Some(h) = db.get("H")? else { fail .Corrupt }
+    let .Some(blob) = db.get(b"\x00\xff")? else { fail .Corrupt }
+    let .Some(empty) = db.get("empty")? else { fail .Corrupt }
+    if !std.bytes.eq(h, "after") || empty.len() != 0 || db.get("gone")? is .Some(_) ||
+        !std.bytes.eq(blob, Vec.filled<u8>(262144, 191).view_of()) { fail .Corrupt }
+    db.fsck()?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let a = std.os.args()
+    if a.len() != 2 { return 2 }
+    let path = a[1]
+    try {
+        if a[0] == "validate" {
+            if !std.sys.Fs.exists("$path/CURRENT")? { return 2 }
+            validate(path)?
+        } else {
+            if a[0] != "empty" && a[0] != "wal" && a[0] != "full" { return 2 }
+            std.sys.Fs.create_dir_mode(path, 448)?
+            populate(path, a[0])?
+        }
+    } catch {
+        std.sys.IoError { kind, path: p } => { std.sys.Stdio.eprintln("$p (${std.text.show(kind)})"); return 1 },
+        e => { std.sys.Stdio.eprintln(std.text.show(e)); return 1 },
+    }
+    0
+}

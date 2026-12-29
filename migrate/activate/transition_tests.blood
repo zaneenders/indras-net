@@ -1,0 +1,92 @@
+namespace activate
+
+fn fixture(root: str) -> Transition needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$root/lock", "")?
+    for name in ["state.kv", "next"] {
+        let path = "$root/$name"
+        std.sys.Fs.create_dir_mode(path, 448)?
+        std.sys.write_text("$path/LOCK", "")?
+        std.sys.write_text("$path/CURRENT", name)?
+        std.sys.write_text("$path/000001.sst", "fixture $name")?
+    }
+    Transition {
+        root: root.clone(), sibling: "next", source: fingerprint("$root/state.kv")?, target: fingerprint("$root/next")?,
+        stream: std.enc.hex_32(std.crypto.sha256("verified export")),
+    }
+}
+
+test "apply and pre-write restore recover at each durable boundary and never toggle on retry" {
+    provide { std.sys.Host } {
+        for point in [Stop.Staged, Stop.Intent, Stop.Exchanged, Stop.Synced, Stop.Recorded] {
+            let dir = std.r#test.TempDir.with_prefix("activation")?
+            defer dir.close_quiet()
+            let root = dir.path()
+            let t = fixture(root)?
+            assert (try transition(t, false, point)).is_err()
+            transition(t, false, .None)?
+            transition(t, false, .None)?
+            assert fingerprint("$root/state.kv")? == t.target
+            assert fingerprint("$root/next")? == t.source
+            assert (try transition(t, true, point)).is_err()
+            transition(t, true, .None)?
+            transition(t, true, .None)?
+            assert fingerprint("$root/state.kv")? == t.source
+            assert fingerprint("$root/next")? == t.target
+            assert (try transition(t, false, .None)).is_err()
+        }
+    }
+}
+
+test "refuse changed generations, damaged marker and absent path" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("refuse")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let t = fixture(root)?
+        assert (try fingerprint("$root/missing")).is_err()
+        assert !std.sys.Fs.exists("$root/missing")?
+        assert (try transition(t, true, .None)).is_err()
+        assert (try transition(t, false, .Intent)).is_err()
+        std.sys.write_text("$root/.indra-kv-next.intent", "damaged")?
+        assert (try transition(t, false, .None)).is_err()
+        assert fingerprint("$root/state.kv")? == t.source
+        assert fingerprint("$root/next")? == t.target
+    }
+}
+
+test "reject locked replica, locked KV and writes after activation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("locked")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let t = fixture(root)?
+        for lock in ["lock", "state.kv/LOCK", "next/LOCK"] {
+            let fd = std.sys.Fs.open("$root/$lock", .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+            assert (try transition(t, false, .None)).is_err()
+        }
+        transition(t, false, .None)?
+        std.sys.write_text("$root/state.kv/000002.wal", "new writes")?
+        assert (try transition(t, true, .None)).is_err()
+        assert (try transition(t, false, .None)).is_err()
+        assert fingerprint("$root/next")? == t.source
+    }
+}
+
+test "unsupported generation pairs cannot acquire an intent" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("changed")?
+        defer dir.close_quiet()
+        let root = dir.path()
+        let t = fixture(root)?
+        std.sys.write_text("$root/next/CURRENT", "changed")?
+        assert (try transition(t, false, .None)).is_err()
+        assert !std.sys.Fs.exists("$root/.indra-kv-next.intent")?
+        assert fingerprint("$root/state.kv")? == t.source
+        std.sys.write_text("$root/next/CURRENT", "next")?
+        std.sys.Fs.exchange("$root/state.kv", "$root/next")?
+        assert (try transition(t, false, .None)).is_err()
+        assert fingerprint("$root/state.kv")? == t.target
+    }
+}

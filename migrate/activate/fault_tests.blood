@@ -1,0 +1,58 @@
+namespace activate
+
+fn faults(at: u64, capacity: u64) -> std.sim.SimFsFaults {
+    std.sim.SimFsFaults {
+        eio_at: at, space: capacity, eintr_mask: 0, read_eio_at: 0, meta_eio_at: 0, short_write_at: 0,
+        drop_dirty_on_sync_eio: true, ordered_volatile: false, subsector_tear: false,
+    }
+}
+
+test "injected disk exhaustion cannot publish an incomplete intent" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = fixture(".")?
+        std.sim.Disk.faults(faults(0, 100))
+        let .Err(error) = try transition(t, false, .None) else { assert false; return }
+        assert error.kind == .Other { code: std.os.ENOSPC }
+        assert fingerprint("./state.kv")? == t.source
+        assert fingerprint("./next")? == t.target
+        std.sim.Disk.faults(faults(0, 0))
+        transition(t, false, .None)?
+        assert fingerprint("./state.kv")? == t.target
+    }
+}
+
+test "injected file and directory sync failures leave a retryable generation pair" {
+    let failures = 0u64
+    for edge in 1u64..40u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            let t = fixture(".")?
+            std.sim.Disk.faults(faults(edge, 0))
+            if (try transition(t, false, .None)).is_err() { failures += 1 }
+            std.sim.Disk.faults(faults(0, 0))
+            transition(t, false, .None)?
+            assert fingerprint("./state.kv")? == t.target
+            assert fingerprint("./next")? == t.source
+        }
+    }
+    assert failures >= 15
+}
+
+test "injected power failure across exchange cannot silently exchange again" {
+    for point in [Stop.Intent, Stop.Exchanged, Stop.Synced, Stop.Recorded] {
+        for seed in 0u64..4u64 {
+            provide { std.sim.SimDisk, std.sys.SimFs } {
+                let t = fixture(".")?
+                assert (try transition(t, false, point)).is_err()
+                std.sim.Disk.crash(seed)
+                transition(t, false, .None)?
+                assert fingerprint("./state.kv")? == t.target
+                assert fingerprint("./next")? == t.source
+                assert (try transition(t, true, point)).is_err()
+                std.sim.Disk.crash(seed)
+                transition(t, true, .None)?
+                assert fingerprint("./state.kv")? == t.source
+                assert fingerprint("./next")? == t.target
+            }
+        }
+    }
+}

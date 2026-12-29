@@ -17,10 +17,10 @@ Before every upgrade, retrieve the deployed release bundle from durable storage 
 
 | Role | Indra revision | Blood toolchain and KV revision | Locked KV hash prefix | SST |
 | --- | --- | --- | --- | --- |
-| Export | e9c56b4 | v0.0.23 / f3fc22cb | dedd98c6 | 3 |
+| Export | 33d0b7a with e9c56b4 lock | v0.0.23 / f3fc22cb | dedd98c6 | 3 |
 | Import | 33d0b7a | v0.0.26 / 5e39bf1d | dd542953 | 4 |
 
-Use each revision's original package.lock and verify the full hashes. The released v4 opener reported `kv.Error.Corrupt` on an authentic v3 fixture. The Bloom filter uses the same seed but the standard library's wyhash changed. For `alpha` the pinned hash changed from 8348195022979624298 to 8378316012687753714. Relabeling the footer can cause false misses. Let the v4 writer rebuild tables, filters and blob pointers from logical bytes.
+Use the lockfiles in migrate/fixture and migrate respectively and verify the full hashes. The released v4 opener reported `kv.Error.Corrupt` on an authentic v3 fixture. The Bloom filter uses the same seed but the standard library's wyhash changed. For `alpha` the pinned hash changed from 8348195022979624298 to 8378316012687753714. Relabeling the footer can cause false misses. Let the v4 writer rebuild tables, filters and blob pointers from logical bytes.
 
 ## 3. Identify the source before opening it
 
@@ -65,3 +65,58 @@ Run locally on disposable data for every candidate. Keep test inputs, exact comm
 3. Verify refusal for mixed or future versions with valid header checksums, damaged seals, WAL or blob damage, missing files, changed source, malformed streams, missing exporter, wrong binary and unsupported schema. Assert no source mutations or cutover.
 4. Inject disk-full, write and sync errors and interruption at each durable boundary, including immediately before and after exchange. Test retry, recovery, pre-write restoration and refusal to revert after writes. Require one identifiable active generation and a recoverable original.
 5. Approve only the tested combination of source, exporter, interchange, importer and target build. A changed dependency or compiler invalidates the prior candidate result. No validated path means no cutover.
+
+## 8. Linux offline commands for the first transition
+
+Use private absolute paths and a fresh build directory. The exporter reads a disposable copy. Preserve the original, its journal, the binaries and a verified backup throughout.
+
+```sh
+set -eu
+umask 077
+mkdir "$build"
+cp -R migrate "$build/old"
+cp migrate/fixture/package.lock "$build/old/package.lock"
+(cd "$build/old" && "$HOME/.blood/toolchains/v0.0.23/blood" build --opt 1 -o "$build/old-export")
+(cd migrate && blood build --opt 1 -o "$build/migrate")
+for tool in probe activate media; do (cd "migrate/$tool" && blood build --opt 1 -o "$build/$tool"); done
+(cd migrate/fixture && "$HOME/.blood/toolchains/v0.0.23/blood" build --opt 1 -o "$build/fixture")
+# Build a private recovery driver without modifying the release checkout.
+git archive HEAD src cli examples workspace.blood package.blood package.lock | tar -xC "$build"
+cp migrate/recovery/check.blood "$build/src/"
+cp migrate/recovery/main.blood "$build/cli/src/"
+(cd "$build" && blood build --opt 1 cli.main -o "$build/recover")
+```
+
+Run on an offline, exclusive replica. Set db to its directory, work to a new private directory, config to its node JSON and stage to a fresh sibling basename. Supply a verified release inventory in inventory.
+
+```sh
+mkdir "$work"
+cd "$build"
+./probe "$db/state.kv" 3
+source_hash=$(./activate fingerprint "$db/state.kv")
+cp -a "$db/state.kv" "$work/input"
+test "$(./activate fingerprint "$work/input")" = "$source_hash"
+{ cat "$inventory"; echo "$source_hash"; sha256sum old-export migrate "$db"/raft*.json; } > "$work/meta"
+./old-export export "$work/input" "$work/v1" "$work/meta"
+./old-export verify "$work/input" "$work/v1" "$work/meta"
+./migrate import "$db/$stage" "$work/v1" "$work/meta"
+./probe "$db/$stage" 4
+./migrate export "$db/$stage" "$work/reexport" "$work/meta"
+cmp "$work/v1" "$work/reexport"
+# Shape Tree only. Supply the active workspace namespace and local blob root.
+./media "$work/v1" "$blob_root" "$namespace"
+mkdir "$work/rehearsal"
+cp -a "$db/$stage" "$work/rehearsal/state.kv"
+cp "$db"/raft*.json "$work/rehearsal/"
+touch "$work/rehearsal/lock"
+./recover "$config" "$work/rehearsal"
+./migrate verify "$work/rehearsal/state.kv" "$work/v1" "$work/meta"
+target_hash=$(./activate fingerprint "$db/$stage")
+stream_hash=$(sha256sum "$work/v1" | cut -d' ' -f1)
+# Record all three hashes and the stage name before running this gate.
+./activate apply "$db" "$stage" "$source_hash" "$target_hash" "$stream_hash"
+```
+
+Repeat the identical apply command only for interrupted activation before reopening. For pre-write recovery use restore with the same arguments and the original release. Keep the receipt and retained generation. Do not start a mismatched daemon.
+
+The first probe accepts flat databases and files up to 128 MiB each. The stream tool accepts values up to 64 MiB. WAL-only input requires external provenance. Stop on any failed check.

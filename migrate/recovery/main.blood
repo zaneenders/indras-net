@@ -1,0 +1,5 @@
+namespace cli
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    indra.check_copy(std.os.args())?
+}

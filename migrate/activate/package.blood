@@ -1,0 +1,5 @@
+Package {
+    name: "activate"
+    src: "."
+    entry: "activate.main"
+}

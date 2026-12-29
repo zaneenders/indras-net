@@ -1,0 +1,164 @@
+namespace checkmedia
+
+// Disk identity and key encoding follow Indra's owned file service.
+@derive(std.Json)
+priv struct Identity {
+    scope: str, host: str, replica: str, storage_id: str,
+    @std.Json(omit_empty: true) original_host: Option<str>,
+}
+@derive(std.Json)
+priv struct Marker { identity: Identity, checksum: str }
+@derive(std.Json)
+priv struct Reference { host: str, storage_id: str, allocation: str, sha256: str, byte_count: u64 }
+
+@derive(std.Json)
+priv struct Location { @std.Json(omit_empty: true) host: Option<str>, storage_id: str }
+@derive(std.Json)
+priv struct Blob {
+    @std.Json(omit_empty: true) host: Option<str>,
+    storage_id: str, allocation: str, sha256: str, byte_count: u64,
+    @std.Json(omit_empty: true) replicas: Option<Vec<Location>>,
+}
+@derive(std.Json)
+priv struct Asset { name: str, blob: Blob }
+@derive(std.Json)
+priv struct Assets { sha256: str, files: Vec<Asset> }
+@derive(std.Json)
+priv struct Row { body: str, document: bool }
+
+priv struct Totals { rows: u64, files: u64, bytes: u64 }
+priv fn invalid(reason: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: reason.clone() }
+}
+
+priv fn digest(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+priv fn hex_id(value: str) -> bool { value.len() == 64 && std.enc.is_lower_hex(value) }
+
+priv fn identity(root: str) -> Identity needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat(root)?
+    if info.kind != .Dir || info.mode & 63 != 0 { fail invalid("invalid .owned directory") }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$root/identity", 1024)?
+    let .Ok(marker) = try std.json.decode_bytes<Marker>(raw.view_of()) else { fail invalid("disk marker") }
+    let id = marker.identity
+    if !hex_id(id.storage_id) || digest(std.json.encode(id)) != marker.checksum {
+        fail invalid("disk marker checksum")
+    }
+    id
+}
+
+// Verify a single copy from the three-device Shape Tree configuration. After an
+// endpoint handoff the stored keys still use the original physical host.
+priv fn check_blob(root: str, disk: Identity, blob: Blob)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(others) = blob.replicas else { fail invalid("expected three replicas") }
+    if others.len() != 2 || others[0].storage_id == others[1].storage_id ||
+        others[0].storage_id == blob.storage_id || others[1].storage_id == blob.storage_id ||
+        !hex_id(blob.storage_id) || !hex_id(others[0].storage_id) || !hex_id(others[1].storage_id) ||
+        !hex_id(blob.sha256) || blob.allocation.is_empty() || blob.allocation.len() > 128 ||
+        blob.byte_count == 0 || blob.byte_count > 20971520 {
+        fail invalid("invalid asset reference")
+    }
+    if disk.storage_id != blob.storage_id && disk.storage_id != others[0].storage_id &&
+        disk.storage_id != others[1].storage_id { fail invalid("disk missing from placement") }
+    let r = Reference {
+        host: disk.original_host.clone() ?? disk.host.clone(), storage_id: disk.storage_id.clone(),
+        allocation: blob.allocation.clone(), sha256: blob.sha256.clone(), byte_count: blob.byte_count,
+    }
+    let path = "$root/data-${digest(std.json.encode(r))}"
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.mode & 63 != 0 || info.len != r.byte_count { fail invalid(path) }
+    let hash = std.crypto.Sha256.new()
+    let at = 0u64
+    while at < info.len {
+        let chunk = std.sys.Fs.read_exact_at(fd, at, std.num.min(1048576u64, info.len - at))?
+        hash.update(chunk)
+        at += chunk.len()
+    }
+    if std.enc.hex_32(hash.finish()) != r.sha256 || info != std.sys.Fs.stat_fd(fd)? ||
+        info != std.sys.Fs.stat(path)? { fail invalid(path) }
+}
+
+priv fn check_assets(root: str, disk: Identity, value: [u8], mut totals: Totals)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(row) = try std.json.decode_bytes<Row>(value) else { fail invalid("malformed asset row") }
+    let .Ok(group) = try std.json.decode<Assets>(row.body) else { fail invalid("malformed asset list") }
+    if row.document || group.files.len() > 454 { fail invalid("unexpected asset schema") }
+    for file in group.files {
+        check_blob(root, disk, file.blob)?
+        totals.files += 1
+        totals.bytes += file.blob.byte_count
+    }
+    totals.rows += 1
+}
+
+// The input is a previously verified kvmove stream. Validate its transcript again
+// while checking external data. Ignore retired namespaces and release markers.
+priv fn check(fd: std.os.Fd, root: str, disk: Identity, name: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let prefix = "Dshapetree/$name/blood/v1/"
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len > 1099511627776 { fail invalid("stream file") }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 16)?
+    let n = std.bytes.load_u32_le(head, 12).to_u64()
+    if !std.bytes.eq(head[0..8], "INDRAKV1") || std.bytes.load_u32_le(head, 8) != 1 ||
+        n == 0 || n > 65536 { fail invalid("stream header") }
+    let hash = std.crypto.Sha256.new()
+    hash.update(head)
+    hash.update(std.sys.Fs.read_exact_at(fd, 16, n)?)
+    let at = 16u64 + n
+    let count = 0u64
+    let payload = 0u64
+    let totals = Totals { rows: 0, files: 0, bytes: 0 }
+    loop {
+        let h = std.sys.Fs.read_exact_at(fd, at, 17)?
+        hash.update(h)
+        at += 17
+        let a = std.bytes.load_u64_le(h, 1)
+        let b = std.bytes.load_u64_le(h, 9)
+        if h[0] == 2 {
+            let sum = hash.finish()
+            if at + 32 != info.len || a != count || b != payload ||
+                !std.bytes.eq(sum, std.sys.Fs.read_exact_at(fd, at, 32)?) ||
+                info != std.sys.Fs.stat_fd(fd)? { fail invalid("stream trailer") }
+            if totals.files == 0 { fail invalid("no assets for active workspace") }
+            return "assets=${totals.rows} files=${totals.files} bytes=${totals.bytes} stream=${std.enc.hex_32(sum)}"
+        }
+        if h[0] != 1 || a > 65535 || b > 67108864 || at + a + b + 32 > info.len {
+            fail invalid("record frame")
+        }
+        let key = std.sys.Fs.read_exact_at(fd, at, a)?
+        let value = std.sys.Fs.read_exact_at(fd, at + a, b)?
+        let seal = std.sys.Fs.read_exact_at(fd, at + a + b, 32)?
+        hash.update(key)
+        hash.update(value)
+        hash.update(seal)
+        count += 1
+        payload += a + b
+        at += a + b + 32
+        if a >= prefix.len() && std.bytes.eq(key[0..prefix.len()], prefix) {
+            let .Ok(k) = try std.text.from_utf8_slice(key) else { fail invalid("invalid workspace key") }
+            if k.starts_with("${prefix}media-work/") || k.starts_with("${prefix}media-rebuild/") {
+                fail invalid("media work in progress")
+            }
+            if k.starts_with("${prefix}assets/") { check_assets(root, disk, value, mut totals)? }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 3 || args[2].is_empty() || args[2].len() > 64 || args[2].contains("/") {
+        std.sys.Stdio.eprintln("Usage: checkmedia STREAM BLOB_ROOT WORKSPACE_NAME")
+        return 2
+    }
+    let root = std.path.join(args[1], ".owned")
+    let disk = identity(root)?
+    let fd = std.sys.Fs.open(args[0], .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let result = check(fd, root, disk, args[2])?
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}

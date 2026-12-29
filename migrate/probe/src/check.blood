@@ -1,0 +1,236 @@
+namespace kvprobe
+
+/// Offline preflight. Use on a closed private snapshot with externally verified release provenance.
+@derive(std.Show, Copy)
+enum Problem { Corrupt, Unsupported, Unrecognized, Unsafe, Limit, Usage }
+
+fn u32at(b: [u8], offset: u64) -> u32 { std.bytes.load_u32_le(b, offset) }
+fn u64at(b: [u8], offset: u64) -> u64 { std.bytes.load_u64_le(b, offset) }
+fn hex(id: u32) -> str { std.text.fmt_hex_u64(id.to_u64(), 8) }
+fn crc(b: [u8], at: u64) -> bool { std.hash.xxh64(b[0..at], 0) == u64at(b, at) }
+fn seal(b: [u8], domain: str) -> bool {
+    if b.len < 32 { return false }
+    let at = b.len - 32
+    std.crypto.ct_eq(std.hash.blake3_derive_key(domain, b[0..at]), b[at..b.len])
+}
+
+fn read_file(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    std.sys.Stdio.eprintln("checking $path")
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.nlink != 1 { fail Problem.Unsafe }
+    if info.len > limit { fail Problem.Limit }
+    let out = std.bytes.Bytes.with_capacity(info.len)
+    while out.len() < info.len {
+        let count = std.num.min(info.len - out.len(), 65536u64)
+        if std.sys.Fs.read_at(fd, out.len(), count, mut out)? == 0 { fail Problem.Corrupt }
+    }
+    if std.sys.Fs.stat_fd(fd)? != info { fail Problem.Unsafe }
+    out
+}
+
+fn wal_body(b: [u8], n: u64) fails { Problem } {
+    let p: u64 = 0
+    for _i in 0u64..n {
+        if p + 9 > b.len { fail Problem.Corrupt }
+        let key = u32at(b, p + 1).to_u64()
+        let val = u32at(b, p + 5).to_u64()
+        if key > 65535 || val > 0xfffdffff || !(b[p] == 1 || (b[p] == 2 && val == 0)) { fail Problem.Corrupt }
+        p += 9 + key + val
+    }
+    if p != b.len { fail Problem.Corrupt }
+}
+
+fn wal_frames(b: [u8], first: u64) -> u64 fails { Problem } {
+    let p: u64 = 0
+    let next = first
+    while p < b.len {
+        if b.len - p < 32 || u32at(b, p) != 0x32573242 { fail Problem.Corrupt }
+        if u32at(b, p+28).to_u64() != (std.hash.xxh64(b[p..p+28], 0) & 0xffffffff) { fail Problem.Corrupt }
+        if std.bytes.load_u16_le(b, p+4) != 3 { fail Problem.Unsupported }
+        let len = u64at(b, p+8)
+        let count = u32at(b, p+24).to_u64()
+        if len > b.len - p - 32 || count == 0 || u64at(b, p+16) != next || b[p+7] > 1 { fail Problem.Corrupt }
+        next += count
+        if next > 0x0100000000000000 { fail Problem.Corrupt }
+        let end = p + 32 + len
+        wal_body(b[p+32..end], count)?
+        if b[p+6] == 0 {
+            if end + 8 > b.len || std.hash.xxh64(b[p..end], 0) != u64at(b, end) { fail Problem.Corrupt }
+            p = end + 8
+        } else if b[p+6] == 1 {
+            if end + 32 > b.len || !seal(b[p..end+32], "blood.kv.wal.v3") { fail Problem.Corrupt }
+            p = end + 32
+        } else { fail Problem.Unsupported }
+    }
+    next
+}
+
+fn wal(b: [u8], id: u32, first: u64) -> u64 fails { Problem } {
+    if b.len < 32 || !crc(b, 24) { fail Problem.Corrupt }
+    if u32at(b, 0) != 0x32573242 { fail Problem.Unrecognized }
+    if std.bytes.load_u16_le(b, 4) != 3 { fail Problem.Unsupported }
+    if std.bytes.load_u16_le(b, 6) != 65535 || u32at(b, 8) != id || u32at(b, 12) != 0 || u64at(b, 16) != first { fail Problem.Corrupt }
+    let frames = std.bytes.Bytes.with_capacity(b.len)
+    let p: u64 = 32
+    while p < b.len {
+        if p % 512 == 0 {
+            if b[p] != 0xa5 || p + 1 == b.len { fail Problem.Corrupt }
+            p += 1
+        }
+        let end = std.num.min(b.len, p + 512 - p % 512)
+        frames.push_bytes(b[p..end])
+        p = end
+    }
+    wal_frames(frames.view_of(), first)?
+}
+
+fn table(b: [u8], meta: [u8], version: u32) needs { std.sys.Stdio } fails { Problem } {
+    if b.len < 104 || u64at(meta, 5) != b.len { fail Problem.Corrupt }
+    let f = b[b.len-104..b.len]
+    if u64at(f, 0) != 0x0031305453533242 { fail Problem.Unrecognized }
+    if !crc(f, 64) { fail Problem.Corrupt }
+    let actual = u32at(f, 8)
+    if actual != version {
+        std.sys.Stdio.eprintln("observed SST $actual, expected $version")
+        fail Problem.Unsupported
+    }
+    if !seal(b, "blood.kv.sst.v1") || !std.crypto.ct_eq(meta[meta.len-32..meta.len], f[72..104]) { fail Problem.Corrupt }
+    let start = u64at(f, 16)
+    if start > b.len - 104 || std.hash.xxh64(b[start..b.len-104], 0) != u64at(f, 56) { fail Problem.Corrupt }
+    if !std.crypto.ct_eq(f[24..48], meta[13..37]) { fail Problem.Corrupt }
+}
+
+fn blob(b: [u8], meta: [u8]) fails { Problem } {
+    if b.len < 64 || u64at(meta, 4) != b.len { fail Problem.Corrupt }
+    if u64at(b, 0) != 0x3130424f4c423242 { fail Problem.Unrecognized }
+    if u32at(b, 8) != 1 { fail Problem.Unsupported }
+    if u32at(b, 12) != u32at(meta, 0) || u64at(b, b.len-48) != 0x3130444e45423242 ||
+        u64at(b, b.len-40) != u64at(meta, 12) || !std.crypto.ct_eq(meta[28..60], b[b.len-32..b.len]) ||
+        !seal(b, "blood.kv.blob.v1") { fail Problem.Corrupt }
+    let count = u64at(meta, 12)
+    let p: u64 = 16
+    let total: u64 = 0
+    for _i in 0u64..count {
+        if p + 24 > b.len - 48 { fail Problem.Corrupt }
+        let key = u32at(b, p).to_u64()
+        let val = u32at(b, p + 4).to_u64()
+        let end = p + 16 + key + val
+        if key > 65535 || end + 8 > b.len - 48 || std.hash.xxh64(b[p..end], 0) != u64at(b, end) {
+            fail Problem.Corrupt
+        }
+        p = end + 8
+        total += val
+    }
+    if p != b.len - 48 || total != u64at(meta, 20) { fail Problem.Corrupt }
+}
+
+fn probe(dir: str, version: u32) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.stat(dir)?.kind != .Dir { fail Problem.Unsafe }
+    let lock = std.sys.Fs.open(std.path.join(dir, "LOCK"), .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let stat = std.sys.Fs.stat_fd(lock)?
+    if stat.kind != .File || stat.nlink != 1 { fail Problem.Unsafe }
+    std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+    let c = read_file(std.path.join(dir, "CURRENT"), 24)?
+    if c.len() != 24 || !crc(c.view_of(), 16) { fail Problem.Corrupt }
+    if u64at(c.view_of(), 0) != 0x3130305255433242 { fail Problem.Unrecognized }
+    if u32at(c.view_of(), 8) != 1 { fail Problem.Unsupported }
+    let mid = u32at(c.view_of(), 12)
+    let current = "MANIFEST-${hex(mid)}"
+    let manifest = read_file(std.path.join(dir, current), 67108864)?
+    let b = manifest.view_of()
+    if b.len < 96 || !seal(b, "blood.kv.manifest.v1") { fail Problem.Corrupt }
+    if u64at(b, 0) != 0x3130304e414d3242 { fail Problem.Unrecognized }
+    if u32at(b, 8) != 1 { fail Problem.Unsupported }
+    let next = u64at(b, 16)
+    let flushed = u64at(b, 24)
+    let wid = u32at(b, 32)
+    let limit = u32at(b, 36)
+    if mid == 0 || mid != u32at(b, 12) || limit <= mid || wid == 0 || limit <= wid ||
+        flushed >= next || next > 0x0100000000000000 { fail Problem.Corrupt }
+    let names = std.Set.new<str>()
+    names.insert("LOCK")
+    names.insert("CURRENT")
+    names.insert(current.clone())
+    let log = "wal-${hex(wid)}.log"
+    names.insert(log.clone())
+    let end = b.len - 32
+    let p: u64 = 40
+    let tables: u64 = 0
+    let blobs: u64 = 0
+    for level in 0u64..6u64 {
+        if p + 4 > end { fail Problem.Corrupt }
+        let count = u32at(b, p).to_u64()
+        p += 4
+        if count > 65536 { fail Problem.Limit }
+        for _i in 0u64..count {
+            let s = p
+            if p + 60 > end { fail Problem.Corrupt }
+            let id = u32at(b, p)
+            if id == 0 || id >= limit { fail Problem.Corrupt }
+            if level == 5 {
+                let name = "blob-${hex(id)}.b2b"
+                if !names.insert(name.clone()) { fail Problem.Corrupt }
+                let data = read_file(std.path.join(dir, name), 134217728)?
+                p += 60
+                blob(data.view_of(), b[s..p])?
+                blobs += 1
+            } else {
+                if b[p+4].to_u64() != level || u64at(b,p+13) == 0 || u64at(b,p+21) > u64at(b,p+29) ||
+                    u64at(b,p+29) > flushed { fail Problem.Corrupt }
+                p += 37
+                for _k in 0u64..2u64 {
+                    if p + 4 > end { fail Problem.Corrupt }
+                    let len = u32at(b, p).to_u64()
+                    if len > 65535 { fail Problem.Corrupt }
+                    p += 4 + len
+                }
+                p += 32
+                if p > end { fail Problem.Corrupt }
+                let name = "sst-${hex(id)}.sst"
+                if !names.insert(name.clone()) { fail Problem.Corrupt }
+                let data = read_file(std.path.join(dir, name), 134217728)?
+                table(data.view_of(), b[s..p], version)?
+                tables += 1
+            }
+        }
+    }
+    if p != end { fail Problem.Corrupt }
+    let data = read_file(std.path.join(dir, log), 134217728)?
+    let seq = wal(data.view_of(), wid, flushed + 1)?
+    if seq < next { fail Problem.Corrupt }
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.kind != .File || !names.contains(entry.name) {
+            std.sys.Stdio.eprintln("unexpected artifact ${entry.name}")
+            fail Problem.Unsafe
+        }
+    }
+    if tables == 0 { std.sys.Stdio.eprintln("WAL only. SST version requires external provenance.") }
+    std.sys.Stdio.write_out("manifest=$mid tables=$tables blobs=$blobs expected_sst=$version next_seq=$seq\n")?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 || (args[1] != "3" && args[1] != "4") {
+            std.sys.Stdio.eprintln("usage: kv-probe CLOSED_STATE_KV 3|4")
+            return 2
+        }
+        let version: u32 = if args[1] == "3" { 3 } else { 4 }
+        try {
+            probe(args[0], version)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("read or lock failed: ${std.text.show(kind)}")
+                1u8
+            }
+            e => {
+                std.sys.Stdio.eprintln("preflight refused: ${std.text.show(e)}")
+                1u8
+            }
+        }
+    }
+}

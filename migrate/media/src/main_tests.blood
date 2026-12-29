@@ -1,0 +1,95 @@
+namespace checkmedia
+
+priv fn test_write(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    try { file.write_all(data)? } catch {
+        std.sys.IoError { kind, path: p } => { file.abort(); fail std.sys.IoError { kind, path: p } },
+    }
+    file.commit_durable(.Stable)?
+}
+
+test "follow disk handoff, verify content and reject release or bad digest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = "${tmp.path()}/.owned"
+        std.sys.Fs.create_dir_mode(root, 448)?
+        let disk = Identity { host: "host:21", original_host: .Some("host:20"), scope: digest("scope"),
+            storage_id: digest("device"), replica: "r" }
+        let marker = Marker { identity: disk.clone(), checksum: digest(std.json.encode(disk)) }
+        test_write("$root/identity", std.json.encode(marker))?
+        let id = identity(root)?
+        let r = Reference { host: "host:20", storage_id: disk.storage_id.clone(), allocation: "x",
+            sha256: digest("test"), byte_count: 4 }
+        let path = "$root/data-${digest(std.json.encode(r))}"
+        let blob = Blob { host: .None, storage_id: digest("other"), allocation: "x", sha256: r.sha256.clone(),
+            byte_count: 4, replicas: .Some([Location { host: .None, storage_id: disk.storage_id.clone() },
+            Location { host: .None, storage_id: digest("third") }]) }
+        let group = Assets { sha256: "", files: [Asset { name: "content", blob: blob.clone() }] }
+        let row = Row { document: false, body: std.json.encode(group) }
+        let totals = Totals { rows: 0, files: 0, bytes: 0 }
+        test_write(path, "test")?
+        check_assets(root, id, std.json.encode(row), mut totals)?
+        assert totals.files == 1 && totals.rows == 1 && totals.bytes == 4
+        test_write(path, "tess")?
+        assert (try check_blob(root, id, blob)).is_err()
+        test_write(path, "")?
+        assert (try check_blob(root, id, blob)).is_err()
+        std.sys.Fs.remove(path)?
+        assert (try check_blob(root, id, blob)).is_err()
+    }
+}
+
+priv fn test_stream(row: str) -> std.bytes.Bytes {
+    let key = "Dshapetree/active/blood/v1/assets/1234"
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes("INDRAKV1")
+    stream.push_u32_le(1)
+    stream.push_u32_le(2)
+    stream.push_bytes("v3")
+    let record = std.bytes.Bytes.new()
+    record.push_bytes(b"\x01")
+    record.push_u64_le(key.len())
+    record.push_u64_le(row.len())
+    record.push_bytes(key)
+    record.push_bytes(row)
+    stream.push_bytes(record.view_of())
+    stream.push_bytes(std.crypto.sha256(record.view_of()))
+    stream.push_bytes(b"\x02")
+    stream.push_u64_le(1)
+    stream.push_u64_le(key.len() + row.len())
+    let digest = std.crypto.sha256(stream.view_of())
+    stream.push_bytes(digest)
+    move stream
+}
+
+test "bind verified media to stream transcript and active namespace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let root = tmp.path()
+        let disk = Identity { host: "host:21", original_host: .None, scope: digest("scope"),
+            storage_id: digest("device"), replica: "r" }
+        let r = Reference { host: "host:21", storage_id: disk.storage_id.clone(), allocation: "x",
+            sha256: digest("test"), byte_count: 4 }
+        test_write("$root/data-${digest(std.json.encode(r))}", "test")?
+        let blob = Blob { host: .Some("host:21"), storage_id: disk.storage_id.clone(), allocation: "x",
+            sha256: r.sha256.clone(), byte_count: 4, replicas: .Some([
+                Location { host: .None, storage_id: digest("second") },
+                Location { host: .None, storage_id: digest("third") },
+            ]) }
+        let group = Assets { sha256: digest("test"), files: [Asset { name: "content", blob }] }
+        let row = Row { document: false, body: std.json.encode(group) }
+        let bytes = test_stream(std.json.encode(row))
+        test_write("$root/export", bytes.view_of())?
+        let fd = std.sys.Fs.open("$root/export", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert check(fd, root, disk, "active")?.starts_with("assets=1 files=1 bytes=4 stream=")
+        assert (try check(fd, root, disk, "retired")).is_err()
+        bytes.push_bytes(b"\x00")
+        test_write("$root/bad", bytes.view_of())?
+        let bad = std.sys.Fs.open("$root/bad", .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move bad)
+        assert (try check(bad, root, disk, "active")).is_err()
+    }
+}

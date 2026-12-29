@@ -1,0 +1,103 @@
+namespace activate
+
+// Private test cut points model a process dying without another mutation.
+@derive(std.Eq, Copy)
+enum Stop { None, Staged, Intent, Exchanged, Synced, Recorded }
+
+fn barrier(stop: Stop, here: Stop) fails { std.sys.IoError } {
+    require(stop != here, "interrupted")?
+}
+
+fn marker(t: Transition, source: std.sys.Stat, target: std.sys.Stat, phase: str) -> str {
+    let body = "indra-kv-v1 $phase ${t.sibling} ${source.dev} ${source.inode} ${target.inode} ${t.source} ${t.target} ${t.stream}\n"
+    "$body${std.enc.hex_32(std.crypto.sha256(body))}\n"
+}
+
+fn matches(path: str, expected: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return false }
+    let st = std.sys.Fs.lstat(path)?
+    require(st.kind == .File && st.len == expected.len(), "invalid marker $path")?
+    let bytes = std.sys.Fs.read(path)?
+    require(bytes == std.bytes.of_str(expected), "marker mismatch $path")?
+    true
+}
+
+// Publish a synced, immutable intent. Never replace a conflicting transition.
+fn publish(root: str, path: str, payload: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    {
+        let (tmp, fd) = std.sys.AtomicFile.create(path, 384)?.into_parts()
+        defer { std.sys.Fs.remove_os(tmp) ?? () }
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, payload)?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.link_os(tmp, std.path.OsPath.from_str(path))?
+    }
+    sync_dir(root)?
+}
+
+fn transition(t: Transition, restore: bool, stop: Stop) needs { std.sys.Fs } fails { std.sys.IoError } {
+    validate(t)?
+    let root = t.root.clone()
+    let parent = std.sys.Fs.lstat(root)?
+    require(parent.kind == .Dir, root)?
+    let lock = std.sys.Fs.open("$root/lock", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_lock("$root/lock", lock)?
+    let a = "$root/state.kv"
+    let b = "$root/${t.sibling}"
+    let active = std.sys.Fs.lstat(a)?
+    let other = std.sys.Fs.lstat(b)?
+    // Indra refuses to open a replica directory accessible to group or other.
+    require((active.mode & 63) == 0 && (other.mode & 63) == 0, "generation directories must be private")?
+    require(active.kind == .Dir && other.kind == .Dir && active.dev == parent.dev && other.dev == parent.dev &&
+        active.inode != 0 && other.inode != 0 && active.inode != other.inode, "invalid generation directories")?
+    let first = std.sys.Fs.open("$a/LOCK", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move first)
+    check_lock("$a/LOCK", first)?
+    let second = std.sys.Fs.open("$b/LOCK", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move second)
+    check_lock("$b/LOCK", second)?
+    let live = inventory(a, true)?
+    let staged = inventory(b, true)?
+    let switched = live == t.target && staged == t.source
+    require(switched || (live == t.source && staged == t.target), "generation changed or unverified")?
+    let source = if switched { other } else { active }
+    let target = if switched { active } else { other }
+    sync_dir(root)?
+    barrier(stop, .Staged)?
+    let base = "$root/.indra-kv-${t.sibling}"
+    let intent = marker(t, source, target, "apply")
+    let done = marker(t, source, target, "applied")
+    let reverse = marker(t, source, target, "restore")
+    let reverted = marker(t, source, target, "restored")
+    let started = matches("$base.intent", intent)?
+    let applied = matches("$base.applied", done)?
+    let reversing = matches("$base.reverse", reverse)?
+    let restored = matches("$base.restored", reverted)?
+    require((!switched || started) && (!applied || (started && (switched || reversing))) &&
+        (!reversing || (applied && restore)) && (!restored || (reversing && !switched)), "ambiguous generation state")?
+    if restore {
+        require(applied, "finish activation recovery before restoring")?
+        if !reversing { publish(root, "$base.reverse", reverse)? }
+    } else if !started {
+        publish(root, "$base.intent", intent)?
+    }
+    barrier(stop, .Intent)?
+    require(std.sys.Fs.lstat(a)? == active && std.sys.Fs.lstat(b)? == other, "generation directories changed")?
+    if switched == restore {
+        std.sys.Fs.exchange(a, b)?
+        barrier(stop, .Exchanged)?
+    }
+    sync_dir(root)?
+    barrier(stop, .Synced)?
+    let expected = if restore { source } else { target }
+    let retained = if restore { target } else { source }
+    require(std.sys.Fs.lstat(a)?.file_id() == expected.file_id() && std.sys.Fs.lstat(b)?.file_id() == retained.file_id(),
+        "exchange verification failed")?
+    if restore {
+        if !restored { publish(root, "$base.restored", reverted)? }
+    } else if !applied {
+        publish(root, "$base.applied", done)?
+    }
+    barrier(stop, .Recorded)?
+}

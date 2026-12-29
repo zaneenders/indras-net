@@ -1,0 +1,1 @@
+Package { name: "checkmedia", src: "src", entry: "checkmedia.main" }

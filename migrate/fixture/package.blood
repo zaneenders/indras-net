@@ -1,0 +1,7 @@
+Package {
+    name: "kvfixture"
+    src: "src"
+    entry: "kvfixture.main"
+    deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

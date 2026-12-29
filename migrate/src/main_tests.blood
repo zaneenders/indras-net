@@ -1,0 +1,117 @@
+namespace kvmove
+
+test "forward stream preserves live binary data and rejects altered input" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let base = tmp.path()
+        let source = "$base/from"
+        let target = "$base/to"
+        let out = "$base/export"
+        let meta = "$base/metadata"
+        std.sys.Fs.write(meta, std.bytes.of_str("known release"))?
+        {
+            let db = kv.KvDb.open(source)?
+            defer kv.KvDb.close(move db)?
+            db.put("!", "indras-net/replica/3")?
+            db.put("remove", "gone")?
+            db.put("H", "prior")?
+            db.flush()?
+            db.delete("remove")?
+            db.put("H", "after")?
+            db.put("empty", "")?
+            db.put(b"\x00\xff", Vec.filled<u8>(262144, 0xafu8))?
+        }
+        let receipt = run("export", source, out, meta)?
+        assert run("import", target, out, meta)? == receipt
+        assert run("verify", target, out, meta)? == receipt
+        assert try { let _ = run("import", target, out, meta)?; false } catch { std.sys.IoError { kind, .. } => kind == .Invalid, e => fail e }
+        assert try { let _ = run("export", source, out, meta)?; false } catch { std.sys.IoError { kind, .. } => kind == .Invalid, e => fail e }
+        assert try { let _ = run("verify", "$base/missing", out, meta)?; false } catch { std.sys.IoError { kind, .. } => kind == .Invalid, e => fail e }
+        let bytes = std.sys.Fs.read(out)?
+        bytes[bytes.len() - 1] ^= 1
+        std.sys.Fs.write(out, bytes)?
+        assert try { let _ = run("import", "$base/bad", out, meta)?; false } catch { std.sys.IoError { kind, .. } => kind == .Invalid, e => fail e }
+        assert try { let _ = run("verify", target, out, meta)?; false } catch { std.sys.IoError { kind, .. } => kind == .Invalid, e => fail e }
+    }
+}
+
+test "stream rejects provenance, version, count, record, truncation and EOF discrepancies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let base = tmp.path()
+        let source = "$base/source"
+        let out = "$base/export"
+        let meta = "$base/metadata"
+        std.sys.Fs.write(meta, std.bytes.of_str("v3"))?
+        {
+            let db = kv.KvDb.open(source)?
+            defer kv.KvDb.close(move db)?
+            db.put("!", "indras-net/replica/3")?
+            db.put("H", "head")?
+        }
+        let _ = run("export", source, out, meta)?
+        let bytes = std.sys.Fs.read(out)?
+        let offsets: Vec<u64> = [0, 8, 12, 16, 18, 19, 27, 36, bytes.len() - 48, bytes.len() - 40]
+        for offset in offsets {
+            let changed = bytes.clone()
+            changed[offset] ^= 1
+            std.sys.Fs.write(out, changed)?
+            assert try { let _ = run("verify", source, out, meta)?; false } catch {
+                std.sys.IoError { kind, .. } => kind == .Invalid,
+                e => fail e,
+            }
+        }
+        let extra = bytes.clone()
+        extra.push(0)
+        std.sys.Fs.write(out, extra)?
+        assert try { let _ = run("verify", source, out, meta)?; false } catch {
+            std.sys.IoError { kind, .. } => kind == .Invalid,
+            e => fail e,
+        }
+        std.sys.Fs.write(out, [])?
+        assert try { let _ = run("verify", source, out, meta)?; false } catch {
+            std.sys.IoError { .. } => true,
+            e => fail e,
+        }
+    }
+}
+
+test "logical verification rejects extra and changed records" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let base = tmp.path()
+        let source = "$base/source"
+        let out = "$base/export"
+        let meta = "$base/metadata"
+        std.sys.Fs.write(meta, std.bytes.of_str("v3"))?
+        {
+            let db = kv.KvDb.open(source)?
+            defer kv.KvDb.close(move db)?
+            db.put("!", "indras-net/replica/3")?
+            db.put("H", "head")?
+        }
+        let _ = run("export", source, out, meta)?
+        {
+            let db = kv.KvDb.open(source)?
+            defer kv.KvDb.close(move db)?
+            db.put("a", "extra")?
+        }
+        assert try { let _ = run("verify", source, out, meta)?; false } catch {
+            std.sys.IoError { path, .. } => path == "ordered scan differs",
+            e => fail e,
+        }
+        {
+            let db = kv.KvDb.open(source)?
+            defer kv.KvDb.close(move db)?
+            db.delete("a")?
+            db.put("H", "other")?
+        }
+        assert try { let _ = run("verify", source, out, meta)?; false } catch {
+            std.sys.IoError { path, .. } => path == "point lookup mismatch",
+            e => fail e,
+        }
+    }
+}

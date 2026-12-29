@@ -1,0 +1,32 @@
+namespace indra
+
+// Build this file in a disposable copy of src with the matching Indra release.
+// Rehearse recovery without serving, sending messages or opening owned storage.
+pub fn check_copy(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() != 2 { return 2 }
+    let dir = args[1]
+    try {
+        let c = std.json.decode<Config>(std.sys.Fs.read_text(args[0])?)?
+        if c.client || !dir.starts_with("/") || !dir.ends_with("/rehearsal") ||
+            std.sys.Fs.resolve(dir)? != dir || std.sys.Fs.resolve(c.directory)? == dir ||
+            !std.sys.Fs.exists("$dir/state.kv/CURRENT")? { return 2 }
+        let lock = std.sys.Fs.open("$dir/lock", .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        c.directory = dir.clone()
+        let n = new_node(c, "", 0)
+        provide { DiskReplica("$dir/state.kv") } {
+            let reply = recover(mut n)?
+            if !reply.ok || n.applied != n.raft.commit {
+                std.sys.Stdio.eprintln("recovery failed: ${reply.body}")
+                return 1
+            }
+            std.sys.Stdio.write_out("recovered commit=${n.applied}\n")?
+            0u8
+        }
+    } catch {
+        std.json.Bad { .. } => 1u8,
+        std.Malformed { .. } => 1u8,
+        _ => ?,
+    }
+}

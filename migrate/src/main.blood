@@ -1,0 +1,233 @@
+namespace kvmove
+
+// This command operates solely on private working copies. KV opens may replay WAL.
+priv const MAGIC: str = "INDRAKV1"
+priv const MAX_VALUE: u64 = 67108864
+priv const MAX_STREAM: u64 = 1099511627776
+
+priv struct Stream {
+    hash: std.crypto.Sha256,
+    count: u64,
+    bytes: u64,
+    last: Vec<u8>,
+}
+
+priv fn stream() -> Stream {
+    Stream { hash: std.crypto.Sha256.new(), count: 0, bytes: 0, last: [] }
+}
+
+priv fn invalid(reason: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: reason.clone() }
+}
+
+priv fn header(meta: [u8]) -> Vec<u8> {
+    let h = Vec.filled<u8>(16, 0)
+    std.bytes.store_u32_le(mut h.items, 8, 1)
+    std.bytes.store_u32_le(mut h.items, 12, meta.len.to_u32())
+    for i in 0u64..8u64 { h[i] = std.bytes.of_str(MAGIC)[i] }
+    h.push_bytes(meta)
+    move h
+}
+
+priv fn frame(tag: u8, a: u64, b: u64) -> Vec<u8> {
+    let v = Vec.filled<u8>(17, 0)
+    v[0] = tag
+    std.bytes.store_u64_le(mut v.items, 1, a)
+    std.bytes.store_u64_le(mut v.items, 9, b)
+    move v
+}
+
+priv fn record(mut s: Stream, h: [u8], k: [u8], v: [u8]) -> [u8; 32] fails { std.sys.IoError } {
+    if k.len > 65535 || v.len > MAX_VALUE || s.count >= MAX_STREAM / 49 ||
+        s.bytes + k.len + v.len > MAX_STREAM { fail invalid("record exceeds migration limit") }
+    if s.count > 0 && !(std.bytes.cmp(s.last.view_of(), k) is .Less) { fail invalid("unordered key") }
+    s.last.clear()
+    s.last.push_bytes(k)
+    s.count += 1
+    s.bytes += k.len + v.len
+    let r = std.crypto.Sha256.new()
+    r.update(h)
+    r.update(k)
+    r.update(v)
+    let digest = r.finish()
+    s.hash.update(h)
+    s.hash.update(k)
+    s.hash.update(v)
+    s.hash.update(digest)
+    digest
+}
+
+priv fn check_db(mut db: kv.KvDb) needs { std.sys.Fs } fails { kv.Error } {
+    if db.stats().wal_torn_bytes != 0 { fail .Corrupt }
+    db.fsck()?
+    let .Some(owner) = db.get("!")? else { fail .Usage }
+    if !std.bytes.eq(owner, "indras-net/replica/3") { fail .Usage }
+}
+
+priv fn emit(file: std.sys.AtomicFile, mut s: Stream, key: [u8], value: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = frame(1, key.len, value.len)
+    let digest = record(mut s, h, key, value)?
+    file.write_all(h)?
+    file.write_all(key)?
+    file.write_all(value)?
+    file.write_all(digest)?
+}
+
+priv fn dump(db: kv.KvDb, file: std.sys.AtomicFile, meta: [u8]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let s = stream()
+    let start = header(meta)
+    file.write_all(start)?
+    s.hash.update(start)
+    let fault: Option<std.sys.IoError> = .None
+    let _ = db.scan_each_while(.None, .None) { key, value =>
+        if (try emit(file, mut s, key, value)) is .Err(e) {
+            fault = .Some(move e)
+            return false
+        }
+        true
+    }?
+    if fault is .Some(e) { fail e }
+    let end = frame(2, s.count, s.bytes)
+    file.write_all(end)?
+    s.hash.update(end)
+    let digest = s.hash.finish()
+    file.write_all(digest)?
+    "rows=${s.count} bytes=${s.bytes} sha256=${std.enc.hex_32(digest)}"
+}
+
+priv fn consume(mut db: kv.KvDb, fd: std.os.Fd, meta: [u8], write: bool) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let info = std.sys.Fs.stat_fd(fd)?
+    if info.kind != .File || info.len > MAX_STREAM { fail invalid("invalid stream file") }
+    let start = header(meta)
+    if start != std.sys.Fs.read_exact_at(fd, 0, start.len())? { fail invalid("header or provenance mismatch") }
+    let at = start.len()
+    let s = stream()
+    s.hash.update(start)
+    let batch = kv.WriteBatch.new()
+    let owner = false
+    loop {
+        let h = std.sys.Fs.read_exact_at(fd, at, 17)?
+        at += 17
+        let a = std.bytes.load_u64_le(h, 1)
+        let b = std.bytes.load_u64_le(h, 9)
+        if h[0] == 2 {
+            if a != s.count || b != s.bytes || at + 32 != info.len || !owner {
+                fail invalid("invalid stream trailer, ownership or length")
+            }
+            s.hash.update(h)
+            let digest = s.hash.finish()
+            if !std.bytes.eq(digest, std.sys.Fs.read_exact_at(fd, at, 32)?) ||
+                info != std.sys.Fs.stat_fd(fd)? { fail invalid("stream digest or file changed") }
+            if write && !batch.is_empty() { db.write_batch(batch)? }
+            return "rows=${s.count} bytes=${s.bytes} sha256=${std.enc.hex_32(digest)}"
+        }
+        if h[0] != 1 || a > 65535 || b > MAX_VALUE || at + a + b + 32 > info.len {
+            fail invalid("invalid record frame")
+        }
+        let key = std.sys.Fs.read_exact_at(fd, at, a)?
+        let value = std.sys.Fs.read_exact_at(fd, at + a, b)?
+        let digest = record(mut s, h, key, value)?
+        if !std.bytes.eq(digest, std.sys.Fs.read_exact_at(fd, at + a + b, 32)?) {
+            fail invalid("record digest")
+        }
+        at += a + b + 32
+        if std.bytes.eq(key, "!") { owner = std.bytes.eq(value, "indras-net/replica/3") }
+        if write {
+            batch.put(key, value)
+            if batch.byte_len() >= 1048576 || batch.len() >= 512 {
+                db.write_batch(batch)?
+                batch.clear()
+            }
+        } else {
+            let .Some(found) = db.get(key)? else { fail invalid("missing point lookup") }
+            if found != value { fail invalid("point lookup mismatch") }
+        }
+    }
+}
+
+priv fn compare(db: kv.KvDb, fd: std.os.Fd, meta: [u8])
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let at = header(meta).len()
+    let ok = true
+    let _ = db.scan_each_while(.None, .None) { key, value =>
+        let .Ok(h) = try std.sys.Fs.read_exact_at(fd, at, 17) else { ok = false; return false }
+        if h != frame(1, key.len, value.len) { ok = false; return false }
+        at += 17
+        let .Ok(k) = try std.sys.Fs.read_exact_at(fd, at, key.len) else { ok = false; return false }
+        let .Ok(v) = try std.sys.Fs.read_exact_at(fd, at + key.len, value.len) else { ok = false; return false }
+        at += key.len + value.len + 32
+        ok = std.bytes.eq(k, key) && std.bytes.eq(v, value)
+        ok
+    }?
+    if !ok || at + 49 != std.sys.Fs.stat_fd(fd)?.len { fail invalid("ordered scan differs") }
+}
+
+priv fn restore(path: str, fd: std.os.Fd, meta: [u8]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    if std.sys.Fs.exists(path)? { fail invalid("import needs a fresh staging path") }
+    std.sys.Fs.create_dir_mode(path, 448)?
+    let db = kv.KvDb.open(path)?
+    defer kv.KvDb.close(move db)?
+    let summary = consume(mut db, fd, meta, true)?
+    db.flush()?
+    check_db(mut db)?
+    move summary
+}
+
+priv fn inspect(path: str, fd: std.os.Fd, meta: [u8]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let db = kv.KvDb.open_with(path, kv.Config { verify_on_open: .Full })?
+    defer kv.KvDb.close(move db)?
+    check_db(mut db)?
+    let summary = consume(mut db, fd, meta, false)?
+    compare(db, fd, meta)?
+    move summary
+}
+
+priv fn publish(path: str, out: str, meta: [u8]) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    if std.sys.Fs.exists(out)? { fail invalid("export already exists") }
+    let db = kv.KvDb.open_with(path, kv.Config { verify_on_open: .Full })?
+    defer kv.KvDb.close(move db)?
+    check_db(mut db)?
+    let file = std.sys.AtomicFile.create(out, 384)?
+    let summary = try { dump(db, file, meta)? } catch {
+        std.sys.IoError { kind, path: p } => { file.abort(); fail std.sys.IoError { kind, path: p } },
+        e => { file.abort(); fail e },
+    }
+    file.commit_durable(.Stable)?
+    move summary
+}
+
+priv fn run(mode: str, path: str, out: str, provenance: str) -> str
+    needs { std.sys.Fs } fails { std.sys.IoError, kv.Error } {
+    let meta = std.sys.Fs.read_regular_bounded_nofollow(provenance, 65536)?
+    if meta.len() == 0 { fail invalid("empty provenance") }
+    if mode != "import" && !std.sys.Fs.exists(std.path.join(path, "CURRENT"))? { fail invalid("missing CURRENT") }
+    if mode == "export" { return publish(path, out, meta.view_of())? }
+    let fd = std.sys.Fs.open(out, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if mode == "verify" { return inspect(path, fd, meta.view_of())? }
+    if mode != "import" { fail invalid("unknown operation") }
+    let expected = restore(path, fd, meta.view_of())?
+    if inspect(path, fd, meta.view_of())? != expected { fail invalid("reopened database mismatch") }
+    move expected
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env }
+    fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() != 4 {
+        std.sys.Stdio.eprintln("Usage: kvmove export|import|verify PRIVATE_DB STREAM PROVENANCE")
+        return 2
+    }
+    let result = try { run(args[0], args[1], args[2], args[3])? } catch {
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path (${std.text.show(kind)})"); return 1 },
+        e => { std.sys.Stdio.eprintln(std.text.show(e)); return 1 },
+    }
+    std.sys.Stdio.write_out("$result\n")?
+    0
+}

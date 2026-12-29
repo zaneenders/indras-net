@@ -1,0 +1,106 @@
+namespace activate
+
+// The coordinator supplies verified generation and logical export digests. This tool
+// binds them to physical directories under the same lock used by the replica.
+struct Transition { root: str, sibling: str, source: str, target: str, stream: str }
+
+fn require(ok: bool, detail: str) fails { std.sys.IoError } {
+    if !ok { fail std.sys.IoError { kind: .Invalid, path: detail.clone() } }
+}
+
+fn check_lock(path: str, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    let st = std.sys.Fs.stat_fd(fd)?
+    require(st.kind == .File && st.nlink == 1 && st.file_id().is_some() && std.sys.Fs.lstat(path)? == st, path)?
+}
+
+fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+fn add_file(mut digest: std.crypto.Sha256, path: str, name: str, sync: bool)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.lstat(path)?
+    require(before.kind == .File && before.nlink == 1 && before.len <= 1099511627776, path)?
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    require(std.sys.Fs.stat_fd(fd)? == before, path)?
+    let chunk = std.bytes.Bytes.with_capacity(1048576)
+    chunk.push_u64_le(name.len())
+    chunk.push_str(name)
+    chunk.push_u64_le(before.len)
+    digest.update(chunk)
+    let at = 0u64
+    while at < before.len {
+        chunk.clear()
+        let n = std.sys.Fs.read_at(fd, at, std.num.min(1048576u64, before.len - at), mut chunk)?
+        require(n > 0, path)?
+        digest.update(chunk)
+        at += n
+    }
+    if sync { std.sys.Fs.sync(fd, .Stable)? }
+    require(std.sys.Fs.lstat(path)? == before, "file changed: $path")?
+}
+
+fn inventory(dir: str, sync: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before = std.sys.Fs.lstat(dir)?
+    require(before.kind == .Dir, dir)?
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list(dir)? {
+        require(names.len() < 100000 && entry.kind == .File, "$dir/${entry.name}")?
+        names.push(entry.name.clone())
+    }
+    require(names.contains("LOCK") && names.contains("CURRENT"), "missing LOCK or CURRENT in $dir")?
+    names.sort()
+    let digest = std.crypto.Sha256.new()
+    digest.update(b"indra-kv-inventory-v1")
+    for name in names { add_file(mut digest, std.path.join(dir, name), name, sync)? }
+    if sync { sync_dir(dir)? }
+    require(std.sys.Fs.lstat(dir)? == before, "directory changed: $dir")?
+    std.enc.hex_32(digest.finish())
+}
+
+fn fingerprint(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.open("$dir/LOCK", .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    check_lock("$dir/LOCK", lock)?
+    inventory(dir, false)?
+}
+
+fn valid_hash(s: str) -> bool { s.len() == 64 && std.enc.is_lower_hex(s) }
+
+fn validate(t: Transition) fails { std.sys.IoError } {
+    require(valid_hash(t.source) && valid_hash(t.target) && valid_hash(t.stream) && t.source != t.target, "invalid digests")?
+    require(!t.sibling.is_empty() && t.sibling.len() <= 128 && t.sibling != "state.kv" && !t.sibling.starts_with("."), "invalid sibling")?
+    for c in t.sibling.chars() {
+        require((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95, "invalid sibling name")?
+    }
+}
+
+fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() == 2 && args[0] == "fingerprint" {
+        let hash = fingerprint(args[1])?
+        std.sys.Stdio.write_out("$hash\n")?
+        return
+    }
+    require(args.len() == 6 && (args[0] == "apply" || args[0] == "restore"),
+        "usage: fingerprint DB_DIR | apply|restore REPLICA_DIR SIBLING_NAME SOURCE_SHA TARGET_SHA EXPORT_SHA")?
+    let t = Transition {
+        root: args[1].clone(), sibling: args[2].clone(), source: args[3].clone(), target: args[4].clone(), stream: args[5].clone(),
+    }
+    let restore = args[0] == "restore"
+    transition(t, restore, .None)?
+    std.sys.Stdio.write_out(if restore { "source active\n" } else { "target active\n" })?
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    try {
+        command(std.os.args())?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("activation failed: $kind $path")
+            1u8
+        }
+    }
+}

@@ -1,0 +1,1 @@
+Package { name: "kvprobe", src: "src", entry: "kvprobe.main", ffi: Ffi {} }

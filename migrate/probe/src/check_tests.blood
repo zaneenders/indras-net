@@ -1,0 +1,78 @@
+namespace kvprobe
+
+priv fn segment() -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_le(0x32573242)
+    bytes.push_u16_le(3)
+    bytes.push_u16_le(65535)
+    bytes.push_u32_le(1)
+    bytes.push_u32_le(0)
+    bytes.push_u64_le(10)
+    let crc = std.hash.xxh64(bytes.view_of(), 0)
+    bytes.push_u64_le(crc)
+    bytes
+}
+
+test "preflight rejects wrong WAL identity, sequence, damaged header and torn tails" {
+    let b = segment()
+    assert wal(b.view_of(), 1, 10)? == 10
+    assert (try wal(b.view_of(), 1, 11)).is_err()
+    assert (try wal(b.view_of(), 2, 10)).is_err()
+    b.push_byte(0)
+    assert (try wal(b.view_of(), 1, 10)).is_err()
+    { let slice = b.slice_mut(0, 0 + 1); slice[0] = 0 }
+    assert (try wal(b.view_range(0, 32), 1, 10)).is_err()
+}
+
+test "preflight checks WAL frame length, count, sequence, checksum, and operation encoding" {
+    let f = std.bytes.Bytes.new()
+    f.push_u32_le(0x32573242)
+    f.push_u16_le(3)
+    f.push_u16_le(0)
+    f.push_u64_le(10)
+    f.push_u64_le(10)
+    f.push_u32_le(1)
+    let head_crc = (std.hash.xxh64(f.view_of(), 0) & 0xffffffff).to_u32()
+    f.push_u32_le(head_crc)
+    f.push_byte(2)
+    f.push_u32_le(1)
+    f.push_u32_le(0)
+    f.push_byte(1)
+    let tag = std.hash.xxh64(f.view_of(), 0)
+    f.push_u64_le(tag)
+    assert wal_frames(f.view_of(), 10)? == 11
+    assert (try wal_frames(f.view_of(), 11)).is_err()
+    assert (try wal_frames(f.view_range(0, 49), 10)).is_err()
+    assert (try wal_body(f.view_range(32, 42), 2)).is_err()
+    { let slice = f.slice_mut(41, 41 + 1); slice[0] = 2 }
+    assert (try wal_frames(f.view_of(), 10)).is_err()
+    { let slice = f.slice_mut(32, 32 + 1); slice[0] = 3 }
+    assert (try wal_body(f.view_range(32, 42), 1)).is_err()
+}
+
+priv fn footer(version: u32) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(0x0031305453533242)
+    bytes.push_u32_le(version)
+    while bytes.len() < 64 { bytes.push_byte(0) }
+    let crc = std.hash.xxh64(bytes.view_of(), 0)
+    bytes.push_u64_le(crc)
+    let digest = std.hash.blake3_derive_key("blood.kv.sst.v1", bytes.view_of())
+    bytes.push_bytes(digest)
+    bytes
+}
+
+test "preflight distinguishes unknown SST version with valid footer from checksum damage" {
+    provide { std.sys.Host } {
+        let data = footer(5)
+        let meta = std.bytes.Bytes.new()
+        meta.push_u32_le(2)
+        meta.push_byte(0)
+        meta.push_u64_le(104)
+        while meta.len() < 45 { meta.push_byte(0) }
+        meta.push_bytes(data.view_range(72,104))
+        assert (try table(data.view_of(), meta.view_of(), 4)) is .Err(.Unsupported)
+        { let slice = data.slice_mut(8, 8 + 1); slice[0] = 4 }
+        assert (try table(data.view_of(), meta.view_of(), 4)) is .Err(.Corrupt)
+    }
+}
