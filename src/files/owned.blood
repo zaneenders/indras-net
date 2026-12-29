@@ -16,7 +16,7 @@ priv const OWNED_MISSING: str = "owned blob missing"
 priv const OWNED_CORRUPT: str = "owned blob integrity mismatch"
 
 priv fn valid_owned(r: OwnedBlobRef) -> bool {
-    valid_contact(r.host) && file_id(r.storage_id) && file_id(r.sha256) &&
+    (r.host == storage_handle(r.storage_id) || valid_contact(r.host)) && file_id(r.storage_id) && file_id(r.sha256) &&
         r.byte_count <= FILE_LIMIT && !r.allocation.is_empty() && r.allocation.len() <= 128
 }
 
@@ -37,7 +37,11 @@ priv fn serve_owned(blob: str, host: str, mut uploads: OwnedTransfers, a: Vec<st
     let .Ok(r) = try std.json.decode<OwnedBlobRef>(a[3]) else { return failure(OWNED_INVALID) }
     if !valid_owned(r) || r.host != host { return failure(OWNED_INVALID) }
     if r.storage_id != id.storage_id { return failure(OWNED_STORAGE) }
-    let key = owned_key(r)
+    // Legacy file names include the original address. Reuse it forever,
+    // including for release markers and resumed transfers after handoff.
+    let key = if id.original_host is .Some(original) {
+        owned_key(OwnedBlobRef { host: original.clone(), ..r.clone() })
+    } else { owned_key(r) }
     let path = std.path.join(root, "data-$key")
     let now = std.sys.Clock.now()
 

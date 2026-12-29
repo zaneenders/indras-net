@@ -1,16 +1,18 @@
 namespace indra
 
 priv fn allocate_object(ref: ObjectRef) -> ObjectPlacement needs { Blobs } fails { ObjectError } {
-    let peers = try { Blobs.storage_peers()? } catch { e => fail ObjectError.State(e) }
-    let locations: Vec<OwnedBlobRef> = []
-    let seen = Set.new<str>()
-    for host in peers {
-        if !seen.insert(host.clone()) { continue }
-        let result = try Blobs.owned_reference(host, ref.version, ref.sha256, ref.byte_count)
-        if result is .Ok(location) { locations.push(location.clone()) }
-        if locations.len() == ref.copies { return ObjectPlacement { ref: ref.clone(), locations } }
+    let handles = try { Blobs.placement(ref.copies)? } catch {
+        OwnedBlobError.Unavailable { .. } => fail ObjectError.InsufficientReplicas,
+        e => fail ObjectError.Blob(e),
     }
-    fail .InsufficientReplicas
+    let locations: Vec<OwnedBlobRef> = []
+    for handle in handles {
+        let r = try { Blobs.owned_reference(handle, ref.version, ref.sha256, ref.byte_count)? } catch {
+            e => fail ObjectError.Blob(e)
+        }
+        locations.push(move r)
+    }
+    ObjectPlacement { ref: ref.clone(), locations }
 }
 
 priv enum ObjectUpload {

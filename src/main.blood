@@ -47,6 +47,9 @@ priv fn run(args: Vec<str>) -> Reply
     if cmd[0] == "--help" || (cmd.len() == 2 && cmd[1] == "--help") ||
         (cmd[0] == "worker" && worker_help(cmd)) { return success(usage()) }
     if cmd[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
+    if cmd == ["demo", "--check-handoff"] {
+        return demo_handoff() ?? failure("handoff check failed")
+    }
     if cmd[0] == "demo" { return demo(cmd.contains("--check"))? }
     if !endpoint.is_empty() {
         let .Some(id) = identify(endpoint) else { return failure("unknown endpoint") }
@@ -57,6 +60,20 @@ priv fn run(args: Vec<str>) -> Reply
     if !valid_config(config, path) { return failure("invalid config at $path") }
     if cmd[0] == "config" && (cmd.get(1) ?? "") == "check" { return success(std.json.encode(config)) }
     if cmd[0] == "configure" { return configure(path, mut config, cmd)? }
+    if cmd == ["storage", "identity"] {
+        if config.blob.is_empty() { return failure("no blob directory configured") }
+        let id = owned_identity(owned_root(config.blob))?
+        if id.scope != binding(config) || id.replica != config.replica || id.host != config.peer {
+            return failure(OWNED_STORAGE)
+        }
+        return success(id.storage_id)
+    }
+    if cmd.len() == 6 && cmd[0] == "storage" && cmd[1] == "handoff" &&
+        cmd[2] == "--from-config" && cmd[4] == "--storage-id" {
+        let old = std.json.decode<Config>(std.sys.Fs.read_text(cmd[3])?)?
+        if !valid_config(old, cmd[3]) { return failure("invalid original storage config") }
+        return handoff_owned(old, config, cmd[5])?
+    }
     if cmd == ["storage", "compact"] { return compact_projection(config)? }
     if cmd[0] == "daemon" {
         let options = try { daemon_options(cmd)? } catch { e => return failure(e.reason) }

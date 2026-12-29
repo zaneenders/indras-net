@@ -37,6 +37,8 @@ blood test src/verification
 blood bench --samples 10
 # Check cluster failover, application reads, replicated objects, jobs and retries.
 ./indra demo --check
+# Replace a voter on another loopback IP and verify every original media copy.
+./indra demo --check-handoff
 # Run the workspace through Remote and resume a saved job after daemon restart.
 blood run workspace.main -- ./indra
 # Stream 4 GiB plus one byte through the application socket. Allow 9 GiB of quota in TMPDIR.
@@ -87,6 +89,21 @@ mkdir -p -m 700 "$HOME/.local/state/indra-blood/run"
 ./indra store drop-node 127.0.0.1:7332 --request-id remove-beta
 # Compact and verify the local KV database with its daemon stopped.
 ./indra storage compact
+```
+
+## Move owned storage to a replacement voter
+
+```sh
+# Record the original disk ID before stopping the old daemon.
+disk=$(./indra storage identity --config "$old_config")
+# Initialize a fresh join replica with a new address, separate Raft directory and the same blob directory.
+./indra init --config "$new_config" --replica-startup join --bootstrap-node "$survivor" --store-id "$store" --replica-directory "$new_directory" --listen-host "$new_ip" --port "$port" --blob-directory "$blobs"
+# With both storage daemons stopped, transfer ownership without rewriting data files.
+./indra storage handoff --from-config "$old_config" --storage-id "$disk" --config "$new_config"
+# Start the replacement with the updated private-network allowlist.
+./indra daemon --config "$new_config" --accept-from "$allowed_ips"
+# Replace the original voter from a surviving cluster member.
+./indra store add-node "$new_ip:$port" --replace "$old_ip:$port" --request-id "$request_id" --endpoint "$survivor"
 ```
 
 ## Blood Raft integration

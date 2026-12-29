@@ -45,7 +45,11 @@ test "objects: verified replica fallback and streaming repair after data loss" {
             let original = Objects.put("one", source, 2, .Id("pair"))?
             let .Some(item) = object_current(object_root("photos")?, object_key("one")?)? else { assert false; return }
             assert item.locations.len() == 2 && item.locations[0].host != item.locations[1].host
-            let path = dir.join("one/blobs/.owned/data-${owned_key(item.locations[0])}")?
+            let r = item.locations[0]
+            assert r.host == storage_handle(r.storage_id)
+            let owner = if storage_identity(first.peer)? == r.storage_id { first.clone() } else { second.clone() }
+            let wire = OwnedBlobRef { host: owner.peer.clone(), ..r.clone() }
+            let path = std.path.join(owner.directory, "blobs/.owned/data-${owned_key(wire)}")
             std.sys.Fs.remove(path)?
             assert Objects.get("one", output, FILE_LIMIT)? == original
             assert file_info(output, "")?.sha256 == original.sha256

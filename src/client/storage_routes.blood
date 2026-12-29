@@ -1,0 +1,61 @@
+namespace indra
+
+// Stable references retain the original storage identity. A host is only
+// a routing hint on legacy rows, never permission to use another disk.
+pub fn storage_handle(storage_id: str) -> str { "storage:$storage_id" }
+
+priv fn storage_identity(host: str) -> str needs { Blobs } fails { OwnedBlobError } {
+    if !valid_contact(host) { fail .InvalidReference }
+    let id = owned_response(Blobs.blob_request(host, ["files", "owned", "identity"]))?
+    if !file_id(id) { fail .InvalidResponse }
+    id
+}
+
+priv fn storage_targets() -> Vec<str> needs { Blobs } fails { OwnedBlobError } {
+    let .Ok(peers) = try Blobs.storage_peers() else { fail .Unavailable("storage discovery unavailable") }
+    if peers.len() > DISCOVERY_LIMIT { fail .InvalidResponse }
+    move peers
+}
+
+pub fn Blobs.placement(copies: u64) -> Vec<str> needs { Blobs } fails { OwnedBlobError } {
+    if copies == 0 || copies > OBJECT_MAX_COPIES { fail .InvalidReference }
+    let handles: Vec<str> = []
+    let seen = Set.new<str>()
+    for peer in storage_targets()? {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let .Ok(id) = try storage_identity(peer) else { continue }
+        if seen.insert(id.clone()) { handles.push(storage_handle(id)) }
+        if handles.len() == copies {
+            handles.sort()
+            return move handles
+        }
+    }
+    fail .Unavailable("insufficient distinct storage replicas")
+}
+
+// The wire protocol still uses concrete endpoints, including for older
+// servers. Every operation checks storage_id again at the destination.
+priv fn at_storage(r: OwnedBlobRef, host: str, args: Vec<str>) -> Reply needs { Blobs } {
+    if host == r.host { return Blobs.blob_request(host, args) }
+    let routed = args.clone()
+    routed[3] = std.json.encode(OwnedBlobRef { host: host.clone(), ..r.clone() })
+    Blobs.blob_request(host, routed)
+}
+
+priv fn owned_request(r: OwnedBlobRef, args: Vec<str>) -> Reply needs { Blobs } {
+    let hint = Blobs.storage_hint(r.storage_id) ?? r.host
+    let last = failure("storage replica unavailable")
+    if valid_contact(hint) {
+        last = at_storage(r, hint, args)
+        if last.ok || !(last.body == OWNED_STORAGE || last.body == "unknown cluster member" ||
+            last.body == "file service disabled" || transient_response(last.body)) { return last }
+    }
+    let .Ok(peers) = try storage_targets() else { return last }
+    for peer in peers {
+        if std.tasks.scope_cancelled() { return last }
+        if peer == hint { continue }
+        let .Ok(id) = try storage_identity(peer) else { continue }
+        if id == r.storage_id { return at_storage(r, peer, args) }
+    }
+    last
+}

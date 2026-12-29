@@ -66,6 +66,7 @@ pub shareable service Cluster {
 }
 
 pub shareable service Blobs {
+    priv fn storage_hint(_id: str) -> Option<str> { .None }
     priv fn storage_peers() -> Vec<str> fails { StateError }
     priv fn catalog_request(args: Vec<str>) -> Reply
     priv fn blob_request(host: str, args: Vec<str>) -> Reply
@@ -78,10 +79,13 @@ pub shareable service Blobs {
 
     // Persist this reference with the upload intent before sending any data.
     fn owned_reference(host: str, allocation: str, sha256: str, byte_count: u64) -> OwnedBlobRef fails { OwnedBlobError } {
-        if !valid_contact(host) || allocation.is_empty() || allocation.len() > 128 ||
+        if host.len() > 72 || allocation.is_empty() || allocation.len() > 128 ||
             !file_id(sha256) || byte_count > FILE_LIMIT { fail .InvalidReference }
-        let storage_id = owned_response(Blobs.blob_request(host, ["files", "owned", "identity"]))?
-        if !file_id(storage_id) { fail .InvalidResponse }
+        let storage_id = if host.starts_with("storage:") {
+            let id = host[8..host.len()].clone()
+            if !file_id(id) { fail OwnedBlobError.InvalidReference }
+            id
+        } else { storage_identity(host)? }
         OwnedBlobRef {
             host: host.clone(), storage_id, allocation: allocation.clone(), sha256: sha256.clone(), byte_count,
         }
@@ -91,7 +95,7 @@ pub shareable service Blobs {
     fn owned_present(r: OwnedBlobRef) -> bool fails { OwnedBlobError } {
         if !valid_owned(r) { fail .InvalidReference }
         let encoded = std.json.encode(r)
-        let reply = Blobs.blob_request(r.host, ["files", "owned", "info", encoded.clone()])
+        let reply = owned_request(r, ["files", "owned", "info", encoded.clone()])
         if !reply.ok && reply.body == OWNED_MISSING { return false }
         if checked_owned(r, encoded, reply)? != "present" { fail .InvalidResponse }
         true
@@ -99,13 +103,15 @@ pub shareable service Blobs {
 
     fn owned_release(r: OwnedBlobRef) fails { OwnedBlobError } {
         if !valid_owned(r) { fail .InvalidReference }
-        let result = owned_response(Blobs.blob_request(r.host, ["files", "owned", "release", std.json.encode(r)]))?
+        let result = owned_response(owned_request(r, ["files", "owned", "release", std.json.encode(r)]))?
         if result != "released" { fail .InvalidResponse }
     }
 }
 
 pub layer Remote(client: Client): Store, Jobs, Blobs, Discovery, Cluster
     needs { SocketDial, std.sys.Net, std.sys.Clock } {
+    let routes: Mutex<Map<str, str>> = Mutex.new(Map.new<str, str>())
+    fn storage_hint(id: str) -> Option<str> { routes.with { table => table.get_cloned(id) } }
     fn values(keys: Vec<str>) -> Map<str, StoredValue> fails { StateError } { client.values(keys)? }
     fn snapshot(keys: Vec<str>, max_bytes: u64) -> Map<str, StoredValue> fails { StateError } {
         client.snapshot(keys, max_bytes)?
@@ -122,7 +128,16 @@ pub layer Remote(client: Client): Store, Jobs, Blobs, Discovery, Cluster
     }
     fn storage_peers() -> Vec<str> fails { StateError } { client.peers()? }
     fn catalog_request(args: Vec<str>) -> Reply { client.request(args) }
-    fn blob_request(host: str, args: Vec<str>) -> Reply { client.request_at(host, args) }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        let reply = client.request_at(host, args)
+        if reply.ok && args == ["files", "owned", "identity"] && file_id(reply.body) {
+            routes.with { mut table =>
+                if table.len() >= DISCOVERY_LIMIT { table = Map.new<str, str>() }
+                table.insert(reply.body.clone(), host.clone())
+            }
+        }
+        reply
+    }
     fn peers() -> Vec<str> fails { StateError } { client.peers()? }
     fn members() -> Vec<Member> fails { StateError } { client.discovery()? }
     fn status() -> Status fails { StateError } { client.status()? }

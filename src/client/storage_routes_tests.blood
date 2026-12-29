@@ -1,0 +1,76 @@
+namespace indra
+
+// Simulate reuse of the old address while a client still has it cached.
+priv layer MovedStorage(current: Config, stale: Config): Blobs needs { std.sys.Fs, std.sys.Clock } {
+    let transfers: Mutex<OwnedTransfers> = Mutex.new(new_owned_transfers())
+    fn storage_hint(_id: str) -> Option<str> { .Some(stale.peer.clone()) }
+    fn storage_peers() -> Vec<str> { [stale.peer.clone(), current.peer.clone()] }
+    fn catalog_request(_args: Vec<str>) -> Reply { failure("unexpected catalog request") }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        if host != current.peer && host != stale.peer { return failure("unknown cluster member") }
+        let directory = if host == current.peer { current.blob.clone() } else { stale.blob.clone() }
+        transfers.with { mut state => file_server(directory, "", host, mut state, args) }
+    }
+}
+
+test "owned handoff: stable and legacy references follow a disk across two moves without reupload" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        defer tmp.close()?
+        let old = discovery_fixture("7001", false)
+        old.blob = tmp.join("storage")?
+        let next = Config { peer: "127.0.0.1:7002", replica: file_digest("next"), ..old.clone() }
+        let final = Config { peer: "127.0.0.1:7003", replica: file_digest("final"), ..old.clone() }
+        let stale = Config { blob: tmp.join("stale")?, ..old.clone() }
+        let other = open_owned_storage(stale)?
+        defer close_owned_storage(move other)
+        let uploads = new_owned_transfers()
+        let legacy = {
+            let disk = open_owned_storage(old)?
+            defer close_owned_storage(move disk)
+            let r = owned_test_reference(mut uploads, old, "original", "abc")
+            assert owned_test_upload(mut uploads, old, r, "abc")
+            assert !handoff_owned(old, next, r.storage_id)?.ok
+            move r
+        }
+        let id = legacy.storage_id
+        assert !handoff_owned(old, next, file_digest("wrong disk"))?.ok
+        assert !handoff_owned(stale, next, id)?.ok
+        assert !handoff_owned(old, Config { cluster: file_digest("wrong"), ..next.clone() }, id)?.ok
+        assert !handoff_owned(Config { replica: file_digest("wrong"), ..old.clone() }, next, id)?.ok
+        assert handoff_owned(old, next, id)?.ok
+        assert handoff_owned(old, next, id)?.ok
+        assert (try reopen_owned(old)).is_err()
+        let handle = storage_handle(id)
+        let stable = OwnedBlobRef { host: handle.clone(), ..legacy.clone() }
+        provide { MovedStorage(next, stale) } {
+            let moved = open_owned_storage(next)?
+            defer close_owned_storage(move moved)
+            assert Blobs.owned_present(legacy)?
+            assert Blobs.owned_present(stable)?
+            assert Blobs.owned_reference(handle, "original", legacy.sha256, 3)? == stable
+            assert !valid_owned(OwnedBlobRef { host: storage_handle(file_digest("wrong")), ..stable.clone() })
+            let placement = Blobs.placement(2)?
+            assert placement.len() == 2 && placement.contains(handle) && placement[0] != placement[1]
+            assert (try Blobs.placement(3)) is .Err(.Unavailable(_))
+            assert (try Blobs.placement(0)) is .Err(.InvalidReference)
+            assert (try Blobs.placement(OBJECT_MAX_COPIES + 1)) is .Err(.InvalidReference)
+            let output = tmp.join("download")?
+            Blobs.owned_get(stable, output, { _ => true })?
+            assert std.sys.Fs.read_text(output)? == "abc"
+            Blobs.owned_put_from(stable, |_: u64, _: u64| -> Result<Vec<u8>, OwnedBlobError> {
+                .Err(.Cancelled)
+            }, { _ => true })?
+            Blobs.owned_release(legacy)?
+        }
+        assert handoff_owned(next, final, id)?.ok
+        let again = open_owned_storage(final)?
+        defer close_owned_storage(move again)
+        provide { MovedStorage(final, stale) } {
+            assert (try Blobs.owned_present(legacy)) is .Err(.Released)
+            assert (try Blobs.owned_present(stable)) is .Err(.Released)
+        }
+        let replacement = owned_test_reference(mut uploads, stale, "original", "abc")
+        assert owned_test_upload(mut uploads, stale, replacement, "abc")
+    }
+}

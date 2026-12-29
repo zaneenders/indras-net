@@ -1,0 +1,69 @@
+namespace indra
+
+// Keep the same application socket and route cache throughout a real
+// membership replacement. Neither publication may be rewritten.
+priv fn demo_handoff() -> Reply
+    needs { SocketDial, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Random }
+    fails { std.sys.IoError, std.Malformed, StateError, OwnedBlobError, ObjectError } {
+    let dir = std.r#test.TempDir.with_prefix("indra-handoff")?
+    defer dir.close_quiet()
+    let root = dir.path()
+    let a = demo_config(root, "alpha", "")?
+    let alpha = launch(root, a)?
+    defer alpha.abort()
+    let b = demo_config(root, "beta", a.peer)?
+    let beta = launch(root, b)?
+    defer beta.abort()
+    let old = demo_config(root, "old", a.peer)?
+    let port = old.peer.split(":")[1]
+    let next = Config {
+        name: "next", peer: "127.0.0.2:$port", listen: "127.0.0.2:$port",
+        directory: "$root/next", replica: file_digest("$root/next"), shared: "$root/next-shared", ..old.clone()
+    }
+    create_replica(next)?
+    durable("$root/next.json", std.json.encode(next))?
+    let client = Client.local("$root/alpha.sock", root)?
+    let source = "$root/source"
+    let bytes = "storage should follow the disk"
+    std.sys.write_text(source, bytes)?
+    provide { Remote(client), ObjectStore("handoff") } {
+        let (legacy, stable, published) = {
+            let initial = launch(root, old)?
+            defer initial.abort()
+            for peer in [b.peer.clone(), old.peer.clone()] {
+                let add = routed(binding(a), a.peer, ["store", "add-node", peer.clone(), "--request-id", "add-$peer"])
+                if !add.ok { return add }
+            }
+            let r = Blobs.owned_reference(old.peer, "legacy", file_digest(bytes), bytes.len())?
+            Blobs.owned_put(r, source, { _ => true })?
+            let stable = OwnedBlobRef { host: storage_handle(r.storage_id), ..r.clone() }
+            if !Blobs.owned_present(stable)? { return failure("storage handle did not resolve") }
+            let published = Objects.put("photo", source, 3, .Id("upload"))?
+            (move r, move stable, move published)
+        }
+        let transferred = handoff_owned(old, next, legacy.storage_id)?
+        if !transferred.ok { return transferred }
+        let replacement = launch(root, next)?
+        defer replacement.abort()
+        let change = routed(binding(a), a.peer, ["store", "add-node", next.peer.clone(),
+            "--replace", old.peer.clone(), "--request-id", "move"])
+        if !change.ok { return change }
+        if !Blobs.owned_present(stable)? || !Blobs.owned_present(legacy)? {
+            return failure("storage missing after handoff")
+        }
+        Blobs.owned_get(legacy, "$root/download", { _ => true })?
+        let .Some(saved) = object_current(object_root("handoff")?, object_key("photo")?)? else {
+            return failure("lost object publication")
+        }
+        for location in saved.locations {
+            if !Blobs.owned_present(location)? { return failure("handoff would require a media copy") }
+        }
+        if std.sys.Fs.read_text("$root/download")? != bytes || Objects.repair("photo")? != published {
+            return failure("handoff changed the publication")
+        }
+        Blobs.owned_release(stable)?
+        if !((try Blobs.owned_present(legacy)) is .Err(.Released)) { return failure("release fence lost") }
+        Objects.delete("photo", .Id("retire"))?
+    }
+    success("verified voter endpoint replacement, original storage, stable and legacy reads and release")
+}

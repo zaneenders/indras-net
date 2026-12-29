@@ -4,7 +4,10 @@ namespace indra
 priv linear enum OwnedStorage { Disabled, Open { lock: std.os.Fd } }
 
 @derive(std.Json)
-priv struct OwnedIdentity { scope: str, host: str, replica: str, storage_id: str }
+priv struct OwnedIdentity {
+    scope: str, host: str, replica: str, storage_id: str,
+    @std.Json(omit_empty: true) original_host: Option<str>,
+}
 
 @derive(std.Json)
 priv struct OwnedMarker { identity: OwnedIdentity, checksum: str }
@@ -51,7 +54,8 @@ priv fn owned_identity(root: str) -> OwnedIdentity needs { std.sys.Fs } fails { 
     let .Ok(marker) = try std.json.decode<OwnedMarker>(bytes.to_str() ?? "") else {
         fail std.sys.IoError { kind: .Invalid, path }
     }
-    if !file_id(marker.identity.storage_id) || file_digest(std.json.encode(marker.identity)) != marker.checksum {
+    if !file_id(marker.identity.storage_id) || file_digest(std.json.encode(marker.identity)) != marker.checksum ||
+        (marker.identity.original_host is .Some(original) && !valid_contact(original)) {
         fail std.sys.IoError { kind: .Invalid, path }
     }
     marker.identity
@@ -89,7 +93,7 @@ priv fn open_owned_storage(c: Config) -> OwnedStorage
         }
         let id = OwnedIdentity {
             scope: binding(c), replica: c.replica.clone(), host: c.peer.clone(),
-            storage_id: file_digest(std.sys.Random.bytes(32)?),
+            storage_id: file_digest(std.sys.Random.bytes(32)?), original_host: .None,
         }
         let checksum = file_digest(std.json.encode(id))
         durable(path, std.json.encode(OwnedMarker { identity: id, checksum }))?
@@ -109,4 +113,33 @@ priv fn close_owned_storage(move storage: OwnedStorage) needs { std.sys.Fs } {
         .Disabled => (),
         .Open { lock } => std.sys.Fs.close_quiet(move lock),
     }
+}
+
+// Local operation only. Do not trust network discovery to reassign the
+// storage owner. The operator must identify the old config and exact disk.
+priv fn handoff_owned(old: Config, next: Config, expected: str) -> Reply
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if old.blob.is_empty() || old.blob != next.blob || binding(old) != binding(next) ||
+        old.client || next.client || old.peer == next.peer || !file_id(expected) {
+        return failure("expected the same blob directory and cluster, a new endpoint and an existing storage ID")
+    }
+    let root = owned_root(next.blob)
+    private_owned_path(root, .Dir)?
+    let path = std.path.join(root, "lock")
+    let lock = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+    defer std.sys.Fs.close_quiet(move lock)
+    if (try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)).is_err() {
+        return failure("stop the storage daemon before handoff")
+    }
+    let id = owned_identity(root)?
+    if id.scope != binding(old) || id.storage_id != expected { return failure(OWNED_STORAGE) }
+    if id.replica == next.replica && id.host == next.peer { return success(id.storage_id) }
+    if id.replica != old.replica || id.host != old.peer { return failure("unexpected storage owner") }
+    let original = id.original_host.clone() ?? id.host.clone()
+    id.original_host = .Some(move original)
+    id.host = next.peer.clone()
+    id.replica = next.replica.clone()
+    let checksum = file_digest(std.json.encode(id))
+    durable(std.path.join(root, "identity"), std.json.encode(OwnedMarker { identity: id, checksum }))?
+    success(expected)
 }

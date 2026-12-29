@@ -2,7 +2,7 @@ namespace indra
 
 priv fn usage() -> str {
     std.text.join([
-        "indra demo [--check]",
+        "indra demo [--check | --check-handoff]",
         "indra init --store-id ID --replica-directory /path [--port PORT] [--replica-startup join --bootstrap-node IP:PORT]",
         "indra daemon [--application-socket /private/app.sock] [--accept-from IPv4,IPv4,...]",
         "Use an encrypted private network. --accept-from restricts inbound TCP to the listed IPv4 addresses.",
@@ -22,6 +22,8 @@ priv fn usage() -> str {
         "indra jobs list --queue NAME | show ID | dead --queue NAME | page QUEUE AFTER LIMIT",
         "indra jobs prune ID ATTEMPTS --request-id ID",
         "indra storage compact (local replica, daemon stopped)",
+        "indra storage identity --config OLD",
+        "indra storage handoff --from-config OLD --storage-id ID --config NEW (same disk, both daemons stopped)",
         "indra jobs cancel ID TIME_MS --request-id ID | limit QUEUE N --request-id ID",
         "indra blob put PATH [--copies N] | get DIGEST --bytes SIZE --output PATH | replicas DIGEST | repair DIGEST | inventory IP:PORT",
         "indra setu list | send PATH | get NAME --output PATH",

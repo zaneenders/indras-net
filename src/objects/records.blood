@@ -76,9 +76,11 @@ priv fn valid_placement(item: ObjectPlacement) -> bool {
     if !file_id(item.ref.version) || item.ref.copies == 0 || item.ref.copies > OBJECT_MAX_COPIES ||
         item.locations.len() != item.ref.copies { return false }
     let seen = Set.new<str>()
+    let disks = Set.new<str>()
     for r in item.locations {
         if !valid_owned(r) || r.allocation != item.ref.version || r.sha256 != item.ref.sha256 ||
-            r.byte_count != item.ref.byte_count || !seen.insert(r.host.clone()) { return false }
+            r.byte_count != item.ref.byte_count || !seen.insert(r.host.clone()) ||
+            !disks.insert(r.storage_id.clone()) { return false }
     }
     true
 }

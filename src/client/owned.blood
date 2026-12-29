@@ -23,7 +23,7 @@ priv fn checked_owned(r: OwnedBlobRef, encoded: str, reply: Reply) -> str
     let ticket = ""
     errdefer {
         if !ticket.is_empty() {
-            let _ = Blobs.blob_request(r.host, ["files", "owned", "abort", encoded.clone(), ticket.clone()])
+            let _ = owned_request(r, ["files", "owned", "abort", encoded.clone(), ticket.clone()])
         }
     }
     while result.starts_with("checking ") {
@@ -34,7 +34,7 @@ priv fn checked_owned(r: OwnedBlobRef, encoded: str, reply: Reply) -> str
         checked += OWNED_CHECK_BYTES
         if fields[2] != "$checked" || checked >= r.byte_count { fail .InvalidResponse }
         ticket = fields[1].clone()
-        result = owned_response(Blobs.blob_request(r.host, ["files", "owned", "verify", encoded.clone(), ticket.clone()]))?
+        result = owned_response(owned_request(r, ["files", "owned", "verify", encoded.clone(), ticket.clone()]))?
     }
     if checked > 0 && result != "present" { fail .InvalidResponse }
     result
@@ -58,11 +58,11 @@ priv fn upload_owned(r: OwnedBlobRef,
     read: (u64, u64) -> Result<Vec<u8>, OwnedBlobError>, progress: (u64) -> bool)
     needs { Blobs } fails { OwnedBlobError } {
     let encoded = std.json.encode(r)
-    let id = checked_owned(r, encoded, Blobs.blob_request(r.host, ["files", "owned", "begin", encoded.clone()]))?
+    let id = checked_owned(r, encoded, owned_request(r, ["files", "owned", "begin", encoded.clone()]))?
     if id == "present" { return }
     if !file_id(id) { fail .InvalidResponse }
     errdefer {
-        let _ = Blobs.blob_request(r.host, ["files", "owned", "abort", encoded.clone(), id.clone()])
+        let _ = owned_request(r, ["files", "owned", "abort", encoded.clone(), id.clone()])
     }
     let at = 0u64
     while at < r.byte_count {
@@ -73,14 +73,14 @@ priv fn upload_owned(r: OwnedBlobRef,
             .Err(error) => fail error,
         }
         if bytes.is_empty() || bytes.len() > limit { fail .IntegrityMismatch }
-        let next = owned_response(Blobs.blob_request(r.host, [
+        let next = owned_response(owned_request(r, [
             "files", "owned", "write", encoded.clone(), id.clone(), "$at", std.enc.base64_str(bytes, .Standard),
         ]))?
         at += bytes.len()
         if next != "$at" { fail .InvalidResponse }
         if !progress(at) { fail .Cancelled }
     }
-    let committed = Blobs.blob_request(r.host, ["files", "owned", "commit", encoded.clone(), id.clone()])
+    let committed = owned_request(r, ["files", "owned", "commit", encoded.clone(), id.clone()])
     let saved = checked_owned(r, encoded, committed)?
     if saved != "present" { fail .InvalidResponse }
 }
@@ -109,7 +109,7 @@ pub fn Blobs.owned_put(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
 
 priv fn read_owned_chunk(r: OwnedBlobRef, encoded: str, at: u64) -> Vec<u8>
     needs { Blobs } fails { OwnedBlobError } {
-    let chunk = owned_response(Blobs.blob_request(r.host, ["files", "owned", "read", encoded.clone(), "$at"]))?
+    let chunk = owned_response(owned_request(r, ["files", "owned", "read", encoded.clone(), "$at"]))?
     let .Ok(.Some(data)) = try decode_chunk(chunk, at, r.byte_count) else { fail .InvalidResponse }
     move data
 }
@@ -118,7 +118,7 @@ priv fn copy_owned_object(source: OwnedBlobRef, target: OwnedBlobRef) needs { Bl
     let encoded = std.json.encode(source)
     Blobs.owned_put_from(target, |at: u64, _limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
         try read_owned_chunk(source, encoded, at)
-    }, { _ => true })?
+    }, { _ => !std.tasks.scope_cancelled() })?
 }
 
 pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
@@ -136,7 +136,7 @@ pub fn Blobs.owned_get(r: OwnedBlobRef, path: str, progress: (u64) -> bool)
         defer std.sys.Fs.close_quiet(move fd)
         // An empty download still needs proof that the allocation exists and is live.
         if r.byte_count == 0 {
-            let status = owned_response(Blobs.blob_request(r.host, ["files", "owned", "info", encoded.clone()]))?
+            let status = owned_response(owned_request(r, ["files", "owned", "info", encoded.clone()]))?
             if status != "present" { fail OwnedBlobError.InvalidResponse }
         }
         let at = 0u64
