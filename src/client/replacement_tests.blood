@@ -1,0 +1,87 @@
+namespace indra
+
+priv layer ThreeDisks(first: EmbeddedConfig, second: EmbeddedConfig, third: EmbeddedConfig): Blobs
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { EmbeddedError } {
+    let a: Mutex<LocalNode> = open_local(first)?
+    defer close_local(move a)
+    let b: Mutex<LocalNode> = open_local(second)?
+    defer close_local(move b)
+    let c: Mutex<LocalNode> = open_local(third)?
+    defer close_local(move c)
+    fn storage_peers() -> Vec<str> { [first.peer.clone(), second.peer.clone(), third.peer.clone()] }
+    fn catalog_request(_args: Vec<str>) -> Reply { failure("unexpected catalog request") }
+    fn blob_request(host: str, args: Vec<str>) -> Reply {
+        if host == first.peer { return local_file(a, host, args) }
+        if host == second.peer { return local_file(b, host, args) }
+        local_file(c, host, args)
+    }
+}
+
+test "replica replacement: require exact disk and durable plan, then repair only displaced bytes" {
+    provide { std.sys.Host, Memory() } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let a = EmbeddedConfig {
+            store: "disks", name: "a", peer: "127.0.0.1:7011", directory: dir.join("a")?,
+        }
+        let b = EmbeddedConfig { name: "b", peer: "127.0.0.1:7012", directory: dir.join("b")?, ..a.clone() }
+        let old = EmbeddedConfig { name: "old", peer: "127.0.0.1:7013", directory: dir.join("old")?, ..a.clone() }
+        let next = EmbeddedConfig { name: "new", directory: dir.join("new")?, ..old.clone() }
+        let input = dir.join("input")?
+        std.sys.write_text(input, "abc")?
+        let (original, refs) = provide { ThreeDisks(a, b, old), ObjectStore("files") } {
+            let original = Objects.put("photo", input, 3, .Id("initial"))?
+            let refs = Blobs.replicated_reference([a.peer.clone(), old.peer.clone(), b.peer.clone()],
+                "legacy", file_digest("abc"), 3)?
+            Blobs.replicated_put(refs, input, { _ => true })?
+            (move original, move refs)
+        }
+        let old_id = refs[1].storage_id
+        let wrong = file_digest("wrong")
+        let new_id = provide { ThreeDisks(a, b, next) } { storage_identity(next.peer)? }
+        let planned = provide { ThreeDisks(a, b, next), ObjectStore("files") } {
+            assert new_id != old_id
+            assert (try Blobs.owned_present(refs[1])) is .Err(.StorageChanged)
+            assert (try Objects.repair("photo")) is .Err(.Blob(.Unavailable(_)))
+            assert (try Objects.replace_storage("photo", original, old_id, wrong)) is .Err(.Blob(.StorageChanged))
+            assert (try Blobs.plan_replacement(refs, wrong, new_id)) is .Err(.InvalidReference)
+            assert (try Blobs.plan_replacement(refs, old_id, old_id)) is .Err(.InvalidReference)
+            assert (try Blobs.plan_replacement(refs, old_id, refs[2].storage_id)) is .Err(.InvalidReference)
+            let planned = Blobs.plan_replacement(refs, old_id, new_id)?
+            assert planned[0] == refs[0] && planned[2] == refs[2] && planned[1].storage_id == new_id
+            assert planned[1].allocation == refs[1].allocation && !Blobs.owned_present(planned[1])?
+            let tampered = planned.clone()
+            tampered[1].allocation = "different"
+            assert (try Blobs.rebuild_replacement(refs, tampered, old_id, new_id)) is .Err(.InvalidReference)
+            provide { BlockOwned("write"), ObjectStore("files") } {
+                assert (try Blobs.rebuild_replacement(refs, planned, old_id, new_id)) is .Err(.Unavailable(_))
+                assert (try Objects.replace_storage("photo", original, old_id, new_id)) is .Err(.Blob(.Unavailable(_)))
+            }
+            assert !Blobs.owned_present(planned[1])? && Objects.head("photo")? == .Some(original.clone())
+            move planned
+        }
+        let unexpected = EmbeddedConfig { directory: dir.join("unexpected")?, ..next.clone() }
+        provide { ThreeDisks(a, b, unexpected) } {
+            assert (try Blobs.rebuild_replacement(refs, planned, old_id, new_id)) is .Err(.StorageChanged)
+            let actual = Blobs.owned_reference(unexpected.peer, "legacy", file_digest("abc"), 3)?
+            assert actual.storage_id != new_id && !Blobs.owned_present(actual)?
+        }
+        provide { ThreeDisks(a, b, next), ObjectStore("files") } {
+            assert (try Blobs.rebuild_replacement(refs, planned, old_id, wrong)) is .Err(.StorageChanged)
+            Blobs.rebuild_replacement(refs, planned, old_id, new_id)?
+            Blobs.rebuild_replacement(refs, planned, old_id, new_id)?
+            for r in planned { assert Blobs.owned_present(r)? }
+            let repaired = Objects.replace_storage("photo", original, old_id, new_id)?
+            assert repaired.version != original.version && repaired.sha256 == original.sha256
+            assert (try Objects.replace_storage("photo", original, old_id, new_id)) is .Err(.Conflict)
+            assert Objects.repair("photo")? == repaired
+            let output = dir.join("output")?
+            assert Objects.get("photo", output, 3)? == repaired
+            assert std.sys.Fs.read_text(output)? == "abc"
+            let absent = Blobs.replicated_reference([a.peer.clone(), b.peer.clone()], "empty", file_digest("abc"), 3)?
+            let missing = Blobs.plan_replacement(absent, absent[0].storage_id, new_id)?
+            assert (try Blobs.rebuild_replacement(absent, missing, absent[0].storage_id, new_id)) is .Err(.Missing)
+            assert !Blobs.owned_present(missing[0])?
+        }
+    }
+}

@@ -31,6 +31,8 @@ pub shareable service Objects {
     fn get(key: str, output: str, max_bytes: u64) -> ObjectRef fails { ObjectError }
     fn delete(key: str, id: RequestID) fails { ObjectError }
     fn repair(key: str) -> ObjectRef fails { ObjectError }
+    // Compare the original publication and require operator-selected disk IDs.
+    fn replace_storage(key: str, expected: ObjectRef, old_id: str, new_id: str) -> ObjectRef fails { ObjectError }
     // Use a Unix millisecond cutoff, or zero to keep pending uploads.
     // Resume at next, then revisit deferred releases on the next pass.
     fn sweep(after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep fails { ObjectError }
@@ -80,6 +82,17 @@ pub layer ObjectStore(namespace_id: str): Objects
     }
     fn repair(key: str) -> ObjectRef fails { ObjectError } {
         object_repair(root, object_key(key)?)?
+    }
+    fn replace_storage(key: str, expected: ObjectRef, old_id: str, new_id: str) -> ObjectRef fails { ObjectError } {
+        let name = object_key(key)?
+        let .Some(item) = object_current(root, name)? else { fail .NotFound }
+        if item.ref != expected { fail .Conflict }
+        let planned = try { Blobs.plan_replacement(item.locations, old_id, new_id)? } catch {
+            e => fail ObjectError.Blob(e)
+        }
+        let source = try { replacement_source(item.locations, old_id)? } catch { e => fail ObjectError.Blob(e) }
+        object_write(root, name, expected.sha256, expected.byte_count, expected.copies, object_id()?,
+            .Replica { source, expected: item, targets: planned })?
     }
     fn sweep(after: Option<str>, limit: u64, expire_before_ms: u64) -> ObjectSweep fails { ObjectError } {
         object_sweep(root, after, limit, expire_before_ms)?

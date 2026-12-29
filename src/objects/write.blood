@@ -1,9 +1,15 @@
 namespace indra
 
-priv fn allocate_object(ref: ObjectRef) -> ObjectPlacement needs { Blobs } fails { ObjectError } {
-    let handles = try { Blobs.placement(ref.copies)? } catch {
-        OwnedBlobError.Unavailable { .. } => fail ObjectError.InsufficientReplicas,
-        e => fail ObjectError.Blob(e),
+priv fn allocate_object(ref: ObjectRef, input: ObjectUpload) -> ObjectPlacement needs { Blobs } fails { ObjectError } {
+    let handles: Vec<str> = []
+    if input is .Replica { targets, .. } {
+        // Repair must never silently exchange a failed disk for a new one.
+        for target in targets { handles.push(storage_handle(target.storage_id)) }
+    } else {
+        handles = try { Blobs.placement(ref.copies)? } catch {
+            OwnedBlobError.Unavailable { .. } => fail ObjectError.InsufficientReplicas,
+            e => fail ObjectError.Blob(e),
+        }
     }
     let locations: Vec<OwnedBlobRef> = []
     for handle in handles {
@@ -17,7 +23,7 @@ priv fn allocate_object(ref: ObjectRef) -> ObjectPlacement needs { Blobs } fails
 
 priv enum ObjectUpload {
     File { path: str },
-    Replica { source: OwnedBlobRef, expected: ObjectPlacement },
+    Replica { source: OwnedBlobRef, expected: ObjectPlacement, targets: Vec<OwnedBlobRef> },
 }
 
 priv fn object_put(root: str, name: str, source: str, copies: u64, id: RequestID)
@@ -45,7 +51,7 @@ priv fn reserve_object(root: str, op: ObjectOperation, rows: ObjectSnapshot, ref
     if input is .Replica { expected, .. } &&
         rows.current != .Some(StoredValue.text(std.json.encode(expected))) { fail .Conflict }
     let intent = ObjectIntent {
-        placement: allocate_object(ref)?, started_ms: leader_millis(), repair: input is .Replica { .. },
+        placement: allocate_object(ref, input)?, started_ms: leader_millis(), repair: input is .Replica { .. },
     }
     let batch = object_batch(op, rows)
     if previous is .Some(old) { retire_object(root, old, mut batch) }

@@ -11,7 +11,8 @@ priv fn object_repair(root: str, key: str) -> ObjectRef
         match status {
             .Ok(true) => { source = .Some(location.clone()) },
             .Ok(false) => missing.push(location.clone()),
-            .Err(_) => { replace = true },
+            .Err(.Released) | .Err(.IntegrityMismatch) => { replace = true },
+            .Err(e) => fail .Blob(e.clone()),
         }
     }
     let .Some(r) = source else { fail .NoHealthyReplica }
@@ -23,8 +24,7 @@ priv fn object_repair(root: str, key: str) -> ObjectRef
         }
         return item.ref.clone()
     }
-    // A changed directory, corrupt file or released allocation needs a fresh
-    // placement. Compare the original publication again before reserving it.
+    // Corrupt and released allocations need a fresh version on the same disks.
     object_write(root, key, item.ref.sha256, item.ref.byte_count, item.ref.copies, object_id()?,
-        .Replica { source: r, expected: item.clone() })?
+        .Replica { source: r, expected: item.clone(), targets: item.locations.clone() })?
 }

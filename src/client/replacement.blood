@@ -1,0 +1,54 @@
+namespace indra
+
+// Persist the original and returned references together, guarded by the
+// original publication. Planning never writes to either disk.
+pub fn Blobs.plan_replacement(refs: Vec<OwnedBlobRef>, old_id: str, new_id: str)
+    -> Vec<OwnedBlobRef> needs { Blobs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    if refs.len() < 2 || !file_id(old_id) || !file_id(new_id) || old_id == new_id { fail .InvalidReference }
+    let index = refs.len()
+    for i in 0..refs.len() {
+        if refs[i].storage_id == old_id { index = i }
+        if refs[i].storage_id == new_id { fail .InvalidReference }
+    }
+    if index == refs.len() { fail .InvalidReference }
+    let planned = refs.clone()
+    planned[index].storage_id = new_id.clone()
+    planned[index].host = storage_handle(new_id)
+    check_replicas(planned)?
+    for peer in storage_targets()? {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        let .Ok(id) = try storage_identity(peer) else { continue }
+        if id == new_id { return move planned }
+    }
+    fail .StorageChanged
+}
+
+priv fn replacement_source(refs: Vec<OwnedBlobRef>, old_id: str) -> OwnedBlobRef
+    needs { Blobs } fails { OwnedBlobError } {
+    let source: Option<OwnedBlobRef> = .None
+    for r in refs {
+        if r.storage_id == old_id { continue }
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        if !Blobs.owned_present(r)? { fail .Missing }
+        source = .Some(r.clone())
+    }
+    let .Some(verified) = source else { fail .Missing }
+    move verified
+}
+
+// Idempotent for a durable plan. Publish only by comparing both originals
+// and intent, then retire the displaced allocation, never the survivors.
+pub fn Blobs.rebuild_replacement(refs: Vec<OwnedBlobRef>, planned: Vec<OwnedBlobRef>, old_id: str, new_id: str)
+    needs { Blobs } fails { OwnedBlobError } {
+    if Blobs.plan_replacement(refs, old_id, new_id)? != planned { fail .InvalidReference }
+    let source = replacement_source(refs, old_id)?
+    for target in planned {
+        if target.storage_id == new_id {
+            copy_owned_object(source, target)?
+            if !Blobs.owned_present(target)? { fail .Missing }
+            return
+        }
+    }
+    fail .InvalidReference
+}
