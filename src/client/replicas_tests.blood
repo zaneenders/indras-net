@@ -1,0 +1,46 @@
+namespace indra
+
+test "replicated blobs: recover an interrupted write, verify fallback, fence deletion" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close()?
+        let first = EmbeddedConfig {
+            store: "pair", name: "one", peer: "127.0.0.1:7011", directory: dir.join("one")?,
+        }
+        let second = EmbeddedConfig {
+            store: "pair", name: "two", peer: "127.0.0.1:7012", directory: dir.join("two")?,
+        }
+        let output = dir.join("output")?
+        provide { ObjectPair(first, second) } {
+            let targets: Vec<str> = [first.peer.clone(), second.peer.clone()]
+            let refs = Blobs.replicated_reference(targets, "upload", file_digest("abc"), 3)?
+            assert !Blobs.replicated_repair(refs)?
+            let writes = 0u64
+            let partial = try Blobs.replicated_put_from(refs, |at: u64, limit: u64| -> Result<Vec<u8>, OwnedBlobError> {
+                writes += 1
+                if writes > 1 { return .Err(.Cancelled) }
+                assert at == 0 && limit == 3
+                .Ok(std.bytes.of_str("abc"))
+            }, { _ => true })
+            assert partial is .Err(.Cancelled)
+            assert Blobs.owned_present(refs[0])? && !Blobs.owned_present(refs[1])?
+            assert Blobs.replicated_repair(refs)? && Blobs.owned_present(refs[1])?
+            std.sys.Fs.remove(dir.join("one/blobs/.owned/data-${owned_key(refs[0])}")?)?
+            Blobs.replicated_get(refs, output, { _ => true })?
+            assert std.sys.Fs.read_text(output)? == "abc"
+            assert (try Blobs.replicated_get(refs, output, { _ => true })) is .Err(.Local { kind: .Exists, .. })
+            Blobs.replicated_put(refs, output, { _ => true })?
+            assert Blobs.owned_present(refs[0])?
+            let invalid = refs.clone()
+            invalid[1].allocation = "other"
+            assert (try Blobs.replicated_release(invalid)) is .Err(.InvalidReference)
+            assert (try Blobs.replicated_release([refs[0].clone(), refs[0].clone()])) is .Err(.InvalidReference)
+            assert (try Blobs.replicated_release([])) is .Err(.InvalidReference)
+            assert Blobs.owned_present(refs[0])?
+            Blobs.replicated_release(refs)?
+            Blobs.replicated_release(refs)?
+            assert !Blobs.replicated_repair(refs)?
+            assert (try Blobs.replicated_put(refs, output, { _ => true })) is .Err(.Released)
+        }
+    }
+}

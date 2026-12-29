@@ -1,0 +1,97 @@
+namespace indra
+
+// For callers that atomically persist upload intents alongside application
+// state. Persist the whole allocation before streaming, including on retries.
+pub fn Blobs.replicated_reference(targets: Vec<str>, allocation: str, sha256: str, byte_count: u64)
+    -> Vec<OwnedBlobRef> needs { Blobs } fails { OwnedBlobError } {
+    if targets.is_empty() || targets.len() > OBJECT_MAX_COPIES { fail .InvalidReference }
+    let refs: Vec<OwnedBlobRef> = []
+    for target in targets {
+        refs.push(Blobs.owned_reference(target, allocation, sha256, byte_count)?)
+    }
+    check_replicas(refs)?
+    move refs
+}
+
+// Validate every reference before mutating even the first copy. Different
+// endpoints must never count the same physical storage twice.
+priv fn check_replicas(refs: Vec<OwnedBlobRef>) fails { OwnedBlobError } {
+    if refs.is_empty() || refs.len() > OBJECT_MAX_COPIES { fail .InvalidReference }
+    let ids = Set.new<str>()
+    let hosts = Set.new<str>()
+    for r in refs {
+        if !valid_owned(r) || r.sha256 != refs[0].sha256 || r.allocation != refs[0].allocation ||
+            r.byte_count != refs[0].byte_count || !ids.insert(r.storage_id.clone()) ||
+            !hosts.insert(r.host.clone()) { fail .InvalidReference }
+    }
+}
+
+// The producer must support arbitrary offsets, including a restart at zero.
+pub fn Blobs.replicated_put_from(refs: Vec<OwnedBlobRef>,
+    read: (u64, u64) -> Result<Vec<u8>, OwnedBlobError>, progress: (u64) -> bool)
+    needs { Blobs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    for r in refs {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        Blobs.owned_put_from(r, read, progress)?
+    }
+}
+
+pub fn Blobs.replicated_put(refs: Vec<OwnedBlobRef>, path: str, progress: (u64) -> bool)
+    needs { Blobs, std.sys.Fs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    for r in refs {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        Blobs.owned_put(r, path, progress)?
+    }
+}
+
+pub fn Blobs.replicated_get(refs: Vec<OwnedBlobRef>, output: str, progress: (u64) -> bool)
+    needs { Blobs, std.sys.Fs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    let last = OwnedBlobError.Missing
+    for r in refs {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        match (try Blobs.owned_get(r, output, progress)) {
+            .Ok(_) => return,
+            .Err(error) => {
+                if error is .Local { .. } || error is .Cancelled { fail error }
+                last = move error
+            },
+        }
+    }
+    fail last
+}
+
+// Repair missing bytes on the original disks only. A revoked allocation or
+// one with no complete copy cannot be repaired under its previous identity.
+pub fn Blobs.replicated_repair(refs: Vec<OwnedBlobRef>) -> bool
+    needs { Blobs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    let source: Option<OwnedBlobRef> = .None
+    let missing: Vec<OwnedBlobRef> = []
+    for r in refs {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        match (try Blobs.owned_present(r)) {
+            .Ok(true) => { source = .Some(r.clone()) },
+            .Ok(false) => missing.push(r.clone()),
+            .Err(.Released) => { return false },
+            .Err(error) => fail error,
+        }
+    }
+    let .Some(healthy) = source else { return false }
+    for target in missing {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        copy_owned_object(healthy, target)?
+    }
+    true
+}
+
+// Keep the intent durable until every idempotent release succeeds.
+pub fn Blobs.replicated_release(refs: Vec<OwnedBlobRef>) needs { Blobs } fails { OwnedBlobError } {
+    check_replicas(refs)?
+    for r in refs {
+        if std.tasks.scope_cancelled() { fail .Cancelled }
+        Blobs.owned_release(r)?
+    }
+}
