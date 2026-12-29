@@ -1,0 +1,157 @@
+namespace kvgate
+
+@derive(std.Json)
+struct Receipt {
+    prior_manifest: str, prior_exporter: str, prior_indra: str, prior_probe: str,
+    exporter: str, indra: str, probe: str,
+    loader: Option<str>, libc: Option<str>,
+    source_sst: u64, target_sst: u64, full: str, wal: str,
+}
+
+fn version(s: str) -> u64 fails { std.sys.IoError } {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    let .Some(n) = parsed else { fail invalid("invalid SST version") }
+    require(n > 0 && n <= 4294967295 && "$n" == s, "invalid SST version")?
+    n
+}
+
+fn run(move argv: Vec<str>, code: u8, evidence: str) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let tools = std.path.parent(argv[0]) ?? ""
+    let root = std.path.parent(tools) ?? ""
+    let args: Vec<str> = if runtime(root)? {
+        ["$root/lib/loader", "--inhibit-cache", "--library-path", "$root/lib"]
+    } else { [] }
+    let name = "${argv[0]} ${argv[1]}"
+    args.append_move(move argv)
+    let cmd = std.sys.argv_command(args)
+    cmd.stdout = .Capture
+    cmd.env = .Some([])
+    cmd.timeout_ns = 60000000000
+    let result = std.sys.Process.run_status(cmd)?
+    if result.timed_out || !(result.status is .Code { code: actual } && actual == code) ||
+        !(if code == 0 { result.stdout } else { result.stderr }).contains(evidence) {
+        fail invalid("$name failed gate: ${result.stderr}")
+    }
+}
+
+fn probe(tool: str, db: str, sst: u64, tables: bool)
+    needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    run([tool.clone(), db.clone(), "$sst"], 0, "expected_sst=$sst ")?
+    if tables {
+        require(entries(db)?.any({ name => name.ends_with(".sst") }), "no SST in $db")?
+        let wrong = if sst == 3 { "4" } else { "3" }
+        run([tool.clone(), db.clone(), wrong], 1, "Unsupported")?
+    }
+}
+
+fn transfer(prior: str, next: str, kind: str, source: u64, target: u64)
+    needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let input = "$prior/fixtures/$kind.new"
+    let stream = "$next/fixtures/$kind.stream"
+    let meta = "$next/fixtures/meta"
+    let old = "$prior/tools/migrate"
+    let new = "$next/tools/migrate"
+    let expected = if kind == "full" { FULL } else { WAL }
+    let rows = if kind == "full" { "rows=4 bytes=262178 " } else { "rows=1 bytes=21 " }
+    probe("$prior/tools/probe", input, source, kind == "full")?
+    run([old.clone(), "export", input.clone(), stream.clone(), meta.clone()], 0, rows)?
+    let bytes = read(stream)?
+    require(sha(bytes) == expected, "$kind export differs from deployed release fixture")?
+    run([old, "verify", input, stream.clone(), meta.clone()], 0, rows)?
+
+    let dir = "$next/$kind"
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    let db = "$dir/state.kv"
+    let bad = bytes.clone()
+    bad[bad.len()-1] ^= 1
+    save("$dir/bad", bad.view_of(), 384)?
+    run([new.clone(), "import", "$dir/rejected", "$dir/bad", meta.clone()], 1, "stream digest")?
+    run([new.clone(), "import", db.clone(), stream.clone(), meta.clone()], 0, rows)?
+    probe("$next/tools/probe", db, target, true)?
+    // Exercise the actual server executable against the converted data, offline.
+    let config = "$dir/config.json"
+    run(["$next/tools/indra", "init", "--store-id", "gate", "--replica-directory", dir.clone(),
+        "--config", config.clone()], 0, "")?
+    run(["$next/tools/indra", "storage", "compact", "--config", config], 0, "verified replica database")?
+    run([new.clone(), "verify", db.clone(), stream, meta.clone()], 0, rows)?
+    run([new, "export", db.clone(), "$dir/out", meta], 0, rows)?
+    require(read("$dir/out")? == bytes, "candidate re-export differs from $kind")?
+    probe("$next/tools/probe", db, target, true)?
+    std.sys.Fs.rename(db, "$next/fixtures/$kind.new")?
+}
+
+fn gate(args: Vec<str>, work: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    require(args.len() == 4 || (args.len() == 6 && args[4] == "--publish"),
+        "usage: gate PRIOR_ARCHIVE CANDIDATE_DIR SOURCE_SST TARGET_SST [--publish NEW_ARCHIVE]")?
+    let prior = args[0]
+    let candidate = args[1]
+    require(prior.starts_with("/") && candidate.starts_with("/") && (args.len() == 4 || args[5].starts_with("/")),
+        "absolute paths required")?
+    directory(prior)?
+    directory(candidate)?
+    let source = version(args[2])?
+    let target = version(args[3])?
+    require(target >= source, "forward-only SST migration")?
+    let sums = read("$prior/SHA256SUMS")?
+    let files = manifest(sums.view_of())?
+    extract(prior, work, files)?
+    let next = "$work/next"
+    std.sys.Fs.create_dir_mode(next, 448)?
+    std.sys.Fs.create_dir_mode("$next/tools", 448)?
+    std.sys.Fs.create_dir_mode("$next/fixtures", 448)?
+    save("$next/fixtures/meta", read("$work/fixtures/meta")?.view_of(), 384)?
+    for tool in ["indra", "migrate", "probe"] {
+        let file = "$candidate/$tool"
+        require(std.sys.Fs.lstat(file)?.mode & 64 != 0, "candidate missing execute permission: $file")?
+        save("$next/tools/$tool", read(file)?.view_of(), 448)?
+    }
+    let bundled = runtime(candidate)?
+    if args.len() == 6 && runtime(work)? {
+        require(bundled, "release missing staged runtime")?
+    }
+    if bundled {
+        std.sys.Fs.create_dir_mode("$next/lib", 448)?
+        save("$next/lib/loader", read("$candidate/lib/loader")?.view_of(), 448)?
+        save("$next/lib/libc.so.6", read("$candidate/lib/libc.so.6")?.view_of(), 384)?
+    }
+    transfer(work, next, "full", source, target)?
+    transfer(work, next, "wal", source, target)?
+    require(read("$prior/SHA256SUMS")? == sums, "prior manifest changed")?
+    for tool in ["indra", "migrate", "probe"] {
+        require(read("$candidate/$tool")? == read("$next/tools/$tool")?, "candidate changed: $tool")?
+    }
+    require(bundled == runtime(candidate)?, "candidate runtime changed")?
+    if bundled {
+        for lib in ["loader", "libc.so.6"] {
+            require(read("$candidate/lib/$lib")? == read("$next/lib/$lib")?, "candidate changed: $lib")?
+        }
+    }
+    let report = std.json.encode(Receipt {
+        prior_manifest: sha(sums), prior_exporter: sha(read("$work/tools/migrate")?),
+        prior_indra: sha(read("$work/tools/indra")?), prior_probe: sha(read("$work/tools/probe")?),
+        exporter: sha(read("$next/tools/migrate")?), probe: sha(read("$next/tools/probe")?),
+        indra: sha(read("$next/tools/indra")?), source_sst: source, target_sst: target,
+        loader: if bundled { .Some(sha(read("$next/lib/loader")?)) } else { .None },
+        libc: if bundled { .Some(sha(read("$next/lib/libc.so.6")?)) } else { .None },
+        full: FULL.clone(), wal: WAL.clone(),
+    })
+    if args.len() == 6 { archive(next, args[5], report)? }
+    report
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let temp = std.r#test.TempDir.with_prefix("indra-gate")?
+            defer temp.close_quiet()
+            let report = gate(std.os.args(), temp.path())?
+            std.sys.Stdio.write_out("$report\n")?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Gate refused: $kind $path")
+                1u8
+            }
+        }
+    }
+}

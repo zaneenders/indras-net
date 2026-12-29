@@ -1,0 +1,1 @@
+Package { name: "kvgate", src: "src", entry: "kvgate.main", ffi: Ffi {} }

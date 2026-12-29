@@ -106,6 +106,21 @@ disk=$(./indra storage identity --config "$old_config")
 ./indra store add-node "$new_ip:$port" --replace "$old_ip:$port" --request-id "$request_id" --endpoint "$survivor"
 ```
 
+## Offline KV release gate
+
+```sh
+# Use trusted absolute paths on each target. Stage indra, migrate, probe and matching lib/{loader,libc.so.6}.
+(cd migrate/gate && blood check && blood lint src && blood test && blood build --offline --opt 1 -o "$candidate/gate")
+# Check the last deployed release before publishing. Each archive must include SHA256SUMS.
+cmp "$prior/tools/indra" "$deployed_indra" && (cd "$prior" && sha256sum --quiet -c SHA256SUMS)
+"$candidate/gate" "$prior" "$candidate" "$source_sst" "$target_sst"
+# Recheck and publish a fresh successor bundle only after the offline migration tests pass.
+"$candidate/gate" "$prior" "$candidate" "$source_sst" "$target_sst" --publish "$new_archive"
+(cd "$new_archive" && sha256sum --quiet -c SHA256SUMS)
+# Rehearse on each closed replica copy before cutover.
+cat KV-MIGRATION.md
+```
+
 ## Blood Raft integration
 
 ```sh

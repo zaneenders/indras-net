@@ -1,0 +1,133 @@
+namespace kvgate
+
+// An archive is a trusted local input. Its inventory binds the previously
+// released executable to the fixture files we copy, never to arbitrary paths.
+const FULL: str = "9b69dfc4939424655677efe498ee1c2df46d69d0d3c840b6e72350c856eecd79"
+const WAL: str = "a3f74206a4a0763f61b6a0c25cf42d28896ad0defd0185eb351c8f8e3d6edd28"
+
+fn invalid(detail: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: detail.clone() }
+}
+
+fn require(ok: bool, detail: str) fails { std.sys.IoError } {
+    if !ok { fail invalid(detail) }
+}
+
+fn sha(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+fn read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read_regular_bounded_nofollow(path, 33554432)?.into_vec()
+}
+
+fn runtime(root: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$root/lib"
+    if !std.sys.Fs.exists(dir)? { return false }
+    directory(dir)?
+    require(std.sys.Fs.lstat("$dir/loader")?.kind == .File &&
+        std.sys.Fs.lstat("$dir/libc.so.6")?.kind == .File, "incomplete runtime $dir")?
+    true
+}
+
+fn executable(name: str) -> bool { name.starts_with("tools/") || name == "lib/loader" }
+
+fn manifest(b: [u8]) -> Map<str, str> fails { std.sys.IoError } {
+    let .Ok(raw) = try std.text.from_utf8_slice(b) else { fail invalid("non-UTF8 manifest") }
+    let files = Map.new<str, str>()
+    for row in raw.lines() {
+        if files.len() >= 4096 || row.len() < 67 || row.len() > 512 ||
+            !row.is_char_boundary(64) || !row.is_char_boundary(66) ||
+            !std.enc.is_lower_hex(row[0..64]) || row[64..66] != "  " { fail invalid("malformed SHA256SUMS") }
+        let path = row[66..row.len()]
+        require(!files.contains(path), "duplicate inventory entry $path")?
+        files.insert(path.clone(), row[0..64].clone())
+    }
+    require(!files.is_empty(), "empty SHA256SUMS")?
+    move files
+}
+
+fn save(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, mode)?
+    try { f.write_all(bytes)? } catch {
+        std.sys.IoError { kind, path: p } => { f.abort(); fail std.sys.IoError { kind, path: p } },
+    }
+    f.commit_durable(.Stable)?
+}
+
+fn directory(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    require(std.sys.Fs.lstat(path)?.kind == .Dir, "expected directory $path")?
+}
+
+fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    directory(dir)?
+    let names: Vec<str> = []
+    let bytes = 0u64
+    for file in std.sys.Fs.list(dir)? {
+        require(file.kind == .File && names.len() < 128 && !file.name.contains("\n") && !file.name.contains("\\"),
+            "unexpected fixture entry $dir/${file.name}")?
+        let n = std.sys.Fs.lstat("$dir/${file.name}")?.len
+        require(n <= 16777216 - bytes, "fixture exceeds 16 MiB")?
+        bytes += n
+        names.push(file.name.clone())
+    }
+    require(names.contains("LOCK") && names.contains("CURRENT"), "incomplete fixture $dir")?
+    names.sort()
+    move names
+}
+
+fn extract(prior: str, scratch: str, files: Map<str,str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    directory("$prior/tools")?
+    directory("$prior/fixtures")?
+    let needed: Vec<str> = ["tools/migrate", "tools/probe", "tools/indra", "fixtures/meta", "fixtures/full.stream", "fixtures/wal.stream"]
+    std.sys.Fs.create_dir_mode("$scratch/tools", 448)?
+    std.sys.Fs.create_dir_mode("$scratch/fixtures", 448)?
+    if runtime(prior)? {
+        std.sys.Fs.create_dir_mode("$scratch/lib", 448)?
+        needed.push("lib/loader")
+        needed.push("lib/libc.so.6")
+    } else {
+        require(!files.contains("lib/loader") && !files.contains("lib/libc.so.6"), "missing archived runtime")?
+    }
+    for db in ["fixtures/full.new", "fixtures/wal.new"] {
+        std.sys.Fs.create_dir_mode("$scratch/$db", 448)?
+        for name in entries("$prior/$db")? { needed.push("$db/$name") }
+        for path in files.keys_view() {
+            if path.starts_with("$db/") { require(needed.contains(path), "missing archived file $path")? }
+        }
+    }
+    for name in needed {
+        let data = read("$prior/$name")?
+        require(files.lookup(name) == .Some(sha(data)), "archived checksum mismatch $name")?
+        save("$scratch/$name", data.view_of(), if executable(name) { 448 } else { 384 })?
+    }
+    require(files.lookup("fixtures/full.stream") == .Some(FULL.clone()) &&
+        files.lookup("fixtures/wal.stream") == .Some(WAL.clone()), "unexpected golden streams")?
+}
+
+fn archive(root: str, dest: str, report: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Creating the directory exclusively reserves its name. SHA256SUMS is the
+    // only publication marker and is synced last, after all inputs are durable.
+    std.sys.Fs.create_dir_mode(dest, 448)?
+    let list: Vec<str> = ["tools/migrate", "tools/probe", "tools/indra", "fixtures/meta", "fixtures/full.stream", "fixtures/wal.stream"]
+    if runtime(root)? {
+        std.sys.Fs.create_dir_mode("$dest/lib", 448)?
+        list.push("lib/loader")
+        list.push("lib/libc.so.6")
+    }
+    for dir in ["tools", "fixtures", "fixtures/full.new", "fixtures/wal.new"] {
+        std.sys.Fs.create_dir_mode("$dest/$dir", 448)?
+        if dir.ends_with(".new") {
+            for name in entries("$root/$dir")? { list.push("$dir/$name") }
+        }
+    }
+    let sums = "${sha(report)}  receipt.json\n"
+    save("$dest/receipt.json", report, 256)?
+    for name in list {
+        let bytes = read("$root/$name")?
+        save("$dest/$name", bytes.view_of(), if executable(name) { 320 } else { 256 })?
+        sums.push("${sha(bytes)}  $name\n")
+    }
+    for dir in ["$dest/fixtures", dest.clone(), std.path.parent(dest) ?? "/"] {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    save("$dest/SHA256SUMS", sums, 256)?
+}

@@ -1,0 +1,89 @@
+namespace kvgate
+
+test "trusted manifest parser rejects duplicates, ambiguous fields and malformed hashes" {
+    let good = "$FULL  fixtures/full.stream\n"
+    let parsed = manifest(good)?
+    assert parsed.lookup("fixtures/full.stream") == .Some(FULL.clone())
+    for bad in ["", "$good$good", "$FULL f\n", "$FULL  ", "z$FULL  name", "$FULL *file", "λoops"] {
+        assert (try manifest(bad)).is_err()
+    }
+}
+
+test "SST versions must be canonical nonzero uint32 and monotonic" {
+    assert version("4")? == 4
+    assert version("4294967295")? == 4294967295
+    for bad in ["", "0", "-1", " 4", "4 ", "04", "+4", "4294967296"] {
+        assert (try version(bad)).is_err()
+    }
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gate-version")?
+        defer tmp.close_quiet()
+        let path = tmp.path()
+        let .Err(problem) = try gate([path.clone(), path.clone(), "4", "3"], path) else { assert false; return }
+        assert problem.path == "forward-only SST migration"
+    }
+}
+
+test "archive publication never replaces a prior release and unfinished bundles have no marker" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gate-publication")?
+        defer tmp.close_quiet()
+        let path = tmp.path()
+        let dest = "$path/dest"
+        assert (try archive("$path/missing", dest, "{}")).is_err()
+        assert !std.sys.Fs.exists("$dest/SHA256SUMS")?
+        save("$dest/sentinel", "retain", 384)?
+        assert (try archive("$path/missing", dest, "{}")).is_err()
+        assert std.sys.Fs.read_text("$dest/sentinel")? == "retain"
+    }
+}
+
+test "gate rejects modified release files before starting any subprocess" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gate-integrity")?
+        defer tmp.close_quiet()
+        let path = tmp.path()
+        for sub in ["tools", "fixtures", "copy", "fixtures/full.new", "fixtures/wal.new"] {
+            std.sys.Fs.create_dir_mode("$path/$sub", 448)?
+        }
+        for name in ["full", "wal"] {
+            save("$path/fixtures/$name.new/CURRENT", "header", 384)?
+            save("$path/fixtures/$name.new/LOCK", "", 384)?
+        }
+        save("$path/tools/migrate", "modified", 448)?
+        let changed = manifest("${sha("original")}  tools/migrate\n")?
+        let .Err(problem) = try extract(path, "$path/copy", changed) else { assert false; return }
+        assert problem.path == "archived checksum mismatch tools/migrate"
+        assert !std.sys.Fs.exists("$path/copy/tools/migrate")?
+    }
+}
+
+test "incomplete runtime cannot silently fall back to the host loader" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gate-runtime")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        assert !runtime(root)?
+        std.sys.Fs.create_dir_mode("$root/lib", 448)?
+        save("$root/lib/loader", "test", 448)?
+        assert (try runtime(root)).is_err()
+        save("$root/lib/libc.so.6", "test", 384)?
+        assert runtime(root)?
+    }
+}
+
+test "a missing fixture file invalidates the trusted inventory even if the rest exists" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("gate-missing")?
+        defer tmp.close_quiet()
+        let root = tmp.path()
+        for dir in ["tools", "fixtures", "copy", "fixtures/full.new"] {
+            std.sys.Fs.create_dir_mode("$root/$dir", 448)?
+        }
+        save("$root/fixtures/full.new/CURRENT", "test", 384)?
+        save("$root/fixtures/full.new/LOCK", "", 384)?
+        let files = manifest("$FULL  fixtures/full.new/missing.sst\n")?
+        let .Err(problem) = try extract(root, "$root/copy", files) else { assert false; return }
+        assert problem.path == "missing archived file fixtures/full.new/missing.sst"
+    }
+}
