@@ -39,6 +39,7 @@ pub fn bench_snapshot_encode(mut b: std.perf.Bencher) -> u64 {
 fn measure_job_selection(mut b: std.perf.Bencher, history: u64, pending: u64) -> u64 {
     let s = new_state()
     let job = Submission {
+        requirements: .None,
         id: "", queue: "pack", name: "box", version: 1, input: "books", maximumAttempts: 3,
         initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1000, attemptPolicy: .FixedTimeout(60_000),
     }

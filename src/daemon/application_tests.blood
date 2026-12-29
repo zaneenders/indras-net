@@ -73,7 +73,7 @@ test "worker visibility expires, is bounded, and is independent of job leases" {
     let timings = new_timings()
     let definition = JobDefinition { queue: "repeat", name: "generate", version: 1 }
     let key = std.json.encode(definition)
-    let request: Vec<str> = ["worker-presence", key, "example", "0"]
+    let request: Vec<str> = ["worker-presence", key, "example", "0", "null"]
     assert !observe_worker(mut timings, request, 0).ok
     request[3] = "1"
     for i in 0..WORKER_CAPACITY {
@@ -110,5 +110,22 @@ test "application connection fails promptly without unlinking a full live socket
             assert false
         }
         assert std.sys.Fs.exists(path)?
+    }
+}
+
+test "node roles: a storage client can run workers without a vote" {
+    provide { std.sys.Clock.Live } {
+        let n = new_node(discovery_fixture("7002", true), "", 0)
+        let key = JobDefinition { queue: "media", name: "encode", version: 1 }
+        let slot = Resources { cores: 2, memory_mib: 1024, features: ["gpu"] }
+        let request: Vec<str> = ["worker-presence", std.json.encode(key), "office", "1", std.json.encode(slot)]
+        assert observe_worker(mut n.timings, request, std.sys.Clock.now()).ok
+        let view = node_status(n, .None)
+        assert view.roles == NodeRoles { coordinator: false, storage: true, worker: true, client: true }
+        assert view.workers[0].capacity == .Some(slot)
+        n.timings = new_timings()
+        assert !node_status(n, .None).roles.worker
+        let voter = new_node(discovery_fixture("7001", false), "", 0)
+        assert node_status(voter, .None).roles.coordinator
     }
 }

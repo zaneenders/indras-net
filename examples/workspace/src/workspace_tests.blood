@@ -40,6 +40,7 @@ test "workspace submission contains the record, parent precondition and job toge
     batch.put("child", indra.StoredValue.text("draft"))
     batch.delete("draft")
     batch.enqueue(indra.Submission {
+        requirements: .None,
         id: "repeat-1", queue: "repeat", name: "generate", version: 1, input: "child",
         maximumAttempts: 2, initialRetryDelay: 1000, maximumRetryDelay: 5000,
         notBefore: 10, attemptPolicy: .FixedTimeout(15_000),

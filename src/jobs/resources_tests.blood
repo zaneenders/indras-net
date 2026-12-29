@@ -1,0 +1,59 @@
+namespace indra
+
+test "resources: skip unsuitable jobs, preserve due order and enforce claims after restore" {
+    let s = new_state()
+    let job = std.json.decode<Submission>(sample_job())?
+    let gpu = Resources { cores: 4, memory_mib: 4096, features: ["gpu", "ac-power"] }
+    job.requirements = .Some(gpu.clone())
+    job.id = "a"
+    assert enqueue(mut s, [job.clone()]).ok
+    job.requirements = .None
+    job.id = "b"
+    assert enqueue(mut s, [job.clone()]).ok
+    s = std.json.decode<State>(std.json.encode(s))?
+    let query: Vec<str> = ["jobs", "next", "pack", "box", "1", "10", "1", "null"]
+    let claim: Vec<str> = ["jobs", "claim", "a", "0", "10", "test"]
+    assert !write_job(mut s, claim).ok
+    for slot in [
+        Resources { cores: 3, ..gpu.clone() },
+        Resources { memory_mib: 4095, ..gpu.clone() },
+        Resources { features: ["gpu"], ..gpu.clone() },
+    ] {
+        query[7] = std.json.encode(slot)
+        let offers = std.json.decode<Vec<JobOffer>>(read_jobs(s, query).body)?
+        assert offers.len() == 1 && offers[0].id == "b"
+        let attempt = claim.clone()
+        attempt.push(query[7].clone())
+        assert !write_job(mut s, attempt).ok && s.leases == 0
+    }
+    query[7] = std.json.encode(gpu)
+    let offers = std.json.decode<Vec<JobOffer>>(read_jobs(s, query).body)?
+    assert offers.len() == 1 && offers[0].id == "a"
+    claim.push(query[7].clone())
+    assert write_job(mut s, claim).ok && s.leases == 1
+    query[7] = "invalid"
+    assert !read_jobs(s, query).ok
+}
+
+test "resources: labels must be bounded, unique and printable" {
+    let slot = Resources { cores: 1, memory_mib: 1024, features: ["gpu", "gpu"] }
+    assert !slot.valid()
+    slot.features = ["a b"]
+    assert !slot.valid()
+    slot.features = ["arch:aarch64", "gpu:metal"]
+    assert slot.valid()
+}
+
+@tag("deterministic")
+test "resources: worker advertises the same slot budget for offers and claims" {
+    provide { std.tasks.SimClock, std.sim.SimTapeStore, std.sim.SimRandom, std.tasks.Tasks.Deterministic, MemoryJobs, VideoHandler } {
+        let job = video_job("gpu", "ok", 60_000)
+        job.requirements = .Some(Resources { cores: 2, memory_mib: 512, features: ["gpu"] })
+        assert submit_video(job)
+        let pool = video_pool(1)
+        assert pool.poll()?.is_empty() && WorkerProbe.calls() == 0
+        pool.capacity = job.requirements.clone()
+        let events = pool.poll()?
+        assert events.len() == 1 && events[0].is_ok() && WorkerProbe.calls() == 1
+    }
+}

@@ -1,0 +1,105 @@
+namespace indra
+
+// Keys authenticate enrollment only. The existing trusted transport remains
+// responsible for RPC confidentiality and authentication after enrollment.
+struct Devices {
+    seed: [u8; 32],
+    keys: Map<str, str>,
+}
+
+@derive(std.Json)
+struct DeviceProof {
+    replica: str,
+    client: bool,
+    signature: str,
+}
+
+fn device_key(raw: str) -> Option<[u8; 32]> {
+    if raw.len() != 44 { return .None }
+    let .Ok(bytes) = try std.enc.base64_decode_vec(raw, .Standard) else { return .None }
+    if bytes.len() != 32 || std.enc.base64_str(bytes, .Standard) != raw { return .None }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = bytes[i] }
+    .Some(key)
+}
+
+fn device_public(seed: [u8; 32]) -> str {
+    std.enc.base64_str(std.crypto.ed25519_public_slice(seed), .Standard)
+}
+
+fn device_seed(path: str) -> [u8; 32] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$path.device"
+    let info = std.sys.Fs.lstat(file)?
+    if info.mode & 63 != 0 { fail std.sys.IoError { kind: .Denied, path: file } }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 44)?
+    let .Some(seed) = device_key(bytes.to_str() ?? "") else {
+        fail std.sys.IoError { kind: .Invalid, path: file }
+    }
+    seed
+}
+
+fn device_command(path: str, create: bool) -> Reply
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    if create {
+        let seed = std.sys.Random.bytes(32)?
+        durable_new("$path.device", std.enc.base64_str(seed, .Standard))?
+    }
+    let seed = device_seed(path)?
+    success(device_public(seed))
+}
+
+fn load_devices(path: str, peer: str, registry: str) -> Devices needs { std.sys.Fs } fails { std.sys.IoError } {
+    let seed = device_seed(path)?
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(registry, 131072)?
+    let .Ok(keys) = try std.json.decode_bytes<Map<str, str>>(raw.view_of()) else {
+        fail std.sys.IoError { kind: .Invalid, path: registry.clone() }
+    }
+    if keys.len() > DISCOVERY_LIMIT || keys.get_cloned(peer) != .Some(device_public(seed)) {
+        fail std.sys.IoError { kind: .Denied, path: registry.clone() }
+    }
+    let seen = Set.new<str>()
+    for endpoint in keys.keys_view() {
+        let pk = keys.get_cloned(endpoint) ?? ""
+        if !valid_contact(endpoint) || device_key(pk).is_none() || !seen.insert(pk.clone()) {
+            fail std.sys.IoError { kind: .Invalid, path: registry.clone() }
+        }
+    }
+    Devices { seed, keys }
+}
+
+struct DeviceChallenge { scope_id: str, peer: str, nonce: str }
+
+priv fn device_message(challenge: DeviceChallenge, replica: str, client: bool) -> str {
+    let fields: Vec<str> = ["indra/device/v1", challenge.scope_id.clone(), challenge.peer.clone(),
+        challenge.nonce.clone(), replica.clone(), "$client"]
+    std.json.encode(fields)
+}
+
+fn device_response(c: Config, devices: Option<Devices>, args: Vec<str>) -> Reply {
+    let .Some(local) = devices else { return failure("device enrollment disabled") }
+    if args.len() != 2 || !file_id(args[1]) { return failure("invalid device challenge") }
+    let challenge = DeviceChallenge { scope_id: binding(c), peer: c.peer.clone(), nonce: args[1].clone() }
+    let msg = device_message(challenge, c.replica, c.client)
+    let signature = std.enc.base64_str(std.crypto.ed25519_sign_slice(local.seed, msg), .Standard)
+    success(std.json.encode(DeviceProof { replica: c.replica.clone(), client: c.client, signature }))
+}
+
+fn check_device(challenge: DeviceChallenge, public_key: str, raw: str) -> Option<DeviceProof> {
+    if raw.len() > 512 || !file_id(challenge.nonce) { return .None }
+    let .Some(key) = device_key(public_key) else { return .None }
+    let .Ok(proof) = try std.json.decode<DeviceProof>(raw) else { return .None }
+    if !file_id(proof.replica) { return .None }
+    let .Ok(sig) = try std.enc.base64_decode_vec(proof.signature, .Standard) else { return .None }
+    let msg = device_message(challenge, proof.replica, proof.client)
+    if sig.len() != 64 || !(std.crypto.ed25519_verify_bytes(key, msg, sig) is .Valid) { return .None }
+    .Some(move proof)
+}
+
+fn challenge_device(scope_id: str, peer: str, public_key: str) -> Option<DeviceProof>
+    needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    if device_key(public_key).is_none() { return .None }
+    let nonce = file_digest(std.sys.Random.bytes(32) ?? return .None)
+    let reply = exchange(scope_id, peer, ["device-proof", nonce.clone()], 500000000) ?? return .None
+    if !reply.ok { return .None }
+    check_device(DeviceChallenge { scope_id: scope_id.clone(), peer: peer.clone(), nonce }, public_key, reply.body)
+}

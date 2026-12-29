@@ -9,7 +9,7 @@ priv fn acknowledge_change(mut r: Raft, id: str, index: u64) fails { std.json.Ba
 // in different orders. Count both quorums independently of Raft's match map.
 priv fn drop_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails { std.json.Bad, std.sys.IoError } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let c = discovery_fixture("7001", false)
         let n = fixture_node(c)
         let voters: Vec<str> = []
@@ -81,7 +81,7 @@ test "verification: multi-voter removal commits once under reordered duplicate r
 // further configuration change. The first reply must remain unchanged.
 priv fn receipt_schedule(mut t: std.Tape) -> bool needs { ReplicaStore } fails { std.json.Bad, std.sys.IoError, std.Malformed } {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let c = discovery_fixture("7001", false)
         let b = discovery_fixture("7002", false)
         let other = replica_raft(b)

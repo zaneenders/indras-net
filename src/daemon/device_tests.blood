@@ -1,0 +1,40 @@
+namespace indra
+
+test "device enrollment: keys persist and proofs bind endpoint, cluster, replica, role and nonce" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("indra-keys")?
+        defer dir.close_quiet()
+        let path = dir.join("node.json")?
+        let registry = dir.join("devices.json")?
+        let node = discovery_fixture("7001", false)
+        let pk = device_command(path, true)?.body
+        assert device_command(path, false)?.body == pk
+        let second: Option<Reply> = try device_command(path, true)
+        assert second.is_none()
+        let other = device_command(dir.join("other.json")?, true)?.body
+        let keys = Map.new<str, str>()
+        keys.insert(node.peer.clone(), other.clone())
+        durable(registry, std.json.encode(keys))?
+        assert (try load_devices(path, node.peer, registry)).is_err()
+        keys.insert(node.peer.clone(), pk.clone())
+        durable(registry, std.json.encode(keys))?
+        let devices = load_devices(path, node.peer, registry)?
+        let nonce = file_digest("challenge")
+        let args: Vec<str> = ["device-proof", nonce.clone()]
+        assert !device_response(node, .None, args).ok
+        let reply = device_response(node, .Some(devices), args)
+        let scope_id = binding(node)
+        let challenge = DeviceChallenge { scope_id: scope_id.clone(), peer: node.peer.clone(), nonce: nonce.clone() }
+        let .Some(proof) = check_device(challenge, pk, reply.body) else { assert false; return }
+        assert proof.replica == node.replica && !proof.client
+        assert check_device(DeviceChallenge { nonce: file_digest("replay"), ..challenge.clone() }, pk, reply.body).is_none()
+        assert check_device(challenge, other, reply.body).is_none()
+        assert check_device(DeviceChallenge { peer: "127.0.0.1:7002", ..challenge.clone() }, pk, reply.body).is_none()
+        assert check_device(DeviceChallenge { scope_id: file_digest("foreign"), ..challenge.clone() }, pk, reply.body).is_none()
+        proof.client = true
+        assert check_device(challenge, pk, std.json.encode(proof)).is_none()
+        proof.client = false
+        proof.replica = file_digest("other")
+        assert check_device(challenge, pk, std.json.encode(proof)).is_none()
+    }
+}

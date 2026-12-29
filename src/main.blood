@@ -47,6 +47,7 @@ priv fn run(args: Vec<str>) -> Reply
     if cmd[0] == "--help" || (cmd.len() == 2 && cmd[1] == "--help") ||
         (cmd[0] == "worker" && worker_help(cmd)) { return success(usage()) }
     if cmd[0] == "--version" { return success("indra 0.1.0-dev (Blood)") }
+    if cmd == ["demo", "--check-devices"] { return demo_devices()? }
     if cmd == ["demo", "--check-handoff"] {
         return demo_handoff() ?? failure("handoff check failed")
     }
@@ -54,6 +55,9 @@ priv fn run(args: Vec<str>) -> Reply
     if !endpoint.is_empty() {
         let .Some(id) = identify(endpoint) else { return failure("unknown endpoint") }
         return remote(file_digest(std.json.encode(id)), endpoint, cmd)
+    }
+    if cmd == ["device", "create"] || cmd == ["device", "public"] {
+        return device_command(path, cmd[1] == "create")?
     }
     if cmd[0] == "init" { return initialize(path, cmd)? }
     let config = std.json.decode<Config>(std.sys.Fs.read_text(path)?)?
@@ -78,7 +82,13 @@ priv fn run(args: Vec<str>) -> Reply
     if cmd[0] == "daemon" {
         let options = try { daemon_options(cmd)? } catch { e => return failure(e.reason) }
         let app = options.application ?? (std.sys.Env.var("INDRA_APPLICATION_SOCKET") ?? "")
-        return serve(config, path, app, options.sources)?
+        if options.registry.is_none() && std.sys.Fs.exists("$path.device")? {
+            return failure("device key exists, supply --devices /private/devices.json")
+        }
+        let devices: Option<Devices> = if options.registry is .Some(registry) {
+            .Some(load_devices(path, config.peer, registry)?)
+        } else { .None }
+        return serve(config, path, app, options.sources, devices)?
     }
     remote(binding(config), config.peer, cmd)
 }

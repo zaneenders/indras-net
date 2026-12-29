@@ -8,6 +8,7 @@ priv const RETAINED_ATTEMPTS: u64 = 16
 
 @derive(std.Json)
 pub struct Submission {
+    pub requirements: Option<Resources> = .None,
     pub id: str,
     pub queue: str,
     pub name: str,
@@ -61,18 +62,15 @@ priv struct JobOffer {
 @derive(Copy)
 priv struct OffersFull {}
 
-priv fn eligible_jobs(index: JobIndex, key: JobDefinition, now: u64, count: u64) -> Vec<JobCandidate> {
-    let .Some(queue) = index.queued.get_view(key) else { return [] }
-    if count == 1 {
-        let .Some(first) = queue.first_cloned() else { return [] }
-        if first.due <= now { return [move first] }
-        return []
-    }
+priv fn eligible_jobs(jobs: JobStore, key: JobDefinition, now: u64, count: u64, capacity: Option<Resources>) -> Vec<JobCandidate> {
+    let .Some(queue) = jobs.index.queued.get_view(key) else { return [] }
     let rows: Vec<JobCandidate> = []
     try {
         queue.for_each { item =>
             if item.due > now || rows.len() == count { fail OffersFull {} }
-            rows.push(item.clone())
+            if jobs.get_view(item.id) is .Some(job) && fits(job.submission.requirements, capacity) {
+                rows.push(item.clone())
+            }
         }
     } catch { OffersFull {} => return move rows }
     rows
@@ -80,14 +78,13 @@ priv fn eligible_jobs(index: JobIndex, key: JobDefinition, now: u64, count: u64)
 
 // Select distinct jobs for one poll. Offers confer no lease until a matching
 // claim commits. A concurrent worker may claim or expire an offer first.
-priv fn next_jobs(s: State, key: JobDefinition, now: u64, slots: u64) -> Vec<JobCandidate> {
+priv fn next_jobs(s: State, key: JobDefinition, now: u64, slots: u64, capacity: Option<Resources>) -> Vec<JobCandidate> {
     let local_limit = s.queue_limits.lookup(key.queue) ?? LEASE_LIMIT
     let local = local_limit.saturating_sub(s.queue_leases.lookup(key.queue) ?? 0)
     let available = std.num.min(slots, std.num.min(local, LEASE_LIMIT.saturating_sub(s.leases)))
-    let blocked = false
-    let rows: Vec<JobCandidate> = []
-    if available > 0 { rows = eligible_jobs(s.jobs.index, key, now, available) }
-    else if s.jobs.index.next_queued(key) is .Some(first) { blocked = first.due <= now }
+    let rows = eligible_jobs(s.jobs, key, now, std.num.max(1u64, available), capacity)
+    let blocked = available == 0 && !rows.is_empty()
+    if blocked { rows = [] }
     let blocker = JobCandidate { id: "", due: 0 }
     // The running set has at most LEASE_LIMIT IDs across all queues.
     for id in s.jobs.index.running.items_view() {
@@ -116,13 +113,14 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
         }
         return success(std.json.encode(jobs_page(s.jobs, args[2], args[3], limit)))
     }
-    if args[1] == "next" && (args.len() == 6 || args.len() == 7) {
+    if args[1] == "next" && args.len() >= 6 && args.len() <= 8 {
         let .Some(version) = job_number(args[4]) else { return failure("Invalid version") }
         let .Some(now) = job_number(args[5]) else { return failure("Invalid time") }
-        let slots = if args.len() == 7 { job_number(args[6]) ?? 0 } else { 1u64 }
+        let capacity: Option<Resources> = if args.len() == 8 { decode_capacity(args[7]) ?? return failure("Invalid capacity") } else { .None }
+        let slots = if args.len() >= 7 { job_number(args[6]) ?? 0 } else { 1u64 }
         if slots == 0 || slots > LEASE_LIMIT { return failure("Invalid slot count") }
         let key = JobDefinition { queue: args[2].clone(), name: args[3].clone(), version }
-        let ready = next_jobs(s, key, now, slots)
+        let ready = next_jobs(s, key, now, slots, capacity)
         let offers: Vec<JobOffer> = []
         for candidate in ready {
             let .Some(job) = s.jobs.get_view(candidate.id) else { return failure("Job not found") }
@@ -156,7 +154,7 @@ fn read_jobs(s: State, args: Vec<str>) -> Reply {
 priv fn valid_submission(job: Submission) -> bool {
     !job.name.is_empty() && !job.queue.is_empty() && !job.id.is_empty() && job.id.len() <= 256 &&
         job.name.len() <= 128 && job.queue.len() <= 128 && job.maximumAttempts > 0 &&
-        job.initialRetryDelay <= job.maximumRetryDelay && job.attemptPolicy.valid()
+        job.initialRetryDelay <= job.maximumRetryDelay && job.attemptPolicy.valid() && valid_resources(job.requirements)
 }
 
 fn enqueue(mut s: State, jobs: Vec<Submission>) -> Reply {
@@ -297,7 +295,9 @@ priv fn stale_delivery(s: State, args: Vec<str>, at: u64) -> bool {
 
 fn transition(mut job: Job, args: Vec<str>, now: u64) -> Reply {
     let op = args[1]
-    if op == "claim" && args.len() == 6 {
+    if op == "claim" && (args.len() == 6 || args.len() == 7) {
+        let capacity: Option<Resources> = if args.len() == 7 { decode_capacity(args[6]) ?? return failure("Invalid capacity") } else { .None }
+        if !fits(job.submission.requirements, capacity) { return failure("Job unavailable") }
         if job.state != "queued" || now < job.eligibleAt || job.attempts >= job.submission.maximumAttempts ||
             args[5].is_empty() || args[5].len() > 128 || now == std.u64.MAX {
             return failure("Job unavailable")

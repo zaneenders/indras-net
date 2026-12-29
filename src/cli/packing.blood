@@ -6,6 +6,7 @@ fn order_batch(id: str, input: str) -> StoreBatch {
         conditions: [StoreRow { key: key.clone(), value: .None, document: false }],
         writes: [StoreRow { key, value: .Some("accepted"), document: false }],
         jobs: [Submission {
+            requirements: .None,
             id: id.clone(), queue: "pack", name: "packing-slip", version: 2, input: input.clone(),
             maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000,
             notBefore: 0, attemptPolicy: .WhileProgressing {
@@ -20,10 +21,17 @@ fn order_request(id: str, input: str) -> Vec<str> {
 }
 
 pub fn pack(scope_id: str, peer: str, args: Vec<str>) -> Reply needs { std.sys.Clock, std.sys.Net } {
-    if args.len() != 3 || args[1].is_empty() || args[2].is_empty() {
-        return failure("Expected pack JOB_ID INPUT")
+    if (args.len() != 3 && !(args.len() == 5 && args[3] == "--requires")) || args[1].is_empty() || args[2].is_empty() {
+        return failure("Expected pack JOB_ID INPUT [--requires JSON]")
     }
-    routed(scope_id, peer, order_request(args[1], args[2]))
+    let batch = order_batch(args[1], args[2])
+    if args.len() == 5 {
+        let .Some(resources) = decode_capacity(args[4]) ?? return failure("Invalid requirements") else {
+            return failure("Missing requirements")
+        }
+        batch.jobs[0].requirements = .Some(move resources)
+    }
+    routed(scope_id, peer, ["store", "batch", std.json.encode(batch), "--request-id", "order-${args[1]}"])
 }
 
 priv layer Packing: JobHandler needs { std.sys.Clock } {
@@ -67,7 +75,7 @@ priv fn worker_help(args: Vec<str>) -> bool {
     let i = 1u64
     while i < args.len() {
         if args[i] == "--help" { return true }
-        if args[i] == "--queue" || args[i] == "--queues" || args[i] == "--name" || args[i] == "--slots" {
+        if args[i] == "--queue" || args[i] == "--queues" || args[i] == "--name" || args[i] == "--slots" || args[i] == "--capacity" {
             i += 2
         } else { i += 1 }
     }
@@ -86,7 +94,9 @@ pub fn worker(scope_id: str, peer: str, args: Vec<str>) -> Reply
         return failure("Expected nonempty queue names of up to 128 bytes")
     }
     let client = Client.direct(scope_id, peer)
+    let capacity = decode_capacity(option(args, "--capacity", "null")) ?? return failure("Invalid capacity")
     let pool = Worker {
+        capacity,
         name, max_concurrent: slots,
         definition: JobDefinition { queue: "", name: "packing-slip", version: 2 },
     }

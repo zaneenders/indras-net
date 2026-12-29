@@ -1,0 +1,40 @@
+namespace indra
+
+priv fn demo_devices() -> Reply
+    needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random }
+    fails { std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let dir = std.test.TempDir.with_prefix("indra-devices")?
+    defer dir.close_quiet()
+    let root = dir.path()
+    let a = demo_config(root, "alpha", "")?
+    let port = a.peer.split(":")[1].clone()
+    let peer = "127.0.0.2:$port"
+    let path = "$root/beta.json"
+    let registry = "$root/devices.json"
+    let pk = device_command("$root/alpha.json", true)?.body
+    let second = device_command(path, true)?.body
+    let keys = Map.new<str, str>()
+    keys.insert(a.peer.clone(), pk.clone())
+    keys.insert(peer.clone(), second.clone())
+    durable(registry, std.json.encode(keys))?
+    let alpha = launch(root, a, .Some(registry.clone()))?
+    defer alpha.abort()
+    let args: Vec<str> = ["init", "--store-id", a.store.clone(), "--name", "beta", "--replica-directory",
+        "$root/beta", "--replica-startup", "join", "--bootstrap-node", a.peer.clone(), "--listen-host",
+        "127.0.0.2", "--port", port.clone(), "--bootstrap-key", second.clone()]
+    if initialize(path, args)?.body != "bootstrap device authentication failed" || std.sys.Fs.exists(path)? {
+        return failure("incorrect bootstrap key accepted")
+    }
+    args[args.len() - 1] = pk.clone()
+    let joined = initialize(path, args)?
+    if !joined.ok { return joined }
+    let b = std.json.decode<Config>(joined.body)?
+    let beta = launch(root, b, .Some(registry))?
+    defer beta.abort()
+    let id = binding(a)
+    let denied = routed(id, a.peer, ["store", "add-node", "127.0.0.3:$port", "--request-id", "deny"])
+    if denied.body != "device not enrolled" { return failure("missing enrollment check") }
+    let added = routed(id, a.peer, ["store", "add-node", peer.clone(), "--request-id", "enroll"])
+    if !added.ok { return added }
+    success("verified pinned bootstrap, rejected unknown devices and admitted a signed replica")
+}

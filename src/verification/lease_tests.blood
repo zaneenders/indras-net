@@ -35,7 +35,7 @@ test "leases: a delayed first completion cannot commit edits or enqueue its succ
 }
 
 priv fn delivery_schedule(mut t: std.Tape) -> bool
-    needs { ReplicaStore, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sim.ClockCtrl }
+    needs { ReplicaStore, std.sys.Random, std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Net, std.sim.ClockCtrl }
     fails { std.sys.IoError, std.json.Bad, std.Malformed } {
     let c = discovery_fixture("7001", false)
     create_replica(c)?

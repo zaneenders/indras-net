@@ -20,9 +20,10 @@ fn demo_config(root: str, name: str, bootstrap: str) -> Config
     c
 }
 
-fn launch(root: str, config: Config) -> std.sys.IoChild
+fn launch(root: str, config: Config, registry: Option<str>) -> std.sys.IoChild
     needs { std.sys.Process, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
     let argv: Vec<str> = [std.sys.Process.self_path()?, "daemon", "--application-socket", "$root/${config.name}.sock", "--config", "$root/${config.name}.json"]
+    if registry is .Some(path) { argv.push("--devices"); argv.push(path.clone()) }
     let opts = std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: false,
     }
@@ -140,7 +141,7 @@ fn demo(check: bool) -> Reply
     let root = dir.path()
     let a = demo_config(root, "alpha", "")?
     let scope_id = binding(a)
-    let alpha = launch(root, a)?
+    let alpha = launch(root, a, .None)?
     defer alpha.abort()
     if check {
         let wrong = file_digest("unrelated cluster")
@@ -153,10 +154,10 @@ fn demo(check: bool) -> Reply
         if !ready.ok { return ready }
     }
     let b = demo_config(root, "beta", a.peer)?
-    let beta = launch(root, b)?
+    let beta = launch(root, b, .None)?
     defer beta.abort()
     let c = demo_config(root, "gamma", a.peer)?
-    let gamma = launch(root, c)?
+    let gamma = launch(root, c, .None)?
     defer gamma.abort()
     for id in [b.peer.clone(), c.peer.clone()] {
         let change = routed(scope_id, a.peer, ["store", "add-node", id.clone(), "--request-id", "add-$id"])
@@ -215,7 +216,7 @@ fn demo(check: bool) -> Reply
         let .Ok(current) = try std.json.decode<Status>(rpc(scope_id, b.peer, ["status"]).body) else {
             return failure("missing replica status")
         }
-        let restarted = launch(root, a)?
+        let restarted = launch(root, a, .None)?
         defer restarted.abort()
         if !demo_sees(b, a, "alive") { return failure("SWIM did not detect the leader restart") }
         for _ in 0..50 {

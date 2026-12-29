@@ -9,10 +9,10 @@ priv fn demo_handoff() -> Reply
     defer dir.close_quiet()
     let root = dir.path()
     let a = demo_config(root, "alpha", "")?
-    let alpha = launch(root, a)?
+    let alpha = launch(root, a, .None)?
     defer alpha.abort()
     let b = demo_config(root, "beta", a.peer)?
-    let beta = launch(root, b)?
+    let beta = launch(root, b, .None)?
     defer beta.abort()
     let old = demo_config(root, "old", a.peer)?
     let port = old.peer.split(":")[1]
@@ -28,7 +28,7 @@ priv fn demo_handoff() -> Reply
     std.sys.write_text(source, bytes)?
     provide { Remote(client), ObjectStore("handoff") } {
         let (legacy, stable, published) = {
-            let initial = launch(root, old)?
+            let initial = launch(root, old, .None)?
             defer initial.abort()
             for peer in [b.peer.clone(), old.peer.clone()] {
                 let add = routed(binding(a), a.peer, ["store", "add-node", peer.clone(), "--request-id", "add-$peer"])
@@ -43,7 +43,7 @@ priv fn demo_handoff() -> Reply
         }
         let transferred = handoff_owned(old, next, legacy.storage_id)?
         if !transferred.ok { return transferred }
-        let replacement = launch(root, next)?
+        let replacement = launch(root, next, .None)?
         defer replacement.abort()
         let change = routed(binding(a), a.peer, ["store", "add-node", next.peer.clone(),
             "--replace", old.peer.clone(), "--request-id", "move"])

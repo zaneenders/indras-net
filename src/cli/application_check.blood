@@ -34,6 +34,7 @@ priv fn workspace_save() -> StoreBatch {
     batch.put("workspace/item", StoredValue.fields(fields))
     batch.put("workspace/index", StoredValue.text("item"))
     batch.enqueue(Submission {
+        requirements: .None,
         id: "repeat-1", queue: "repeat", name: "generate", version: 1, input: "item",
         maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 4000, notBefore: 0,
         attemptPolicy: .FixedTimeout(15_000),

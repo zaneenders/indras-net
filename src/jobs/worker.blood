@@ -1,6 +1,7 @@
 namespace indra
 
 pub struct Worker {
+    pub capacity: Option<Resources> = .None,
     pub definition: JobDefinition,
     pub name: str,
     pub max_concurrent: u64,
@@ -258,9 +259,9 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
     }
     let until = local_deadline(time, time.ms.saturating_add(offer.initialMilliseconds))
     let .Some(claim) = job_mutation([
-        "jobs", "claim", id.clone(), "${offer.attempt}", "${time.ms}", worker.name.clone(),
+        "jobs", "claim", id.clone(), "${offer.attempt}", "${time.ms}", worker.name.clone(), std.json.encode(worker.capacity),
     ], until)? else { fail .LeaseLost }
-    if claim.submission.id != id || job_definition(claim) != worker.definition ||
+    if claim.submission.id != id || !fits(claim.submission.requirements, worker.capacity) || job_definition(claim) != worker.definition ||
         claim.state != "running" || claim.attempts != offer.attempt.saturating_add(1) ||
         claim.submission.attemptPolicy.initial_ms() != offer.initialMilliseconds ||
         claim.revision != 1 || claim.deadline != job_deadline(time.ms, offer.initialMilliseconds) ||
@@ -293,11 +294,11 @@ priv fn process_offer(worker: Worker, offer: JobOffer) -> JobActivity
 priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
     needs { JobHandler, Jobs, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let key = worker.definition
-    let registration: Vec<str> = ["worker-presence", std.json.encode(key), worker.name.clone(), "${worker.max_concurrent}"]
+    let registration: Vec<str> = ["worker-presence", std.json.encode(key), worker.name.clone(), "${worker.max_concurrent}", std.json.encode(worker.capacity)]
     let _ = Jobs.job_request(registration)
     let time = job_time(std.u64.MAX)?
     let next = worker_request([
-        "jobs", "next", key.queue.clone(), key.name.clone(), "${key.version}", "${time.ms}", "${worker.max_concurrent}",
+        "jobs", "next", key.queue.clone(), key.name.clone(), "${key.version}", "${time.ms}", "${worker.max_concurrent}", std.json.encode(worker.capacity),
     ], std.u64.MAX)?
     let .Ok(offers) = try std.json.decode<Vec<JobOffer>>(next.body) else { fail .InvalidResponse }
     if offers.len() > worker.max_concurrent { fail .InvalidResponse }
@@ -320,7 +321,7 @@ priv fn poll_slots(worker: Worker) -> Vec<Result<JobActivity, JobError>>
 pub fn Worker.poll(worker: Worker) -> Vec<Result<JobActivity, JobError>>
     needs { Jobs, JobHandler, std.tasks.Tasks, std.sys.Clock, std.sys.Random } fails { JobError } {
     let key = worker.definition
-    if worker.name.is_empty() || worker.name.len() > 128 || key.name.is_empty() || key.name.len() > 128 ||
+    if !valid_resources(worker.capacity) || worker.name.is_empty() || worker.name.len() > 128 || key.name.is_empty() || key.name.len() > 128 ||
         key.queue.is_empty() || key.queue.len() > 128 || worker.max_concurrent == 0 || worker.max_concurrent > LEASE_LIMIT {
         fail .InvalidWorker
     }

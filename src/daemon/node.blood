@@ -1,6 +1,7 @@
 namespace indra
 
 struct Node {
+    devices: Option<Devices>,
     read_lease: Option<ReadLease>,
     vote_after: u64,
     timings: Timings,
@@ -18,15 +19,26 @@ struct Node {
 
 priv fn new_node(c: Config, config_path: str, started: u64) -> Node {
     Node {
-        read_lease: .None, vote_after: 0,
+        devices: .None, read_lease: .None, vote_after: 0,
         timings: new_timings(), journal: new_journal(), config: c.clone(), config_path: config_path.clone(),
         discovery: discovery_new(c), raft: replica_raft(c), state: new_state(),
         applied: 0, started, election: 0, heartbeat: 0,
     }
 }
 
+// A node can offer multiple services without gaining a vote. Only committed
+// membership defines coordinators. Worker observations expire independently.
+@derive(std.Json, Eq, Copy)
+pub struct NodeRoles {
+    pub coordinator: bool,
+    pub storage: bool,
+    pub worker: bool,
+    pub client: bool,
+}
+
 @derive(std.Json)
 pub struct Status {
+    pub roles: NodeRoles,
     pub workers: Vec<WorkerPresence>,
     pub metrics: Metrics,
     pub stable: bool, pub config_index: u64,
@@ -59,8 +71,13 @@ fn status(n: Node) -> Reply needs { ReplicaStore, std.sys.Clock } {
 
 priv fn node_status(n: Node, storage: Option<KvMetrics>) -> Status needs { std.sys.Clock } {
     let services = n.discovery.members[0].services.clone()
+    let workers = recent_workers(n.timings, std.sys.Clock.now())
+    let roles = NodeRoles {
+        coordinator: !n.config.client && n.raft.voters.contains(n.raft.id),
+        storage: services.contains("blob"), worker: !workers.is_empty(), client: n.config.client,
+    }
     Status {
-        workers: recent_workers(n.timings, std.sys.Clock.now()),
+        roles, workers,
         metrics: metrics(n, storage),
         stable: n.raft.old.is_empty() && n.raft.learners.is_empty() && n.raft.commit >= n.raft.config_index,
         config_index: n.raft.config_index,
@@ -168,7 +185,7 @@ priv fn answer_read(n: Node, args: Vec<str>, confirmed: bool) -> Reply needs { R
 }
 
 fn transact(mut n: Node, args: Vec<str>) -> Reply
-    needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    needs { ReplicaStore, std.sys.Random, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
     if n.raft.leader.is_empty() { return failure("leader unknown, retry after election") }
     if n.raft.leader != n.raft.id { return failure("redirect ${replica_endpoint(n.raft.leader)}") }
     let change = args[0] == "store" && args.len() >= 2 && (args[1] == "add-node" || args[1] == "drop-node")
@@ -254,6 +271,7 @@ fn handle(mut n: Node, args: Vec<str>) -> Reply
     needs { ReplicaStore, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random }
     fails { std.sys.IoError, std.json.Bad, std.os.Errno } {
     if args.is_empty() { return failure("missing command") }
+    if args[0] == "device-proof" { return device_response(n.config, n.devices, args) }
     if args[0] == "worker-presence" { return observe_worker(mut n.timings, args, std.sys.Clock.now()) }
     if args[0] == "replica" && !n.config.client { return success(n.raft.id) }
     if args[0] == "timeout-now" { return timeout_now(mut n, args)? }

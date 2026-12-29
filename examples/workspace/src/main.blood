@@ -33,6 +33,7 @@ priv fn save() -> str
     batch.put("repeat/rule", indra.StoredValue.text("morning"))
     batch.put("repeat/pending", indra.StoredValue.text("today"))
     batch.enqueue(indra.Submission {
+        requirements: .None,
         id: "today", queue: "repeat", name: "generate", version: 1, input: "morning",
         maximumAttempts: 3, initialRetryDelay: 0, maximumRetryDelay: 0, notBefore: 0,
         attemptPolicy: .FixedTimeout(15_000),
@@ -42,6 +43,7 @@ priv fn save() -> str
 
 priv fn repeat_worker(name: str) -> indra.Worker {
     indra.Worker {
+        capacity: .None,
         name: name.clone(), max_concurrent: 1,
         definition: indra.JobDefinition { queue: "repeat", name: "generate", version: 1 },
     }

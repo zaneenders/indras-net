@@ -63,3 +63,23 @@ test "cli: worker --once --help shows usage without polling for jobs" {
         }
     }
 }
+
+test "device enrollment: a keyed node rejects missing pins before network access" {
+    provide { std.sys.Host, std.tasks.PoolTasks, LocalSockets } {
+        let dir = std.test.TempDir.with_prefix("indra-admission")?
+        defer dir.close_quiet()
+        let path = dir.join("node.json")?
+        let public = run(["device", "create", "--config", path.clone()])?
+        assert public.ok && device_key(public.body).is_some()
+        let join = run(["init", "--config", path.clone(), "--replica-startup", "client",
+            "--bootstrap-node", "127.0.0.1:7001", "--store-id", "test"])?
+        assert !join.ok && join.body.contains("--bootstrap-key")
+        let node = discovery_fixture("7001", false)
+        node.directory = dir.join("store")?
+        node.shared = ""
+        node.blob = ""
+        durable(path, std.json.encode(node))?
+        let start = run(["daemon", "--config", path.clone()])?
+        assert !start.ok && start.body.contains("--devices")
+    }
+}

@@ -97,6 +97,7 @@ priv layer VideoHandler: JobHandler needs { WorkerProbe, Jobs, std.sys.Clock } {
 
 priv fn video_pool(slots: u64) -> Worker {
     Worker {
+        capacity: .None,
         definition: JobDefinition { queue: "workspace.video", name: "transcode", version: 4 },
         name: "media", max_concurrent: slots,
     }
@@ -104,6 +105,7 @@ priv fn video_pool(slots: u64) -> Worker {
 
 priv fn video_job(id: str, input: str, timeout: u64) -> Submission {
     Submission {
+        requirements: .None,
         id: id.clone(), queue: "workspace.video", name: "transcode", version: 4, input: input.clone(),
         maximumAttempts: 3, initialRetryDelay: 100, maximumRetryDelay: 1000, notBefore: 1_000_000,
         attemptPolicy: .WhileProgressing {

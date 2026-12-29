@@ -19,13 +19,19 @@ priv fn monitor(scope_id: str, peer: str, args: Vec<str>) -> Reply
     let .Ok(view) = try Client.direct(scope_id, peer).cluster() else { return failure("cluster status unavailable") }
     if view.nodes.is_empty() { return failure("no reachable nodes") }
     if args.contains("--json") { return success(std.json.encode(view)) }
-    let lines: Vec<str> = ["NAME\tENDPOINT\tROLE\tTERM\tCOMMIT\tSERVICES"]
+    let lines: Vec<str> = ["NAME\tENDPOINT\tCONSENSUS\tROLES\tTERM\tCOMMIT\tSERVICES"]
     for node in view.nodes {
         let role = if node.peer == node.leader { "leader" } else if node.voter_ids.contains(node.replica_id) {
             "voter"
         } else { "peer" }
+        let roles: Vec<str> = []
+        if node.roles.coordinator { roles.push("coordinator") }
+        if node.roles.storage { roles.push("storage") }
+        if node.roles.worker { roles.push("worker") }
+        if node.roles.client { roles.push("client") }
+        let active = std.text.join(roles, ",")
         let services = std.text.join(node.services, ",")
-        lines.push("${node.name}\t${node.peer}\t$role\t${node.term}\t${node.commit}\t$services")
+        lines.push("${node.name}\t${node.peer}\t$role\t$active\t${node.term}\t${node.commit}\t$services")
     }
     for id in view.unreachable { lines.push("-\t$id\toffline") }
     success(std.text.join(lines, "\n"))

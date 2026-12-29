@@ -36,7 +36,7 @@ test "membership validates all endpoints and flags before changing the log" {
 
 test "membership cannot reuse the request ID of a committed or in-flight write" {
     provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let a = fixture_node(discovery_fixture("7001", false))
         let b = fixture_node(discovery_fixture("7002", false))
         let all: Vec<str> = [a.raft.id.clone(), b.raft.id.clone()]
@@ -87,7 +87,7 @@ test "membership reservation outlives a full turnover of the write receipt ring"
 
 test "membership reserves its ID during admission, survives timeout and replays after compaction" {
     provide { MemoryReplica, std.sim.SimDisk, std.sys.SimFs, std.sim.SimTapeStore, std.sim.SimClockStore,
-        std.sim.SimNetStore, std.sim.NetEnv } {
+        std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
         let c = discovery_fixture("7001", false)
         create_replica(c)?
         let n = fixture_node(c)

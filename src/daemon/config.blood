@@ -175,15 +175,17 @@ struct InvalidSetting { reason: str }
 
 // Require an explicit nonempty list when the operator requests a filter.
 // Absence retains the loopback demo and existing deployment behavior.
-struct DaemonOptions { application: Option<str>, sources: Vec<u32> }
+struct DaemonOptions { registry: Option<str>, application: Option<str>, sources: Vec<u32> }
 
 fn daemon_options(cmd: Vec<str>) -> DaemonOptions fails { InvalidSetting } {
-    let opts = DaemonOptions { application: .None, sources: [] }
+    let opts = DaemonOptions { registry: .None, application: .None, sources: [] }
     let i = 1u64
     while i < cmd.len() {
         let arg = cmd.get(i + 1) ?? ""
         if cmd[i] == "--application-socket" && opts.application.is_none() && arg.starts_with("/") {
             opts.application = .Some(arg.clone())
+        } else if cmd[i] == "--devices" && opts.registry.is_none() && arg.starts_with("/") {
+            opts.registry = .Some(arg.clone())
         } else if cmd[i] == "--accept-from" && opts.sources.is_empty() && !arg.is_empty() && arg.len() <= 4095 {
             for ip in arg.split(",") {
                 let .Ok(v4) = try std.sys.Ipv4Addr.parse(ip) else {
@@ -195,7 +197,7 @@ fn daemon_options(cmd: Vec<str>) -> DaemonOptions fails { InvalidSetting } {
                 opts.sources.push(v4.bits())
             }
         } else {
-            fail InvalidSetting { reason: "expected daemon [--application-socket /absolute/app.sock] [--accept-from IPv4,IPv4,...]" }
+            fail InvalidSetting { reason: "expected daemon [--devices /absolute/devices.json] [--application-socket /absolute/app.sock] [--accept-from IPv4,IPv4,...]" }
         }
         i += 2
     }
@@ -208,7 +210,7 @@ fn config_options(args: Vec<str>) -> ConfigOptions fails { InvalidSetting } {
     let common: Vec<str> = ["--name", "--blob-directory", "--setu-directory",
         "--probe-interval-milliseconds", "--request-timeout-milliseconds"]
     let creation: Vec<str> = ["--store-id", "--replica-startup", "--replica-directory",
-        "--listen-host", "--advertised-host", "--port", "--bootstrap-node"]
+        "--listen-host", "--advertised-host", "--port", "--bootstrap-node", "--bootstrap-key"]
     let flags: Vec<str> = ["--clear-seeds", "--disable-blob", "--disable-setu"]
     let fields = Map.new<str, str>()
     let seeds: Vec<str> = []
@@ -264,7 +266,7 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Ra
     if mode != "bootstrap" && mode != "join" && mode != "client" {
         return failure("expected bootstrap, join or client")
     }
-    if mode == "bootstrap" && edits.fields.contains("--bootstrap-node") {
+    if mode == "bootstrap" && (edits.fields.contains("--bootstrap-node") || edits.fields.contains("--bootstrap-key")) {
         return failure("--bootstrap-node requires join or client mode")
     }
     let host = edits.fields.get_cloned("--listen-host") ?? "127.0.0.1"
@@ -276,7 +278,15 @@ fn initialize(path: str, args: Vec<str>) -> Reply needs { std.sys.Fs, std.sys.Ra
     let cluster = if mode == "bootstrap" { file_digest(std.sys.Random.bytes(32)?) } else {
         let bootstrap = edits.fields.get_cloned("--bootstrap-node") ?? (edits.seeds.get(0) ?? "")
         if !valid_contact(bootstrap) || peer == bootstrap { return failure("expected a distinct bootstrap endpoint") }
+        if !edits.fields.contains("--bootstrap-key") && std.sys.Fs.exists("$path.device")? {
+            return failure("device key exists, supply --bootstrap-key PUBLIC_KEY")
+        }
         let .Some(id) = identify(bootstrap) else { return failure("bootstrap unavailable") }
+        if edits.fields.get_view("--bootstrap-key") is .Some(key) {
+            if challenge_device(file_digest(std.json.encode(id)), bootstrap, key).is_none() {
+                return failure("bootstrap device authentication failed")
+            }
+        }
         if id.store != store { return failure("wrong bootstrap identity") }
         if edits.seeds.is_empty() { edits.seeds.push(bootstrap.clone()) }
         genesis = id.genesis.clone()

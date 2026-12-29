@@ -1,0 +1,46 @@
+namespace indra
+
+// A worker advertises a budget per concurrent slot. Features are exact
+// labels, e.g. "arch:aarch64", "gpu:metal", "ac-power" or "idle".
+@derive(std.Json, Eq)
+pub struct Resources {
+    pub cores: u64,
+    pub memory_mib: u64,
+    pub features: Vec<str>,
+}
+
+pub fn Resources.valid(r: Resources) -> bool {
+    if r.features.len() > 32 { return false }
+    let seen = Set.new<str>()
+    for label in r.features {
+        if label.is_empty() || label.len() > 64 || !seen.insert(label.clone()) { return false }
+        for c in label.chars() {
+            if c < 33 || c > 126 { return false }
+        }
+    }
+    true
+}
+
+fn valid_resources(resources: Option<Resources>) -> bool {
+    if resources is .Some(r) { return r.valid() }
+    true
+}
+
+fn fits(requirements: Option<Resources>, capacity: Option<Resources>) -> bool {
+    let .Some(needed) = requirements else { return true }
+    let .Some(slot) = capacity else { return false }
+    if needed.cores > slot.cores || needed.memory_mib > slot.memory_mib { return false }
+    for feature in needed.features {
+        if !slot.features.contains(feature) { return false }
+    }
+    true
+}
+
+fn decode_capacity(raw: str) -> Option<Resources> fails { std.Malformed } {
+    if raw.len() <= 8192 {
+        if (try std.json.decode<Option<Resources>>(raw)) is .Ok(slot) && valid_resources(slot) {
+            return slot.clone()
+        }
+    }
+    fail std.Malformed { at: 0 }
+}

@@ -8,6 +8,7 @@ priv fn video_job(input: str) -> indra.Submission {
         stages.push(indra.JobStageTimeout { stage, milliseconds: 300_000 })
     }
     indra.Submission {
+        requirements: .None,
         id: "media-1", queue: "media", name: "video", version: 1, input: input.clone(),
         maximumAttempts: 3, initialRetryDelay: 1000, maximumRetryDelay: 60_000, notBefore: 0,
         attemptPolicy: .WhileProgressing { startWithin: 300_000, stallAfter: move stages },
@@ -71,6 +72,7 @@ priv fn download_media(path: str)
     let .Some(current) = indra.Store.value("media/current")? else { fail Check { reason: "lost media reference" } }
     let .Ok(ref) = try std.json.decode<indra.OwnedBlobRef>(current.body) else { fail Check { reason: "invalid media" } }
     let worker = indra.Worker {
+        capacity: .None,
         name: "media", max_concurrent: 1,
         definition: indra.JobDefinition { queue: "media", name: "video", version: 1 },
     }
