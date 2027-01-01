@@ -1,5 +1,10 @@
 namespace indra
 
+priv fn reset_simulated_socket(fd: std.os.Fd) needs { std.sim.NetCtrl } fails { std.sys.IoError } {
+    let id = fd.borrow().virtual_id() ?? fail std.sys.io(.Invalid, "expected a simulated socket")
+    std.sim.NetCtrl.reset_socket(id.to_i32())?
+}
+
 test "transport: connection timeout stays inside the discovery RPC budget" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
         std.sim.NetCtrl.set_faults(std.sim.NetFaults {
@@ -114,7 +119,7 @@ test "transport: truncated and reset connections fail without waiting for the re
             let server = std.sys.Net.accept_nonblocking(listener)?
             defer std.sys.Net.close_quiet(move server)
             std.sys.Net.send(client, std.bytes.of_str("partial").view_of())?
-            if reset { std.sim.NetCtrl.reset_socket(client.borrow().raw_fd())? }
+            if reset { reset_simulated_socket(client)? }
             else { std.sys.Net.shutdown_write(client)? }
             let rejected = try {
                 let _ = read_frame(server, 1000000)?
@@ -211,7 +216,7 @@ test "transport: a partially sent reply resumes at its byte offset or releases t
             assert flush_replies(mut out)
             assert std.sys.Net.readable(client)? == 2 && out.buffered == expected.len()
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
-            if reset { std.sim.NetCtrl.reset_socket(client.borrow().raw_fd())? }
+            if reset { reset_simulated_socket(client)? }
             assert flush_replies(mut out) == !reset
             if !reset { assert read_frame(client, 1000000)? == expected }
             assert out.frames.is_empty_linear() && out.buffered == 0
@@ -278,7 +283,7 @@ test "transport: repeated fragmented Raft frames converge after a lost acknowled
             let ack = raft_receive(mut b, read_frame(server, deadline)?)?
             if turn == 0 {
                 assert a.commit == 0 && raft_last(b) == 64
-                std.sim.NetCtrl.reset_socket(server.borrow().raw_fd())?
+                reset_simulated_socket(server)?
             } else {
                 send_frame(server, ack, deadline)?
                 raft_reply(mut a, "b", read_frame(client, deadline)?)?
